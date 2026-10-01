@@ -80,6 +80,14 @@ import {
   EmployeeSummaryDto,
   CreateEmployeeInput,
   SetEmployeeStatusInput,
+  SupplierItem,
+  SuppliersSummary,
+  SupplierLedgerItem,
+  SupplierLedgerHistory,
+  PrepareSupplierPaymentIpcInput,
+  PreparedSupplierPaymentQuote,
+  ConfirmSupplierPaymentIpcInput,
+  SupplierPaymentReceipt,
 } from "@merchant-os/shared";
 
 
@@ -308,6 +316,7 @@ export default function App() {
     | "products"
     | "pos"
     | "purchases"
+    | "suppliers"
     | "credits"
     | "orders"
     | "returns"
@@ -511,6 +520,28 @@ export default function App() {
   const [preparingPayment, setPreparingPayment] = useState(false);
   const [confirmingPayment, setConfirmingPayment] = useState(false);
   const [completedCustomerPaymentReceipt, setCompletedCustomerPaymentReceipt] = useState<CustomerPaymentReceipt | null>(null);
+
+  // ==============================================================================================
+  // PACKAGE B / FEATURE 1: SUPPLIER PAYMENTS & DIRECTORY STATE
+  // ==============================================================================================
+  const [suppliersSummary, setSuppliersSummary] = useState<SuppliersSummary | null>(null);
+  const [loadingSuppliers, setLoadingSuppliers] = useState(false);
+  const [supplierSearchQuery, setSupplierSearchQuery] = useState("");
+  const [selectedSupplier, setSelectedSupplier] = useState<SupplierItem | null>(null);
+  const [supplierLedgerHistory, setSupplierLedgerHistory] = useState<SupplierLedgerItem[]>([]);
+  const [loadingSupplierLedger, setLoadingSupplierLedger] = useState(false);
+
+  // Supplier Payment Form & Confirmation State
+  const [showRecordSupplierPaymentModal, setShowRecordSupplierPaymentModal] = useState(false);
+  const [supplierPaymentAmountRupees, setSupplierPaymentAmountRupees] = useState("");
+  const [supplierPaymentType, setSupplierPaymentType] = useState<"FULL" | "PARTIAL">("FULL");
+  const [supplierPaymentMethod, setSupplierPaymentMethod] = useState<PaymentMethod>("CASH");
+  const [supplierPaymentNotes, setSupplierPaymentNotes] = useState("");
+
+  const [preparedSupplierPaymentQuote, setPreparedSupplierPaymentQuote] = useState<PreparedSupplierPaymentQuote | null>(null);
+  const [preparingSupplierPayment, setPreparingSupplierPayment] = useState(false);
+  const [confirmingSupplierPayment, setConfirmingSupplierPayment] = useState(false);
+  const [completedSupplierPaymentReceipt, setCompletedSupplierPaymentReceipt] = useState<SupplierPaymentReceipt | null>(null);
 
   // ==============================================================================================
   // BUILD 09: CUSTOMER ORDERS STATE
@@ -1260,6 +1291,7 @@ export default function App() {
       products: "INVENTORY",
       pos: "SALES",
       purchases: "PURCHASES",
+      suppliers: "SUPPLIERS",
       credits: "CUSTOMER_CREDITS",
       orders: "CUSTOMER_ORDERS",
       returns: "RETURNS",
@@ -1271,11 +1303,12 @@ export default function App() {
 
     const requiredPerm = tabPermMap[activeTab];
     if (requiredPerm && !currentUserPermissions.includes(requiredPerm)) {
-      const candidateTabs: Array<"dashboard" | "products" | "pos" | "purchases" | "credits" | "orders" | "returns" | "corrections" | "backups"> = [
+      const candidateTabs: Array<"dashboard" | "products" | "pos" | "purchases" | "suppliers" | "credits" | "orders" | "returns" | "corrections" | "backups"> = [
         "dashboard",
         "products",
         "pos",
         "purchases",
+        "suppliers",
         "credits",
         "orders",
         "returns",
@@ -2015,6 +2048,200 @@ export default function App() {
       showNotification(err?.toString() || "Payment confirmation failed", "error");
     } finally {
       setConfirmingPayment(false);
+    }
+  };
+
+  // ==============================================================================================
+  // PACKAGE B / FEATURE 1: SUPPLIER PAYMENTS & DIRECTORY OPERATIONS
+  // ==============================================================================================
+
+  const loadSuppliersDirectory = useCallback(async () => {
+    setLoadingSuppliers(true);
+    try {
+      if (isTauri) {
+        const summary = await invoke<SuppliersSummary>("get_suppliers_summary");
+        setSuppliersSummary(summary);
+        if (summary.suppliers.length > 0) {
+          setSelectedSupplier((prev) => {
+            if (prev) {
+              const updated = summary.suppliers.find((s) => s.id === prev.id);
+              return updated || summary.suppliers[0]!;
+            }
+            return summary.suppliers[0]!;
+          });
+        }
+      } else {
+        const mockSummary: SuppliersSummary = {
+          suppliers: suppliers.map((s) => ({
+            id: s.id,
+            name: s.name,
+            phone: s.phone || null,
+            address: "108 Wholesale Yard, Market Road",
+            currentOutstandingCents: s.currentOutstandingCents,
+            isActive: 1,
+            createdAt: new Date().toISOString(),
+            updatedAt: new Date().toISOString(),
+          })),
+          totalOutstandingCents: suppliers.reduce((sum, s) => sum + s.currentOutstandingCents, 0),
+        };
+        setSuppliersSummary(mockSummary);
+        if (mockSummary.suppliers.length > 0) {
+          setSelectedSupplier((prev) => prev || mockSummary.suppliers[0]!);
+        }
+      }
+    } catch (err: any) {
+      showNotification(err?.toString() || "Failed to load suppliers summary", "error");
+    } finally {
+      setLoadingSuppliers(false);
+    }
+  }, [isTauri, suppliers]);
+
+  const loadSupplierLedger = useCallback(async (supplierId: string) => {
+    setLoadingSupplierLedger(true);
+    try {
+      if (isTauri) {
+        const history = await invoke<SupplierLedgerHistory>("get_supplier_ledger_history", {
+          supplierId,
+        });
+        setSupplierLedgerHistory(history.entries);
+        setSelectedSupplier(history.supplier);
+      } else {
+        setSupplierLedgerHistory([
+          {
+            id: "sleg_mock_1",
+            supplierId,
+            entryType: "PURCHASE_CREDIT",
+            amountCents: 500000,
+            balanceBeforeCents: 0,
+            balanceAfterCents: 500000,
+            referenceType: "PURCHASE",
+            referenceId: "po_mock_001",
+            notes: "Initial inventory restock",
+            userId: "usr_admin",
+            userName: "admin",
+            createdAt: new Date(Date.now() - 86400000 * 3).toISOString(),
+          },
+        ]);
+      }
+    } catch (err: any) {
+      showNotification(err?.toString() || "Failed to load supplier ledger history", "error");
+    } finally {
+      setLoadingSupplierLedger(false);
+    }
+  }, [isTauri]);
+
+  const handleSelectSupplier = (supplier: SupplierItem) => {
+    setSelectedSupplier(supplier);
+    void loadSupplierLedger(supplier.id);
+  };
+
+  const handleOpenSupplierPaymentModal = () => {
+    if (!selectedSupplier) return;
+    if (selectedSupplier.currentOutstandingCents <= 0) {
+      showNotification("Supplier has no outstanding balance due to settle.", "info");
+      return;
+    }
+    setSupplierPaymentType("FULL");
+    setSupplierPaymentAmountRupees((selectedSupplier.currentOutstandingCents / 100).toFixed(2));
+    setSupplierPaymentMethod("CASH");
+    setSupplierPaymentNotes("");
+    setShowRecordSupplierPaymentModal(true);
+  };
+
+  const handlePrepareSupplierPayment = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!selectedSupplier) return;
+
+    const parsedRupees = parseFloat(supplierPaymentAmountRupees);
+    if (isNaN(parsedRupees) || parsedRupees <= 0) {
+      showNotification("Please enter a valid payment amount greater than zero", "error");
+      return;
+    }
+
+    const amountCents = Math.round(parsedRupees * 100);
+    if (amountCents > selectedSupplier.currentOutstandingCents) {
+      showNotification(
+        `Payment amount (₹${parsedRupees.toFixed(2)}) cannot exceed outstanding due (₹${(selectedSupplier.currentOutstandingCents / 100).toFixed(2)})`,
+        "error"
+      );
+      return;
+    }
+
+    setPreparingSupplierPayment(true);
+    try {
+      if (isTauri) {
+        const quote = await invoke<PreparedSupplierPaymentQuote>("prepare_supplier_payment", {
+          input: {
+            supplierId: selectedSupplier.id,
+            amountCents,
+            paymentMethod: supplierPaymentMethod,
+            notes: supplierPaymentNotes.trim() ? supplierPaymentNotes.trim() : null,
+          } as PrepareSupplierPaymentIpcInput,
+        });
+        setPreparedSupplierPaymentQuote(quote);
+        setShowRecordSupplierPaymentModal(false);
+      } else {
+        const balBefore = selectedSupplier.currentOutstandingCents;
+        const balAfter = balBefore - amountCents;
+        setPreparedSupplierPaymentQuote({
+          preparationToken: `prep_supp_mock_${Date.now()}`,
+          paymentId: `pmt_supp_mock_${Date.now()}`,
+          supplierId: selectedSupplier.id,
+          supplierName: selectedSupplier.name,
+          supplierPhone: selectedSupplier.phone,
+          amountCents,
+          balanceBeforeCents: balBefore,
+          balanceAfterCents: balAfter,
+          paymentMethod: supplierPaymentMethod,
+          notes: supplierPaymentNotes.trim() ? supplierPaymentNotes.trim() : null,
+          preparedAt: new Date().toISOString(),
+        });
+        setShowRecordSupplierPaymentModal(false);
+      }
+    } catch (err: any) {
+      showNotification(err?.toString() || "Failed to prepare supplier payment quote", "error");
+    } finally {
+      setPreparingSupplierPayment(false);
+    }
+  };
+
+  const handleConfirmSupplierPayment = async () => {
+    if (!preparedSupplierPaymentQuote) return;
+    setConfirmingSupplierPayment(true);
+    try {
+      if (isTauri) {
+        const receipt = await invoke<SupplierPaymentReceipt>("confirm_supplier_payment", {
+          input: {
+            preparationToken: preparedSupplierPaymentQuote.preparationToken,
+          } as ConfirmSupplierPaymentIpcInput,
+        });
+        setCompletedSupplierPaymentReceipt(receipt);
+        setPreparedSupplierPaymentQuote(null);
+        showNotification(`Payment of ₹${(receipt.amountCents / 100).toFixed(2)} recorded and settled!`, "success");
+        void loadSuppliersDirectory();
+        void loadSupplierLedger(receipt.supplierId);
+      } else {
+        const receipt: SupplierPaymentReceipt = {
+          paymentId: preparedSupplierPaymentQuote.paymentId,
+          supplierId: preparedSupplierPaymentQuote.supplierId,
+          supplierName: preparedSupplierPaymentQuote.supplierName,
+          supplierPhone: preparedSupplierPaymentQuote.supplierPhone,
+          amountCents: preparedSupplierPaymentQuote.amountCents,
+          balanceBeforeCents: preparedSupplierPaymentQuote.balanceBeforeCents,
+          balanceAfterCents: preparedSupplierPaymentQuote.balanceAfterCents,
+          paymentMethod: preparedSupplierPaymentQuote.paymentMethod,
+          notes: preparedSupplierPaymentQuote.notes,
+          paymentDate: new Date().toISOString(),
+          createdAt: new Date().toISOString(),
+        };
+        setCompletedSupplierPaymentReceipt(receipt);
+        setPreparedSupplierPaymentQuote(null);
+        showNotification("Supplier payment recorded in preview mode!", "success");
+      }
+    } catch (err: any) {
+      showNotification(err?.toString() || "Supplier payment confirmation failed", "error");
+    } finally {
+      setConfirmingSupplierPayment(false);
     }
   };
 
@@ -3181,6 +3408,23 @@ export default function App() {
             >
               <span>Purchases</span>
               {loadingPurchases && <span className="tab-badge">...</span>}
+            </button>
+          )}
+
+          {isPermitted("SUPPLIERS") && (
+            <button
+              className={`nav-tab-btn ${activeTab === "suppliers" ? "active" : ""}`}
+              onClick={() => {
+                setActiveTab("suppliers");
+                void loadSuppliersDirectory();
+              }}
+            >
+              <span>Suppliers</span>
+              {suppliersSummary && suppliersSummary.suppliers.filter((s) => s.currentOutstandingCents > 0).length > 0 && (
+                <span className="tab-badge" style={{ background: "rgba(239, 68, 68, 0.2)", color: "#f87171" }}>
+                  {suppliersSummary.suppliers.filter((s) => s.currentOutstandingCents > 0).length} Due
+                </span>
+              )}
             </button>
           )}
 
@@ -4550,6 +4794,267 @@ export default function App() {
                   {preparingPurchase ? "Validating..." : "Review & Prepare Purchase"}
                 </button>
               </div>
+            </section>
+          </div>
+        </main>
+      )}
+
+      {/* ======================================================================================== */}
+      {/* PACKAGE B / FEATURE 1: SUPPLIERS DIRECTORY & SUPPLIER PAYMENTS WORKSPACE                 */}
+      {/* ======================================================================================== */}
+      {activeTab === "suppliers" && (
+        <main className="purchase-workspace">
+          <div className="purchase-layout-grid">
+            {/* Left Column: Supplier Directory & Search */}
+            <section className="panel-card" style={{ display: "flex", flexDirection: "column" }}>
+              <div className="panel-header">
+                <div>
+                  <h2 className="panel-title">Supplier Directory</h2>
+                  <p className="panel-desc">Maintain vendor profiles, track outstanding payables, and record settlements.</p>
+                </div>
+                <div style={{ display: "flex", gap: "0.5rem" }}>
+                  <button
+                    type="button"
+                    className="btn btn-secondary"
+                    style={{ fontSize: "0.8rem", padding: "0.35rem 0.75rem" }}
+                    onClick={() => void loadSuppliersDirectory()}
+                    disabled={loadingSuppliers}
+                  >
+                    {loadingSuppliers ? "Refreshing..." : "Refresh"}
+                  </button>
+                  <button
+                    type="button"
+                    className="btn btn-primary"
+                    style={{ fontSize: "0.8rem", padding: "0.35rem 0.75rem" }}
+                    onClick={() => setShowAddSupplierModal(true)}
+                  >
+                    + New Supplier
+                  </button>
+                </div>
+              </div>
+
+              {/* Total Store-wide Supplier Outstanding Metric Banner */}
+              <div className="khata-summary-banner" style={{ background: "linear-gradient(135deg, rgba(99, 102, 241, 0.12) 0%, rgba(13, 20, 36, 0.85) 100%)", borderColor: "rgba(99, 102, 241, 0.3)" }}>
+                <div className="banner-metric">
+                  <span className="banner-label" style={{ color: "#a5b4fc" }}>Total Supplier Payables Outstanding</span>
+                  <div className="banner-amount" style={{ color: "#818cf8", textShadow: "0 0 12px rgba(99, 102, 241, 0.3)" }}>
+                    ₹{((suppliersSummary?.totalOutstandingCents ?? 0) / 100).toLocaleString("en-IN", { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
+                  </div>
+                </div>
+                <div className="banner-badge-group">
+                  <div className="banner-sub-pill">
+                    {(suppliersSummary?.suppliers ?? []).filter((s) => s.currentOutstandingCents > 0).length} Due Accounts
+                  </div>
+                  <div className="banner-sub-pill">
+                    {(suppliersSummary?.suppliers ?? []).length} Total Suppliers
+                  </div>
+                </div>
+              </div>
+
+              {/* Search Bar */}
+              <div style={{ marginBottom: "1rem" }}>
+                <input
+                  type="text"
+                  placeholder="Search suppliers by name or phone..."
+                  value={supplierSearchQuery}
+                  onChange={(e) => setSupplierSearchQuery(e.target.value)}
+                  className="input-field barcode-input"
+                  style={{ width: "100%" }}
+                />
+              </div>
+
+              {/* Supplier Cards List */}
+              <div className="khata-list-container" style={{ flex: 1, overflowY: "auto", display: "flex", flexDirection: "column", gap: "0.6rem" }}>
+                {(suppliersSummary?.suppliers ?? [])
+                  .filter((s) => {
+                    const q = supplierSearchQuery.toLowerCase().trim();
+                    if (!q) return true;
+                    return (
+                      s.name.toLowerCase().includes(q) ||
+                      (s.phone && s.phone.toLowerCase().includes(q))
+                    );
+                  })
+                  .map((supplier) => {
+                    const isSelected = selectedSupplier?.id === supplier.id;
+                    const hasDue = supplier.currentOutstandingCents > 0;
+                    return (
+                      <div
+                        key={supplier.id}
+                        className={`khata-customer-card ${isSelected ? "active-card" : ""}`}
+                        onClick={() => handleSelectSupplier(supplier)}
+                      >
+                        <div className="khata-card-header">
+                          <span className="khata-customer-name">{supplier.name}</span>
+                          <span className={`khata-status-badge ${hasDue ? "badge-due" : "badge-settled"}`}>
+                            {hasDue ? "PAYABLE DUE" : "SETTLED"}
+                          </span>
+                        </div>
+                        <div className="khata-card-meta">
+                          {supplier.phone && <span className="khata-phone">📞 {supplier.phone}</span>}
+                          {supplier.address && <span className="khata-address">📍 {supplier.address}</span>}
+                        </div>
+                        <div className="khata-card-footer">
+                          <span className="khata-balance-label">Outstanding Payable:</span>
+                          <span className={`khata-balance-amount ${hasDue ? "text-due" : "text-settled"}`}>
+                            ₹{(supplier.currentOutstandingCents / 100).toLocaleString("en-IN", { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
+                          </span>
+                        </div>
+                      </div>
+                    );
+                  })}
+                {(!suppliersSummary || suppliersSummary.suppliers.length === 0) && !loadingSuppliers && (
+                  <div className="empty-table-state">
+                    <div className="empty-text">No Suppliers Found</div>
+                    <div className="empty-hint">Registered trade suppliers and purchase vendors will appear here</div>
+                  </div>
+                )}
+              </div>
+            </section>
+
+            {/* Right Column: Supplier Detail & Deterministic Ledger History */}
+            <section className="panel-card" style={{ display: "flex", flexDirection: "column" }}>
+              {!selectedSupplier ? (
+                <div className="khata-empty-selection">
+                  <div className="khata-empty-icon">🏢</div>
+                  <h3 className="panel-title" style={{ fontSize: "1.15rem", marginBottom: "0.4rem" }}>
+                    Select a Supplier Account
+                  </h3>
+                  <p className="panel-desc" style={{ maxWidth: "380px", textAlign: "center" }}>
+                    Click on any supplier from the directory on the left to inspect their ledger history and record payments against outstanding balances.
+                  </p>
+                </div>
+              ) : (
+                <>
+                  {/* Selected Supplier Header Banner */}
+                  <div className="khata-detail-header">
+                    <div>
+                      <div style={{ display: "flex", alignItems: "center", gap: "0.5rem" }}>
+                        <h2 className="panel-title" style={{ fontSize: "1.35rem" }}>
+                          {selectedSupplier.name}
+                        </h2>
+                        <span className={`khata-status-badge ${selectedSupplier.currentOutstandingCents > 0 ? "badge-due" : "badge-settled"}`}>
+                          {selectedSupplier.currentOutstandingCents > 0 ? "PAYABLE DUE" : "SETTLED"}
+                        </span>
+                      </div>
+                      <div className="panel-desc" style={{ marginTop: "0.2rem" }}>
+                        {selectedSupplier.phone && <span>Phone: {selectedSupplier.phone} • </span>}
+                        {selectedSupplier.address && <span>Address: {selectedSupplier.address}</span>}
+                      </div>
+                    </div>
+
+                    <div className="khata-header-action-block">
+                      <div className="khata-balance-summary-box">
+                        <span className="balance-box-label">Current Outstanding Balance</span>
+                        <div className="balance-box-val" style={{ color: selectedSupplier.currentOutstandingCents > 0 ? "#f87171" : "#34d399" }}>
+                          ₹{(selectedSupplier.currentOutstandingCents / 100).toLocaleString("en-IN", { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
+                        </div>
+                      </div>
+                      <button
+                        type="button"
+                        className="btn btn-primary"
+                        onClick={handleOpenSupplierPaymentModal}
+                        disabled={selectedSupplier.currentOutstandingCents <= 0}
+                        style={{ height: "42px", padding: "0 1.25rem" }}
+                      >
+                        + Record Payment
+                      </button>
+                    </div>
+                  </div>
+
+                  {/* Ledger Table Section */}
+                  <div style={{ marginTop: "1rem", flex: 1, display: "flex", flexDirection: "column", minHeight: 0 }}>
+                    <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: "0.5rem" }}>
+                      <span className="form-section-title" style={{ fontSize: "0.85rem", textTransform: "uppercase", letterSpacing: "0.05em", color: "var(--text-secondary)" }}>
+                        Deterministic Supplier Ledger Audit Trail ({supplierLedgerHistory.length} entries)
+                      </span>
+                      {loadingSupplierLedger && <span style={{ fontSize: "0.75rem", color: "var(--accent-cyan)" }}>Loading ledger...</span>}
+                    </div>
+
+                    <div className="items-table-container" style={{ flex: 1, overflowY: "auto" }}>
+                      <table className="items-table">
+                        <thead>
+                          <tr>
+                            <th style={{ width: "16%" }}>Date &amp; Time</th>
+                            <th style={{ width: "16%" }}>Type</th>
+                            <th style={{ width: "16%" }}>Reference</th>
+                            <th style={{ width: "12%", textAlign: "right" }}>Payable (+)</th>
+                            <th style={{ width: "12%", textAlign: "right" }}>Settled (-)</th>
+                            <th style={{ width: "14%", textAlign: "right" }}>Balance</th>
+                            <th style={{ width: "14%" }}>Notes / Actor</th>
+                          </tr>
+                        </thead>
+                        <tbody>
+                          {supplierLedgerHistory.length === 0 ? (
+                            <tr>
+                              <td colSpan={7} className="empty-table-state">
+                                <div className="empty-text">No Ledger Records</div>
+                                <div className="empty-hint">Ledger entries will appear as purchases, returns, or payments occur</div>
+                              </td>
+                            </tr>
+                          ) : (
+                            supplierLedgerHistory.map((entry) => {
+                              const isPayableIncrease = entry.entryType === "PURCHASE_CREDIT";
+                              const isPayableReduction = entry.entryType === "PAYMENT_MADE" || entry.entryType === "RETURN_DEBIT";
+                              const dateObj = new Date(entry.createdAt);
+                              const formattedDate = dateObj.toLocaleDateString("en-IN", { month: "short", day: "numeric" });
+                              const formattedTime = dateObj.toLocaleTimeString("en-IN", { hour: "2-digit", minute: "2-digit" });
+
+                              return (
+                                <tr key={entry.id}>
+                                  <td>
+                                    <div style={{ fontWeight: 600 }}>{formattedDate}</div>
+                                    <div style={{ fontSize: "0.75rem", color: "var(--text-tertiary)" }}>{formattedTime}</div>
+                                  </td>
+                                  <td>
+                                    <span
+                                      className={`badge ${
+                                        entry.entryType === "PAYMENT_MADE"
+                                          ? "badge-success"
+                                          : entry.entryType === "PURCHASE_CREDIT"
+                                          ? "badge-warning"
+                                          : "badge-info"
+                                      }`}
+                                      style={{ fontSize: "0.7rem", padding: "0.2rem 0.5rem" }}
+                                    >
+                                      {entry.entryType === "PAYMENT_MADE"
+                                        ? "PAYMENT MADE"
+                                        : entry.entryType === "PURCHASE_CREDIT"
+                                        ? "PURCHASE INVOICE"
+                                        : "PURCHASE RETURN"}
+                                    </span>
+                                  </td>
+                                  <td>
+                                    <span style={{ fontFamily: "var(--font-mono)", fontSize: "0.75rem", color: "var(--text-secondary)" }}>
+                                      {entry.referenceType}: {entry.referenceId.slice(-8)}
+                                    </span>
+                                  </td>
+                                  <td style={{ textAlign: "right", fontFamily: "var(--font-mono)", color: isPayableIncrease ? "#f87171" : "var(--text-tertiary)" }}>
+                                    {isPayableIncrease ? `+₹${(entry.amountCents / 100).toFixed(2)}` : "—"}
+                                  </td>
+                                  <td style={{ textAlign: "right", fontFamily: "var(--font-mono)", color: isPayableReduction ? "#34d399" : "var(--text-tertiary)" }}>
+                                    {isPayableReduction ? `-₹${(entry.amountCents / 100).toFixed(2)}` : "—"}
+                                  </td>
+                                  <td style={{ textAlign: "right", fontFamily: "var(--font-mono)", fontWeight: 700 }}>
+                                    ₹{(entry.balanceAfterCents / 100).toFixed(2)}
+                                  </td>
+                                  <td>
+                                    <div style={{ fontSize: "0.8rem", color: "var(--text-primary)" }}>
+                                      {entry.notes || <span style={{ color: "var(--text-tertiary)", fontStyle: "italic" }}>No notes</span>}
+                                    </div>
+                                    <div style={{ fontSize: "0.7rem", color: "var(--text-secondary)" }}>
+                                      By: {entry.userName || entry.userId.slice(-6)}
+                                    </div>
+                                  </td>
+                                </tr>
+                              );
+                            })
+                          )}
+                        </tbody>
+                      </table>
+                    </div>
+                  </div>
+                </>
+              )}
             </section>
           </div>
         </main>
@@ -7235,6 +7740,351 @@ export default function App() {
                 type="button"
                 className="btn btn-primary"
                 onClick={() => setCompletedCustomerPaymentReceipt(null)}
+              >
+                Done
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* ======================================================================================== */}
+      {/* PACKAGE B / FEATURE 1: MODALS - RECORD SUPPLIER PAYMENT                                 */}
+      {/* ======================================================================================== */}
+      {showRecordSupplierPaymentModal && selectedSupplier && (
+        <div className="modal-backdrop">
+          <div className="modal-card" style={{ maxWidth: "460px" }}>
+            <div className="modal-header">
+              <div>
+                <h3 className="modal-title">Record Supplier Payment</h3>
+                <div className="header-subtitle">{selectedSupplier.name} {selectedSupplier.phone ? `(${selectedSupplier.phone})` : ""}</div>
+              </div>
+              <button
+                type="button"
+                className="modal-close"
+                onClick={() => setShowRecordSupplierPaymentModal(false)}
+              >
+                &times;
+              </button>
+            </div>
+
+            <form onSubmit={handlePrepareSupplierPayment}>
+              <div className="modal-body">
+                {/* Current Outstanding Due Notice Box */}
+                <div className="alert-box-info" style={{ background: "rgba(99, 102, 241, 0.1)", borderColor: "#6366f1", color: "#c7d2fe", marginBottom: "1rem" }}>
+                  <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
+                    <span>Current Outstanding Payable:</span>
+                    <strong style={{ fontSize: "1.05rem", color: "#818cf8" }}>
+                      ₹{(selectedSupplier.currentOutstandingCents / 100).toLocaleString("en-IN", { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
+                    </strong>
+                  </div>
+                </div>
+
+                {/* Payment Type: Full or Partial */}
+                <div className="form-group" style={{ marginBottom: "1rem" }}>
+                  <label className="field-label">Payment Type</label>
+                  <div style={{ display: "flex", gap: "0.5rem" }}>
+                    <button
+                      type="button"
+                      className={`btn ${supplierPaymentType === "FULL" ? "btn-primary" : "btn-secondary"}`}
+                      style={{ flex: 1 }}
+                      onClick={() => {
+                        setSupplierPaymentType("FULL");
+                        setSupplierPaymentAmountRupees((selectedSupplier.currentOutstandingCents / 100).toFixed(2));
+                      }}
+                    >
+                      Full Payment
+                    </button>
+                    <button
+                      type="button"
+                      className={`btn ${supplierPaymentType === "PARTIAL" ? "btn-primary" : "btn-secondary"}`}
+                      style={{ flex: 1 }}
+                      onClick={() => {
+                        setSupplierPaymentType("PARTIAL");
+                        setSupplierPaymentAmountRupees("");
+                      }}
+                    >
+                      Partial Payment
+                    </button>
+                  </div>
+                </div>
+
+                {/* Amount Input */}
+                <div className="form-group">
+                  <label className="field-label">
+                    Payment Amount (₹) <span className="label-required">* Mandatory</span>
+                  </label>
+                  <input
+                    type="number"
+                    step="0.01"
+                    min="0.01"
+                    max={(selectedSupplier.currentOutstandingCents / 100).toFixed(2)}
+                    required
+                    placeholder="0.00"
+                    value={supplierPaymentAmountRupees}
+                    onChange={(e) => setSupplierPaymentAmountRupees(e.target.value)}
+                    className="input-field"
+                    style={{ fontSize: "1.2rem", fontWeight: 700 }}
+                    autoFocus
+                  />
+                </div>
+
+                {/* Preset Amount Buttons (for Partial) */}
+                {supplierPaymentType === "PARTIAL" && (
+                  <div style={{ display: "flex", gap: "0.4rem", flexWrap: "wrap", marginBottom: "1rem" }}>
+                    {[1000, 5000, 10000, 25000].map((preset) => {
+                      const presetCents = preset * 100;
+                      if (presetCents >= selectedSupplier.currentOutstandingCents) return null;
+                      return (
+                        <button
+                          key={preset}
+                          type="button"
+                          className="btn btn-secondary"
+                          style={{ fontSize: "0.75rem", padding: "0.25rem 0.6rem" }}
+                          onClick={() => setSupplierPaymentAmountRupees(preset.toFixed(2))}
+                        >
+                          ₹{preset.toLocaleString("en-IN")}
+                        </button>
+                      );
+                    })}
+                  </div>
+                )}
+
+                {/* Payment Method */}
+                <div className="form-group">
+                  <label className="field-label">Payment Method *</label>
+                  <select
+                    value={supplierPaymentMethod}
+                    onChange={(e) => setSupplierPaymentMethod(e.target.value as PaymentMethod)}
+                    className="select-field"
+                  >
+                    <option value="CASH">CASH (Physical Currency)</option>
+                    <option value="UPI">UPI (Google Pay, PhonePe, Paytm)</option>
+                    <option value="BANK_TRANSFER">BANK TRANSFER (IMPS / NEFT)</option>
+                    <option value="CARD">CARD (Debit / Credit POS)</option>
+                    <option value="OTHER">OTHER (Cheque / Trade Credit)</option>
+                  </select>
+                </div>
+
+                {/* Free-text Merchant Notes */}
+                <div className="form-group">
+                  <label className="field-label">Merchant Note (Optional)</label>
+                  <input
+                    type="text"
+                    placeholder="e.g. Bank Ref #9123847, Part payment for Batch #04"
+                    value={supplierPaymentNotes}
+                    onChange={(e) => setSupplierPaymentNotes(e.target.value)}
+                    className="input-field"
+                  />
+                </div>
+              </div>
+
+              <div className="modal-footer">
+                <button
+                  type="button"
+                  className="btn btn-secondary"
+                  onClick={() => setShowRecordSupplierPaymentModal(false)}
+                  disabled={preparingSupplierPayment}
+                >
+                  Cancel
+                </button>
+                <button
+                  type="submit"
+                  className="btn btn-primary"
+                  disabled={preparingSupplierPayment || !supplierPaymentAmountRupees || parseFloat(supplierPaymentAmountRupees) <= 0}
+                >
+                  {preparingSupplierPayment ? "Preparing Quote..." : "Review Payment"}
+                </button>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
+
+      {/* ======================================================================================== */}
+      {/* PACKAGE B / FEATURE 1: MODALS - REVIEW SUPPLIER PAYMENT QUOTE                            */}
+      {/* ======================================================================================== */}
+      {preparedSupplierPaymentQuote && (
+        <div className="modal-backdrop">
+          <div className="modal-card" style={{ maxWidth: "480px" }}>
+            <div className="modal-header">
+              <div>
+                <h3 className="modal-title">Review Supplier Payment</h3>
+                <div className="header-subtitle">Quote Verification &amp; Confirmation Boundary</div>
+              </div>
+              <button
+                type="button"
+                className="modal-close"
+                onClick={() => setPreparedSupplierPaymentQuote(null)}
+              >
+                &times;
+              </button>
+            </div>
+
+            <div className="modal-body">
+              <div className="alert-box-info" style={{ background: "rgba(56, 189, 248, 0.08)", borderColor: "var(--accent-cyan)", color: "#bae6fd", marginBottom: "1.25rem" }}>
+                <p style={{ margin: 0, fontSize: "0.82rem", lineHeight: 1.5 }}>
+                  Review quote details before final confirmation. No database changes have been applied.
+                </p>
+              </div>
+
+              <div className="quote-summary-card">
+                <div className="quote-row">
+                  <span className="quote-label">Supplier Entity</span>
+                  <span className="quote-val" style={{ fontWeight: 700 }}>
+                    {preparedSupplierPaymentQuote.supplierName}
+                  </span>
+                </div>
+                {preparedSupplierPaymentQuote.supplierPhone && (
+                  <div className="quote-row">
+                    <span className="quote-label">Contact</span>
+                    <span className="quote-val">{preparedSupplierPaymentQuote.supplierPhone}</span>
+                  </div>
+                )}
+                <div className="quote-row">
+                  <span className="quote-label">Payment Method</span>
+                  <span className="quote-val badge badge-info">{preparedSupplierPaymentQuote.paymentMethod}</span>
+                </div>
+                {preparedSupplierPaymentQuote.notes && (
+                  <div className="quote-row">
+                    <span className="quote-label">Note</span>
+                    <span className="quote-val">{preparedSupplierPaymentQuote.notes}</span>
+                  </div>
+                )}
+
+                <div className="divider-dashed" style={{ margin: "0.75rem 0" }} />
+
+                <div className="quote-row">
+                  <span className="quote-label">Current Outstanding Payable:</span>
+                  <span className="quote-val">₹{(preparedSupplierPaymentQuote.balanceBeforeCents / 100).toFixed(2)}</span>
+                </div>
+                <div className="quote-row" style={{ fontSize: "1.05rem", fontWeight: 700 }}>
+                  <span className="quote-label" style={{ color: "var(--text-primary)" }}>Payment Amount:</span>
+                  <span className="quote-val" style={{ color: "var(--accent-emerald)" }}>
+                    -₹{(preparedSupplierPaymentQuote.amountCents / 100).toFixed(2)}
+                  </span>
+                </div>
+                <div className="quote-row" style={{ fontSize: "1.05rem", fontWeight: 700 }}>
+                  <span className="quote-label" style={{ color: "var(--text-primary)" }}>New Outstanding Balance:</span>
+                  <span className="quote-val" style={{ color: preparedSupplierPaymentQuote.balanceAfterCents === 0 ? "var(--accent-emerald)" : "#f87171" }}>
+                    ₹{(preparedSupplierPaymentQuote.balanceAfterCents / 100).toFixed(2)}
+                  </span>
+                </div>
+              </div>
+            </div>
+
+            <div className="modal-footer">
+              <button
+                type="button"
+                className="btn btn-secondary"
+                onClick={() => setPreparedSupplierPaymentQuote(null)}
+                disabled={confirmingSupplierPayment}
+              >
+                Cancel &amp; Dismiss
+              </button>
+              <button
+                type="button"
+                className="btn btn-primary"
+                onClick={handleConfirmSupplierPayment}
+                disabled={confirmingSupplierPayment}
+              >
+                {confirmingSupplierPayment ? "Settling..." : "Confirm & Record Payment"}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* ======================================================================================== */}
+      {/* PACKAGE B / FEATURE 1: MODALS - COMPLETED SUPPLIER PAYMENT RECEIPT                       */}
+      {/* ======================================================================================== */}
+      {completedSupplierPaymentReceipt && (
+        <div className="modal-backdrop">
+          <div className="modal-card" style={{ maxWidth: "440px" }}>
+            <div className="modal-header">
+              <div className="receipt-header">
+                <div className="receipt-check-icon">&#10003;</div>
+                <div>
+                  <h3 className="modal-title">Supplier Payment Settled</h3>
+                  <div className="header-subtitle">Voucher #{completedSupplierPaymentReceipt.paymentId}</div>
+                </div>
+              </div>
+              <button
+                type="button"
+                className="modal-close"
+                onClick={() => setCompletedSupplierPaymentReceipt(null)}
+              >
+                &times;
+              </button>
+            </div>
+
+            <div className="modal-body">
+              <div className="receipt-paper">
+                <div className="receipt-title">PAYMENT VOUCHER</div>
+                <div className="receipt-sub">Authoritative Supplier Disbursement</div>
+                <div className="divider-dashed" />
+
+                <div className="receipt-row">
+                  <span>Supplier:</span>
+                  <span style={{ fontWeight: 700 }}>{completedSupplierPaymentReceipt.supplierName}</span>
+                </div>
+                {completedSupplierPaymentReceipt.supplierPhone && (
+                  <div className="receipt-row">
+                    <span>Phone:</span>
+                    <span>{completedSupplierPaymentReceipt.supplierPhone}</span>
+                  </div>
+                )}
+                <div className="receipt-row">
+                  <span>Method:</span>
+                  <span>{completedSupplierPaymentReceipt.paymentMethod}</span>
+                </div>
+                <div className="receipt-row">
+                  <span>Date &amp; Time:</span>
+                  <span>{new Date(completedSupplierPaymentReceipt.paymentDate).toLocaleString("en-IN")}</span>
+                </div>
+                {completedSupplierPaymentReceipt.notes && (
+                  <div className="receipt-row">
+                    <span>Note:</span>
+                    <span>{completedSupplierPaymentReceipt.notes}</span>
+                  </div>
+                )}
+
+                <div className="divider-dashed" />
+
+                <div className="receipt-row">
+                  <span>Previous Payable Due:</span>
+                  <span>₹{(completedSupplierPaymentReceipt.balanceBeforeCents / 100).toFixed(2)}</span>
+                </div>
+                <div className="receipt-row receipt-total-row">
+                  <span>AMOUNT DISBURSED:</span>
+                  <span style={{ color: "var(--accent-emerald)" }}>₹{(completedSupplierPaymentReceipt.amountCents / 100).toFixed(2)}</span>
+                </div>
+                <div className="receipt-row" style={{ fontWeight: 600 }}>
+                  <span>Remaining Payable:</span>
+                  <span style={{ color: completedSupplierPaymentReceipt.balanceAfterCents === 0 ? "#10b981" : "#f87171" }}>
+                    ₹{(completedSupplierPaymentReceipt.balanceAfterCents / 100).toFixed(2)}
+                  </span>
+                </div>
+
+                <div className="divider-dashed" />
+                <div style={{ textAlign: "center", fontSize: "0.7rem", color: "#64748b" }}>
+                  Disbursement Executed • Ledger &amp; Audit Trail Updated
+                </div>
+              </div>
+            </div>
+
+            <div className="modal-footer">
+              <button
+                type="button"
+                className="btn btn-secondary"
+                onClick={() => window.print()}
+              >
+                Print Voucher
+              </button>
+              <button
+                type="button"
+                className="btn btn-primary"
+                onClick={() => setCompletedSupplierPaymentReceipt(null)}
               >
                 Done
               </button>

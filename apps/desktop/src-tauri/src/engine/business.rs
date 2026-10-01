@@ -326,12 +326,21 @@ impl BusinessEngine {
             });
         }
 
-        // Verify supplier exists and read outstanding balance
-        let current_outstanding_cents: i64 = conn.query_row(
-            "SELECT current_outstanding_cents FROM suppliers WHERE id = ?1",
-            params![request.supplier_id],
-            |row| row.get(0),
-        ).map_err(|_| EngineError::EntityNotFound(format!("Supplier {}", request.supplier_id)))?;
+        // Verify supplier exists, is active, and read outstanding balance
+        let (is_active, current_outstanding_cents): (i64, i64) = conn
+            .query_row(
+                "SELECT is_active, current_outstanding_cents FROM suppliers WHERE id = ?1",
+                params![request.supplier_id],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .map_err(|_| EngineError::EntityNotFound(format!("Supplier {}", request.supplier_id)))?;
+
+        if is_active != 1 {
+            return Err(EngineError::DatabaseError(format!(
+                "Supplier {} is inactive",
+                request.supplier_id
+            )));
+        }
 
         if request.amount_cents > current_outstanding_cents {
             return Err(EngineError::OverpaymentNotAllowed {

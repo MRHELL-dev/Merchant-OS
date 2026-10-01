@@ -459,13 +459,39 @@ impl TransactionEngine {
         let tx = conn.transaction()?;
         let now = format!("{:?}", std::time::SystemTime::now());
 
-        // 1. Update supplier payable balance
-        tx.execute(
-            "UPDATE suppliers SET current_outstanding_cents = ?1, updated_at = ?2 WHERE id = ?3",
-            params![cmd.balance_after_cents, now, cmd.supplier_id],
+        // 1. Authoritative re-read inside the transaction for concurrency protection
+        let current_outstanding_cents: i64 = tx
+            .query_row(
+                "SELECT current_outstanding_cents FROM suppliers WHERE id = ?1",
+                params![cmd.supplier_id],
+                |row| row.get(0),
+            )
+            .map_err(|_| EngineError::EntityNotFound(format!("Supplier {}", cmd.supplier_id)))?;
+
+        // 2. Concurrency check: Ensure payment does not exceed authoritative current balance
+        if current_outstanding_cents < cmd.amount_cents {
+            return Err(EngineError::OverpaymentNotAllowed {
+                owed: current_outstanding_cents,
+                attempted: cmd.amount_cents,
+            });
+        }
+
+        let rows_affected = tx.execute(
+            "UPDATE suppliers SET current_outstanding_cents = current_outstanding_cents - ?1, updated_at = ?2 WHERE id = ?3 AND current_outstanding_cents >= ?1",
+            params![cmd.amount_cents, now, cmd.supplier_id],
         )?;
 
-        // 2. Append to supplier ledger
+        if rows_affected == 0 {
+            return Err(EngineError::OverpaymentNotAllowed {
+                owed: current_outstanding_cents,
+                attempted: cmd.amount_cents,
+            });
+        }
+
+        let balance_before = current_outstanding_cents;
+        let balance_after = current_outstanding_cents - cmd.amount_cents;
+
+        // 3. Append to supplier ledger with authoritative snapshot balances
         let ledger_id = format!("{}_sleg", cmd.payment_id);
         tx.execute(
             "INSERT INTO supplier_ledger (id, supplier_id, entry_type, amount_cents, balance_before_cents, balance_after_cents, reference_type, reference_id, notes, user_id, created_at)
@@ -474,8 +500,8 @@ impl TransactionEngine {
                 ledger_id,
                 cmd.supplier_id,
                 cmd.amount_cents,
-                cmd.balance_before_cents,
-                cmd.balance_after_cents,
+                balance_before,
+                balance_after,
                 cmd.payment_id,
                 cmd.notes.as_deref().unwrap_or("Supplier dues payment"),
                 confirmed_by,
@@ -483,7 +509,7 @@ impl TransactionEngine {
             ],
         )?;
 
-        // 3. Insert payment record
+        // 4. Insert payment record
         tx.execute(
             "INSERT INTO payments (id, payment_type, related_entity_type, related_entity_id, amount_cents, payment_method, user_id, notes, created_at)
              VALUES (?1, 'SUPPLIER_DUES_SETTLEMENT', 'SUPPLIER', ?2, ?3, ?4, ?5, ?6, ?7)",
@@ -498,7 +524,7 @@ impl TransactionEngine {
             ],
         )?;
 
-        // 4. Audit log
+        // 5. Audit log
         let audit_id = format!("{}_audit", cmd.payment_id);
         tx.execute(
             "INSERT INTO audit_logs (id, user_id, action, entity_type, entity_id, details, created_at)
@@ -511,8 +537,8 @@ impl TransactionEngine {
                     "Supplier: {}, Amount: {}, Before: {}, After: {}, ConfirmedBy: {}",
                     cmd.supplier_id,
                     cmd.amount_cents,
-                    cmd.balance_before_cents,
-                    cmd.balance_after_cents,
+                    balance_before,
+                    balance_after,
                     confirmed.confirmed_by_user_id()
                 ),
                 now,

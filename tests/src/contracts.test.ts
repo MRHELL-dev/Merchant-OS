@@ -45,6 +45,14 @@ import type {
   StockCorrectionHistoryItem,
   StockCorrectionsSummary,
   CorrectionReason,
+  SupplierItem,
+  SuppliersSummary,
+  SupplierLedgerItem,
+  SupplierLedgerHistory,
+  PrepareSupplierPaymentIpcInput,
+  PreparedSupplierPaymentQuote,
+  ConfirmSupplierPaymentIpcInput,
+  SupplierPaymentReceipt,
 } from "@merchant-os/shared";
 import {
   systemMetadata,
@@ -999,6 +1007,96 @@ test("Contract Verification: BUILD 12 Offline Sync & Backup IPC contracts and in
   assert.equal(triggerInput.isInternetAvailable, true);
   assert.equal(validateInput.fileName, meta.fileName);
   assert.equal(restoreInput.fileName, meta.fileName);
+});
+
+test("Contract Verification: PACKAGE B / Feature 1 Supplier Payments IPC contracts and deterministic ledger", () => {
+  const sampleSupplier: SupplierItem = {
+    id: "supp_agro",
+    name: "Agro Seeds Ltd",
+    phone: "+919876543210",
+    address: "Warehouse 4, Mandi Yard",
+    currentOutstandingCents: 500000,
+    isActive: 1,
+    createdAt: "2026-09-13T10:00:00Z",
+    updatedAt: "2026-09-13T10:00:00Z",
+  };
+
+  const sampleSummary: SuppliersSummary = {
+    suppliers: [sampleSupplier],
+    totalOutstandingCents: 500000,
+  };
+  assert.equal(sampleSummary.suppliers.length, 1);
+  assert.equal(sampleSummary.totalOutstandingCents, 500000);
+
+  const sampleLedgerItem: SupplierLedgerItem = {
+    id: "sleg_001",
+    supplierId: "supp_agro",
+    entryType: "PAYMENT_MADE",
+    amountCents: 200000,
+    balanceBeforeCents: 500000,
+    balanceAfterCents: 300000,
+    referenceType: "PAYMENT",
+    referenceId: "pmt_supp_001",
+    notes: "Supplier dues instalment",
+    userId: "usr_admin",
+    userName: "admin",
+    createdAt: "2026-09-13T11:00:00Z",
+  };
+
+  const sampleHistory: SupplierLedgerHistory = {
+    supplier: sampleSupplier,
+    entries: [sampleLedgerItem],
+  };
+  assert.equal(sampleHistory.supplier.id, "supp_agro");
+  assert.equal(sampleHistory.entries.length, 1);
+  assert.equal(sampleHistory.entries[0]?.entryType, "PAYMENT_MADE");
+  assert.equal(sampleHistory.entries[0]?.balanceAfterCents, 300000);
+
+  const prepareInput: PrepareSupplierPaymentIpcInput = {
+    supplierId: "supp_agro",
+    amountCents: 200000,
+    paymentMethod: "BANK_TRANSFER",
+    notes: "Instalment via NEFT",
+  };
+  assert.equal(prepareInput.supplierId, "supp_agro");
+  assert.equal(prepareInput.amountCents, 200000);
+
+  const quote: PreparedSupplierPaymentQuote = {
+    preparationToken: "tok_supp_pmt_test",
+    paymentId: "pmt_supp_001",
+    supplierId: "supp_agro",
+    supplierName: "Agro Seeds Ltd",
+    supplierPhone: "+919876543210",
+    amountCents: 200000,
+    balanceBeforeCents: 500000,
+    balanceAfterCents: 300000,
+    paymentMethod: "BANK_TRANSFER",
+    notes: "Instalment via NEFT",
+    preparedAt: "2026-09-13T11:05:00Z",
+  };
+  assert.equal(quote.preparationToken, "tok_supp_pmt_test");
+  assert.equal(quote.balanceAfterCents, 300000);
+
+  const confirmInput: ConfirmSupplierPaymentIpcInput = {
+    preparationToken: quote.preparationToken,
+  };
+  assert.equal(confirmInput.preparationToken, "tok_supp_pmt_test");
+
+  const receipt: SupplierPaymentReceipt = {
+    paymentId: "pmt_supp_001",
+    supplierId: "supp_agro",
+    supplierName: "Agro Seeds Ltd",
+    supplierPhone: "+919876543210",
+    amountCents: 200000,
+    balanceBeforeCents: 500000,
+    balanceAfterCents: 300000,
+    paymentMethod: "BANK_TRANSFER",
+    notes: "Instalment via NEFT",
+    paymentDate: "2026-09-13T11:05:01Z",
+    createdAt: "2026-09-13T11:05:01Z",
+  };
+  assert.equal(receipt.paymentId, "pmt_supp_001");
+  assert.equal(receipt.balanceAfterCents, 300000);
 });
 
 

@@ -4,8 +4,9 @@ use crate::db::DatabaseManager;
 use crate::engine::{
     BusinessEngine, ConfirmPurchaseRequest, ConfirmSaleRequest, ConvertOrderToSaleRequest,
     EngineError, Prepared, PreparedCustomerPayment, PreparedOrderConversion, PreparedPurchase,
-    PreparedSale, PreparedStockCorrection, PurchaseItemRequest, RecordCustomerPaymentRequest,
-    RecordStockCorrectionRequest, SaleItemRequest, TransactionEngine,
+    PreparedSale, PreparedStockCorrection, PreparedSupplierPayment, PurchaseItemRequest,
+    RecordCustomerPaymentRequest, RecordStockCorrectionRequest, RecordSupplierPaymentRequest,
+    SaleItemRequest, TransactionEngine,
 };
 use argon2::password_hash::rand_core::{OsRng, RngCore};
 use rusqlite::params;
@@ -66,6 +67,15 @@ impl AuthSession {
 
     /// Explicitly terminates active session and purges any prepared customer payments owned by this user.
     pub fn logout_customer_payments(&self, cache: &PreparedCustomerPaymentCache) {
+        if let Ok(mut guard) = self.current_user.lock() {
+            if let Some(user) = guard.take() {
+                cache.clear_for_user(user.user_id());
+            }
+        }
+    }
+
+    /// Explicitly terminates active session and purges any prepared supplier payments owned by this user.
+    pub fn logout_supplier_payments(&self, cache: &PreparedSupplierPaymentCache) {
         if let Ok(mut guard) = self.current_user.lock() {
             if let Some(user) = guard.take() {
                 cache.clear_for_user(user.user_id());
@@ -228,6 +238,45 @@ impl Default for PreparedCustomerPaymentCache {
 }
 
 impl PreparedCustomerPaymentCache {
+    pub fn clear_for_user(&self, user_id: &str) {
+        if let Ok(mut entries) = self.entries.lock() {
+            entries.retain(|(uid, _), _| uid != user_id);
+        }
+    }
+}
+
+/// A prepared supplier payment held in memory awaiting explicit merchant confirmation.
+/// Bound strictly to the session user that created it.
+#[derive(Clone)]
+pub struct CachedPreparedSupplierPayment {
+    pub owner_user_id: String,
+    pub prepared: Prepared<PreparedSupplierPayment>,
+    pub supplier_id: String,
+    pub supplier_name: String,
+    pub supplier_phone: Option<String>,
+    pub amount_cents: i64,
+    pub payment_method: String,
+    pub notes: Option<String>,
+    pub balance_before_cents: i64,
+    pub balance_after_cents: i64,
+}
+
+/// Server-side temporary cache for prepared supplier payments.
+/// Bound strictly to session ownership: keyed by (owner_user_id, preparation_token).
+/// Single-use lifecycle: consumed on confirmation; evicted on logout.
+pub struct PreparedSupplierPaymentCache {
+    pub entries: Mutex<HashMap<(String, String), CachedPreparedSupplierPayment>>,
+}
+
+impl Default for PreparedSupplierPaymentCache {
+    fn default() -> Self {
+        Self {
+            entries: Mutex::new(HashMap::new()),
+        }
+    }
+}
+
+impl PreparedSupplierPaymentCache {
     pub fn clear_for_user(&self, user_id: &str) {
         if let Ok(mut entries) = self.entries.lock() {
             entries.retain(|(uid, _), _| uid != user_id);
@@ -797,6 +846,99 @@ pub struct CustomerPaymentReceipt {
     pub customer_id: String,
     pub customer_name: String,
     pub customer_phone: Option<String>,
+    pub amount_cents: i64,
+    pub balance_before_cents: i64,
+    pub balance_after_cents: i64,
+    pub payment_method: String,
+    pub notes: Option<String>,
+    pub payment_date: String,
+    pub created_at: String,
+}
+
+// --- PACKAGE B / FEATURE 1: Supplier Payments Contracts ---
+
+#[derive(Serialize, Deserialize, Clone, Debug)]
+#[serde(rename_all = "camelCase")]
+pub struct SupplierItem {
+    pub id: String,
+    pub name: String,
+    pub phone: Option<String>,
+    pub address: Option<String>,
+    pub current_outstanding_cents: i64,
+    pub is_active: i64,
+    pub created_at: String,
+    pub updated_at: String,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug)]
+#[serde(rename_all = "camelCase")]
+pub struct SuppliersSummary {
+    pub suppliers: Vec<SupplierItem>,
+    pub total_outstanding_cents: i64,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug)]
+#[serde(rename_all = "camelCase")]
+pub struct SupplierLedgerItem {
+    pub id: String,
+    pub supplier_id: String,
+    pub entry_type: String,
+    pub amount_cents: i64,
+    pub balance_before_cents: i64,
+    pub balance_after_cents: i64,
+    pub reference_type: String,
+    pub reference_id: String,
+    pub notes: Option<String>,
+    pub user_id: String,
+    pub user_name: Option<String>,
+    pub created_at: String,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug)]
+#[serde(rename_all = "camelCase")]
+pub struct SupplierLedgerHistory {
+    pub supplier: SupplierItem,
+    pub entries: Vec<SupplierLedgerItem>,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug)]
+#[serde(rename_all = "camelCase")]
+pub struct PrepareSupplierPaymentIpcInput {
+    pub supplier_id: String,
+    pub amount_cents: i64,
+    pub payment_method: String,
+    pub notes: Option<String>,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug)]
+#[serde(rename_all = "camelCase")]
+pub struct PreparedSupplierPaymentQuote {
+    pub preparation_token: String,
+    pub payment_id: String,
+    pub supplier_id: String,
+    pub supplier_name: String,
+    pub supplier_phone: Option<String>,
+    pub amount_cents: i64,
+    pub balance_before_cents: i64,
+    pub balance_after_cents: i64,
+    pub payment_method: String,
+    pub notes: Option<String>,
+    pub prepared_at: String,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug)]
+#[serde(rename_all = "camelCase")]
+pub struct ConfirmSupplierPaymentIpcInput {
+    pub preparation_token: String,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug)]
+#[serde(rename_all = "camelCase")]
+pub struct SupplierPaymentReceipt {
+    pub payment_id: String,
+    pub supplier_id: String,
+    pub supplier_name: String,
+    pub supplier_phone: Option<String>,
     pub amount_cents: i64,
     pub balance_before_cents: i64,
     pub balance_after_cents: i64,
@@ -2765,6 +2907,343 @@ pub fn confirm_customer_payment(
     input: ConfirmCustomerPaymentIpcInput,
 ) -> Result<CustomerPaymentReceipt, String> {
     confirm_customer_payment_inner(&db, &session, &cache, input)
+}
+
+// ================================================================================================
+// PACKAGE B / FEATURE 1: SUPPLIER PAYMENTS & DIRECTORY COMMANDS
+// ================================================================================================
+
+pub fn get_suppliers_summary_inner(
+    db: &DatabaseManager,
+    session: &AuthSession,
+) -> Result<SuppliersSummary, String> {
+    let identity = session.get_identity()?;
+
+    db.with_connection(|conn| {
+        AuthorizationService::authorize(conn, &identity, PermissionKey::Suppliers.as_str())?;
+
+        let mut stmt = conn.prepare(
+            "SELECT id, name, phone, address, current_outstanding_cents, is_active, created_at, updated_at
+             FROM suppliers
+             WHERE is_active = 1
+             ORDER BY name ASC, id ASC",
+        )?;
+
+        let suppliers = stmt
+            .query_map([], |row| {
+                Ok(SupplierItem {
+                    id: row.get(0)?,
+                    name: row.get(1)?,
+                    phone: row.get(2)?,
+                    address: row.get(3)?,
+                    current_outstanding_cents: row.get(4)?,
+                    is_active: row.get(5)?,
+                    created_at: row.get(6)?,
+                    updated_at: row.get(7)?,
+                })
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+
+        let total_outstanding_cents = suppliers.iter().map(|s| s.current_outstanding_cents).sum();
+
+        Ok(SuppliersSummary {
+            suppliers,
+            total_outstanding_cents,
+        })
+    })
+    .map_err(|e| e.to_string())
+}
+
+pub fn get_supplier_ledger_history_inner(
+    db: &DatabaseManager,
+    session: &AuthSession,
+    supplier_id: String,
+) -> Result<SupplierLedgerHistory, String> {
+    let identity = session.get_identity()?;
+
+    db.with_connection(|conn| {
+        AuthorizationService::authorize(conn, &identity, PermissionKey::Suppliers.as_str())?;
+
+        let supplier = conn
+            .query_row(
+                "SELECT id, name, phone, address, current_outstanding_cents, is_active, created_at, updated_at
+                 FROM suppliers
+                 WHERE id = ?1",
+                params![supplier_id],
+                |row| {
+                    Ok(SupplierItem {
+                        id: row.get(0)?,
+                        name: row.get(1)?,
+                        phone: row.get(2)?,
+                        address: row.get(3)?,
+                        current_outstanding_cents: row.get(4)?,
+                        is_active: row.get(5)?,
+                        created_at: row.get(6)?,
+                        updated_at: row.get(7)?,
+                    })
+                },
+            )
+            .map_err(|_| EngineError::EntityNotFound(format!("Supplier {}", supplier_id)))?;
+
+        let mut stmt = conn.prepare(
+            "SELECT l.id, l.supplier_id, l.entry_type, l.amount_cents, l.balance_before_cents,
+                    l.balance_after_cents, l.reference_type, l.reference_id, l.notes,
+                    l.user_id, u.username, l.created_at
+             FROM supplier_ledger l
+             LEFT JOIN users u ON l.user_id = u.id
+             WHERE l.supplier_id = ?1
+             ORDER BY l.created_at DESC, l.id DESC",
+        )?;
+
+        let entries = stmt
+            .query_map(params![supplier_id], |row| {
+                Ok(SupplierLedgerItem {
+                    id: row.get(0)?,
+                    supplier_id: row.get(1)?,
+                    entry_type: row.get(2)?,
+                    amount_cents: row.get(3)?,
+                    balance_before_cents: row.get(4)?,
+                    balance_after_cents: row.get(5)?,
+                    reference_type: row.get(6)?,
+                    reference_id: row.get(7)?,
+                    notes: row.get(8)?,
+                    user_id: row.get(9)?,
+                    user_name: row.get(10)?,
+                    created_at: row.get(11)?,
+                })
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+
+        Ok(SupplierLedgerHistory { supplier, entries })
+    })
+    .map_err(|e| e.to_string())
+}
+
+pub fn prepare_supplier_payment_inner(
+    db: &DatabaseManager,
+    session: &AuthSession,
+    cache: &PreparedSupplierPaymentCache,
+    input: PrepareSupplierPaymentIpcInput,
+) -> Result<PreparedSupplierPaymentQuote, String> {
+    let identity = session.get_identity()?;
+
+    if input.amount_cents <= 0 {
+        return Err("Supplier payment amount must be strictly positive".to_string());
+    }
+
+    let norm_method = input.payment_method.trim().to_uppercase();
+    let valid_methods = ["CASH", "UPI", "BANK_TRANSFER", "CARD", "OTHER"];
+    if !valid_methods.contains(&norm_method.as_str()) {
+        return Err(format!(
+            "Invalid payment method '{}'. Valid methods: {:?}",
+            input.payment_method, valid_methods
+        ));
+    }
+
+    let (quote, cached_item) = db
+        .with_connection(|conn| {
+            AuthorizationService::authorize(conn, &identity, PermissionKey::Suppliers.as_str())?;
+
+            let (name, phone, is_active, current_outstanding): (String, Option<String>, i64, i64) = conn
+                .query_row(
+                    "SELECT name, phone, is_active, current_outstanding_cents FROM suppliers WHERE id = ?1",
+                    params![input.supplier_id],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+                )
+                .map_err(|_| EngineError::EntityNotFound(format!("Supplier {}", input.supplier_id)))?;
+
+            if is_active != 1 {
+                return Err(EngineError::DatabaseError(format!("Supplier {} is inactive", input.supplier_id)));
+            }
+
+            if input.amount_cents > current_outstanding {
+                return Err(EngineError::OverpaymentNotAllowed {
+                    owed: current_outstanding,
+                    attempted: input.amount_cents,
+                });
+            }
+
+            let payment_id = format!(
+                "pmt_{}",
+                SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .unwrap()
+                    .as_nanos()
+            );
+
+            let engine_req = RecordSupplierPaymentRequest {
+                payment_id: payment_id.clone(),
+                supplier_id: input.supplier_id.clone(),
+                amount_cents: input.amount_cents,
+                payment_method: norm_method.clone(),
+                user_id: identity.user_id().to_string(),
+                notes: input.notes.clone(),
+            };
+
+            let prepared = BusinessEngine::prepare_supplier_payment(conn, &identity, engine_req)?;
+            let prep_token = generate_preparation_token();
+
+            let quote = PreparedSupplierPaymentQuote {
+                preparation_token: prep_token.clone(),
+                payment_id: prepared.payload.payment_id.clone(),
+                supplier_id: prepared.payload.supplier_id.clone(),
+                supplier_name: name.clone(),
+                supplier_phone: phone.clone(),
+                amount_cents: prepared.payload.amount_cents,
+                balance_before_cents: prepared.payload.balance_before_cents,
+                balance_after_cents: prepared.payload.balance_after_cents,
+                payment_method: norm_method.clone(),
+                notes: input.notes.clone(),
+                prepared_at: prepared.prepared_at.clone(),
+            };
+
+            let cached = CachedPreparedSupplierPayment {
+                owner_user_id: identity.user_id().to_string(),
+                prepared,
+                supplier_id: quote.supplier_id.clone(),
+                supplier_name: name,
+                supplier_phone: phone,
+                amount_cents: quote.amount_cents,
+                payment_method: norm_method,
+                notes: quote.notes.clone(),
+                balance_before_cents: quote.balance_before_cents,
+                balance_after_cents: quote.balance_after_cents,
+            };
+
+            Ok((quote, (prep_token, cached)))
+        })
+        .map_err(|e| e.to_string())?;
+
+    let (prep_token, cached_entry) = cached_item;
+    let mut cache_guard = cache.entries.lock().map_err(|e| e.to_string())?;
+    cache_guard.insert((identity.user_id().to_string(), prep_token), cached_entry);
+
+    Ok(quote)
+}
+
+pub fn confirm_supplier_payment_inner(
+    db: &DatabaseManager,
+    session: &AuthSession,
+    cache: &PreparedSupplierPaymentCache,
+    input: ConfirmSupplierPaymentIpcInput,
+) -> Result<SupplierPaymentReceipt, String> {
+    let identity = session.get_identity()?;
+
+    // 1. Single-use consumption
+    let cached = {
+        let mut cache_guard = cache.entries.lock().map_err(|e| e.to_string())?;
+        cache_guard
+            .remove(&(identity.user_id().to_string(), input.preparation_token.clone()))
+            .ok_or_else(|| {
+                "StaleOrInvalidPreparation: Prepared supplier payment not found, already confirmed, or owned by another session".to_string()
+            })?
+    };
+
+    // 2. Revalidation before transaction
+    db.with_connection(|conn| {
+        AuthorizationService::authorize(conn, &identity, PermissionKey::Suppliers.as_str())?;
+
+        let (is_active, current_outstanding): (i64, i64) = conn
+            .query_row(
+                "SELECT is_active, current_outstanding_cents FROM suppliers WHERE id = ?1",
+                params![cached.supplier_id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .map_err(|_| EngineError::EntityNotFound(format!("Supplier {}", cached.supplier_id)))?;
+
+        if is_active != 1 {
+            return Err(EngineError::DatabaseError(format!("Supplier {} is no longer active", cached.supplier_id)));
+        }
+
+        if cached.amount_cents > current_outstanding {
+            return Err(EngineError::OverpaymentNotAllowed {
+                owed: current_outstanding,
+                attempted: cached.amount_cents,
+            });
+        }
+
+        let target_payment_id = cached.prepared.payload.payment_id.clone();
+        let confirmed = cached.prepared.confirm(&identity);
+
+        TransactionEngine::execute_supplier_payment(conn, confirmed)?;
+
+        // 3. Build authoritative receipt from committed state
+        let receipt = conn.query_row(
+            "SELECT p.id, p.related_entity_id, s.name, s.phone, p.amount_cents,
+                    s.current_outstanding_cents, p.payment_method, p.notes, p.created_at
+             FROM payments p
+             JOIN suppliers s ON p.related_entity_id = s.id
+             WHERE p.id = ?1",
+            params![target_payment_id],
+            |r| {
+                let p_id: String = r.get(0)?;
+                let s_id: String = r.get(1)?;
+                let s_name: String = r.get(2)?;
+                let s_phone: Option<String> = r.get(3)?;
+                let amt: i64 = r.get(4)?;
+                let bal_after: i64 = r.get(5)?;
+                let method: String = r.get(6)?;
+                let notes: Option<String> = r.get(7)?;
+                let created_at: String = r.get(8)?;
+
+                let bal_before = bal_after + amt;
+
+                Ok(SupplierPaymentReceipt {
+                    payment_id: p_id,
+                    supplier_id: s_id,
+                    supplier_name: s_name,
+                    supplier_phone: s_phone,
+                    amount_cents: amt,
+                    balance_before_cents: bal_before,
+                    balance_after_cents: bal_after,
+                    payment_method: method,
+                    notes,
+                    payment_date: created_at.clone(),
+                    created_at,
+                })
+            },
+        )?;
+
+        Ok(receipt)
+    })
+    .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub fn get_suppliers_summary(
+    db: tauri::State<DatabaseManager>,
+    session: tauri::State<AuthSession>,
+) -> Result<SuppliersSummary, String> {
+    get_suppliers_summary_inner(&db, &session)
+}
+
+#[tauri::command]
+pub fn get_supplier_ledger_history(
+    db: tauri::State<DatabaseManager>,
+    session: tauri::State<AuthSession>,
+    supplier_id: String,
+) -> Result<SupplierLedgerHistory, String> {
+    get_supplier_ledger_history_inner(&db, &session, supplier_id)
+}
+
+#[tauri::command]
+pub fn prepare_supplier_payment(
+    db: tauri::State<DatabaseManager>,
+    session: tauri::State<AuthSession>,
+    cache: tauri::State<PreparedSupplierPaymentCache>,
+    input: PrepareSupplierPaymentIpcInput,
+) -> Result<PreparedSupplierPaymentQuote, String> {
+    prepare_supplier_payment_inner(&db, &session, &cache, input)
+}
+
+#[tauri::command]
+pub fn confirm_supplier_payment(
+    db: tauri::State<DatabaseManager>,
+    session: tauri::State<AuthSession>,
+    cache: tauri::State<PreparedSupplierPaymentCache>,
+    input: ConfirmSupplierPaymentIpcInput,
+) -> Result<SupplierPaymentReceipt, String> {
+    confirm_supplier_payment_inner(&db, &session, &cache, input)
 }
 
 // ================================================================================================

@@ -4,8 +4,8 @@ use crate::auth::{AuthenticatedIdentity, Role};
 use crate::engine::{
     BusinessEngine, ConfirmPurchaseRequest, ConfirmSaleRequest, ConvertOrderToSaleRequest,
     EngineError, ProcessCustomerReturnRequest, ProcessSupplierReturnRequest,
-    PurchaseItemRequest, RecordPaymentRequest, RecordStockCorrectionRequest, ReturnItemRequest,
-    SaleItemRequest, TransactionEngine,
+    PurchaseItemRequest, RecordPaymentRequest, RecordStockCorrectionRequest,
+    RecordSupplierPaymentRequest, ReturnItemRequest, SaleItemRequest, TransactionEngine,
 };
 
 /// Re-export EngineError as BusinessError for backward compatibility.
@@ -246,4 +246,33 @@ pub fn record_payment(
     let prepared = BusinessEngine::prepare_payment(conn, &identity, req)?;
     let confirmed = prepared.confirm(&identity);
     TransactionEngine::execute_payment(conn, confirmed)
+}
+
+// ------------------------------------------------------------------------------------------------
+// 8. RECORD SUPPLIER PAYMENT (ADAPTER)
+// ------------------------------------------------------------------------------------------------
+pub fn record_supplier_payment(
+    conn: &mut Connection,
+    payment_id: &str,
+    supplier_id: &str,
+    amount_cents: i64,
+    payment_method: &str,
+    user_id: &str,
+    notes: Option<&str>,
+) -> Result<(), BusinessError> {
+    let identity = resolve_identity(conn, user_id)?;
+
+    let req = RecordSupplierPaymentRequest {
+        payment_id: payment_id.to_string(),
+        supplier_id: supplier_id.to_string(),
+        amount_cents,
+        payment_method: payment_method.to_string(),
+        user_id: user_id.to_string(),
+        notes: notes.map(|s| s.to_string()),
+    };
+
+    let prepared = BusinessEngine::prepare_supplier_payment(conn, &identity, req)?;
+    let confirmed = prepared.confirm(&identity);
+    TransactionEngine::execute_supplier_payment(conn, confirmed)?;
+    Ok(())
 }

@@ -920,6 +920,83 @@ export interface CustomerPaymentReceipt {
   createdAt: string;
 }
 
+// --- PACKAGE B / FEATURE 1: Supplier Payments IPC Contracts ---
+
+export interface SupplierItem {
+  id: string;
+  name: string;
+  phone: string | null;
+  address: string | null;
+  currentOutstandingCents: number;
+  isActive: number;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface SuppliersSummary {
+  suppliers: SupplierItem[];
+  totalOutstandingCents: number;
+}
+
+export interface SupplierLedgerItem {
+  id: string;
+  supplierId: string;
+  entryType: SupplierLedgerEntryType;
+  amountCents: number;
+  balanceBeforeCents: number;
+  balanceAfterCents: number;
+  referenceType: "PURCHASE" | "PAYMENT" | "RETURN";
+  referenceId: string;
+  notes: string | null;
+  userId: string;
+  userName?: string;
+  createdAt: string;
+}
+
+export interface SupplierLedgerHistory {
+  supplier: SupplierItem;
+  entries: SupplierLedgerItem[];
+}
+
+export interface PrepareSupplierPaymentIpcInput {
+  supplierId: string;
+  amountCents: number;
+  paymentMethod: PaymentMethod;
+  notes?: string | null;
+}
+
+export interface PreparedSupplierPaymentQuote {
+  preparationToken: string;
+  paymentId: string;
+  supplierId: string;
+  supplierName: string;
+  supplierPhone: string | null;
+  amountCents: number;
+  balanceBeforeCents: number;
+  balanceAfterCents: number;
+  paymentMethod: PaymentMethod;
+  notes: string | null;
+  preparedAt: string;
+}
+
+export interface ConfirmSupplierPaymentIpcInput {
+  preparationToken: string;
+}
+
+export interface SupplierPaymentReceipt {
+  paymentId: string;
+  supplierId: string;
+  supplierName: string;
+  supplierPhone: string | null;
+  amountCents: number;
+  balanceBeforeCents: number;
+  balanceAfterCents: number;
+  paymentMethod: PaymentMethod;
+  notes: string | null;
+  paymentDate: string;
+  createdAt: string;
+}
+
 // --- BUILD 09: Customer Orders IPC Contracts ---
 
 export interface CustomerOrderItemInput {
