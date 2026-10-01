@@ -1,12 +1,25 @@
 use rusqlite::{params, Connection};
+use serde::{Deserialize, Serialize};
 
-use super::authorization::AuthorizationService;
+use super::authorization::{AuthorizationService, PermissionKey};
 use super::error::AuthError;
 use super::identity::{AuthenticatedIdentity, Role};
 use super::password::{hash_password, hash_security_answer, verify_password, verify_security_answer};
 
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct EmployeeSummaryDto {
+    pub id: String,
+    pub username: String,
+    pub is_active: bool,
+    pub permissions_count: usize,
+    pub permissions: Vec<String>,
+    pub created_at: String,
+}
+
 
 static AUDIT_COUNTER: AtomicU64 = AtomicU64::new(1);
 
@@ -256,6 +269,14 @@ impl AuthService {
         // Enforce Admin authority
         AuthorizationService::require_admin(admin_identity, "set permission")?;
 
+        // Validate feature_key is one of the canonical PermissionKey variants
+        if PermissionKey::from_str(feature_key).is_none() {
+            return Err(AuthError::DatabaseError(format!(
+                "Invalid permission key: '{}'",
+                feature_key
+            )));
+        }
+
         // Verify target employee exists and is an Employee
         let role_str: String = conn
             .query_row(
@@ -285,14 +306,26 @@ impl AuthService {
         )?;
 
         let audit_id = next_audit_id(&format!("audit_perm_{}", perm_id));
+        let action = if is_enabled {
+            "PERMISSION_GRANTED"
+        } else {
+            "PERMISSION_REVOKED"
+        };
+        let details = if is_enabled {
+            format!("Permission '{}' granted to employee '{}'", feature_key, employee_user_id)
+        } else {
+            format!("Permission '{}' revoked from employee '{}'", feature_key, employee_user_id)
+        };
+
         tx.execute(
             "INSERT INTO audit_logs (id, user_id, action, entity_type, entity_id, details, created_at)
-             VALUES (?1, ?2, 'PERMISSION_CHANGED', 'permissions', ?3, ?4, ?5)",
+             VALUES (?1, ?2, ?3, 'permissions', ?4, ?5, ?6)",
             params![
                 audit_id,
                 admin_identity.user_id(),
+                action,
                 perm_id,
-                format!("Feature '{}' set to enabled={}", feature_key, is_enabled),
+                details,
                 now,
             ],
         )?;
@@ -300,6 +333,186 @@ impl AuthService {
         tx.commit()?;
         Ok(())
     }
+
+    pub fn set_employee_status(
+        conn: &mut Connection,
+        admin_identity: &AuthenticatedIdentity,
+        employee_user_id: &str,
+        is_active: bool,
+    ) -> Result<(), AuthError> {
+        AuthorizationService::require_admin(admin_identity, "set employee status")?;
+
+        let role_str: String = conn
+            .query_row(
+                "SELECT role FROM users WHERE id = ?1",
+                params![employee_user_id],
+                |row| row.get(0),
+            )
+            .map_err(|_| AuthError::DatabaseError(format!("User {} not found", employee_user_id)))?;
+
+        if role_str != "EMPLOYEE" {
+            return Err(AuthError::AdminAuthorizationRequired(
+                "Only Employee accounts can be enabled or disabled".to_string(),
+            ));
+        }
+
+        let active_int: i64 = if is_active { 1 } else { 0 };
+        let now = format!("{:?}", std::time::SystemTime::now());
+        let action = if is_active {
+            "EMPLOYEE_ENABLED"
+        } else {
+            "EMPLOYEE_DISABLED"
+        };
+
+        let tx = conn.transaction()?;
+
+        tx.execute(
+            "UPDATE users SET is_active = ?1, updated_at = ?2 WHERE id = ?3",
+            params![active_int, now, employee_user_id],
+        )?;
+
+        let audit_id = next_audit_id(&format!("audit_emp_status_{}", employee_user_id));
+        tx.execute(
+            "INSERT INTO audit_logs (id, user_id, action, entity_type, entity_id, details, created_at)
+             VALUES (?1, ?2, ?3, 'users', ?4, ?5, ?6)",
+            params![
+                audit_id,
+                admin_identity.user_id(),
+                action,
+                employee_user_id,
+                format!(
+                    "Employee '{}' status set to is_active={}",
+                    employee_user_id, is_active
+                ),
+                now,
+            ],
+        )?;
+
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn get_employees(
+        conn: &Connection,
+        admin_identity: &AuthenticatedIdentity,
+    ) -> Result<Vec<EmployeeSummaryDto>, AuthError> {
+        AuthorizationService::require_admin(admin_identity, "get employees")?;
+
+        let mut stmt = conn.prepare(
+            "SELECT id, username, is_active, created_at FROM users WHERE role = 'EMPLOYEE' ORDER BY created_at ASC",
+        )?;
+
+        let emp_rows = stmt.query_map([], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, i64>(2)?,
+                row.get::<_, String>(3)?,
+            ))
+        })?;
+
+        let mut employees = Vec::new();
+        for r in emp_rows {
+            let (id, username, is_active, created_at) = r?;
+            let mut perm_stmt = conn.prepare(
+                "SELECT feature_key FROM permissions WHERE user_id = ?1 AND is_enabled = 1 ORDER BY feature_key ASC",
+            )?;
+            let perm_rows = perm_stmt.query_map(params![id], |prow| prow.get::<_, String>(0))?;
+            let mut permissions = Vec::new();
+            for p in perm_rows {
+                permissions.push(p?);
+            }
+
+            employees.push(EmployeeSummaryDto {
+                permissions_count: permissions.len(),
+                id,
+                username,
+                is_active: is_active == 1,
+                permissions,
+                created_at,
+            });
+        }
+
+        Ok(employees)
+    }
+
+    pub fn get_employee_summary(
+        conn: &Connection,
+        employee_user_id: &str,
+    ) -> Result<EmployeeSummaryDto, AuthError> {
+        let (id, username, is_active, created_at): (String, String, i64, String) = conn
+            .query_row(
+                "SELECT id, username, is_active, created_at FROM users WHERE id = ?1",
+                params![employee_user_id],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+            )
+            .map_err(|_| AuthError::DatabaseError(format!("User {} not found", employee_user_id)))?;
+
+        let mut perm_stmt = conn.prepare(
+            "SELECT feature_key FROM permissions WHERE user_id = ?1 AND is_enabled = 1 ORDER BY feature_key ASC",
+        )?;
+        let perm_rows = perm_stmt.query_map(params![id], |prow| prow.get::<_, String>(0))?;
+        let mut permissions = Vec::new();
+        for p in perm_rows {
+            permissions.push(p?);
+        }
+
+        Ok(EmployeeSummaryDto {
+            permissions_count: permissions.len(),
+            id,
+            username,
+            is_active: is_active == 1,
+            permissions,
+            created_at,
+        })
+    }
+
+    pub fn get_current_user_permissions(
+        conn: &Connection,
+        identity: &AuthenticatedIdentity,
+    ) -> Result<Vec<String>, AuthError> {
+        if identity.is_admin() {
+            let all_keys = vec![
+                "DASHBOARD",
+                "SALES",
+                "PURCHASES",
+                "INVENTORY",
+                "PRICES",
+                "CUSTOMERS",
+                "CUSTOMER_CREDITS",
+                "CUSTOMER_ORDERS",
+                "SUPPLIERS",
+                "RETURNS",
+                "CORRECTION",
+                "EMPLOYEES",
+                "PERMISSIONS",
+                "EXPENSES",
+                "TRANSACTION_HISTORY",
+                "REPORTS",
+                "BUSINESS_PROFILE",
+                "BACKUP_RESTORE",
+            ]
+            .into_iter()
+            .map(String::from)
+            .collect();
+            return Ok(all_keys);
+        }
+
+        if identity.role() == Role::Employee {
+            let mut stmt = conn.prepare(
+                "SELECT feature_key FROM permissions WHERE user_id = ?1 AND is_enabled = 1 ORDER BY feature_key ASC",
+            )?;
+            let rows = stmt.query_map(params![identity.user_id()], |row| row.get(0))?;
+            let mut perms = Vec::new();
+            for r in rows {
+                perms.push(r?);
+            }
+            return Ok(perms);
+        }
+
+        Ok(Vec::new())
+    }
+
 
     // --------------------------------------------------------------------------------------------
     // 5. OFFLINE PASSWORD RESET (ADMIN-ONLY VIA HASHED SECURITY ANSWER)

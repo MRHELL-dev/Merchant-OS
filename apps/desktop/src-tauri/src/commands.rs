@@ -5977,8 +5977,1116 @@ pub fn save_business_profile(
     save_business_profile_inner(&db, &session, input)
 }
 
+// ==============================================================================================
+// FEATURE 1: DASHBOARD COMMANDS & DTOs
+// ==============================================================================================
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DashboardTodaySalesDto {
+    pub total_sales_cents: i64,
+    pub total_sales_count: i64,
+    pub paid_amount_cents: i64,
+    pub credit_amount_cents: i64,
+}
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DashboardStockAlertsDto {
+    pub low_stock_count: i64,
+    pub out_of_stock_count: i64,
+    pub total_alerts_count: i64,
+}
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DashboardPendingOrdersDto {
+    pub pending_orders_count: i64,
+    pub pending_orders_total_cents: i64,
+}
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DashboardMoneyDueDto {
+    pub customer_outstanding_cents: i64,
+    pub supplier_outstanding_cents: i64,
+    pub net_receivable_cents: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DashboardAlertItemDto {
+    pub id: String,
+    pub level: String,
+    pub title: String,
+    pub message: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DashboardRecentActivityItemDto {
+    pub id: String,
+    pub action: String,
+    pub entity_type: String,
+    pub entity_id: String,
+    pub user_id: String,
+    pub details: String,
+    pub timestamp: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DashboardSummaryDto {
+    pub today_sales: DashboardTodaySalesDto,
+    pub stock_alerts: DashboardStockAlertsDto,
+    pub pending_orders: DashboardPendingOrdersDto,
+    pub money_due: DashboardMoneyDueDto,
+    pub urgent_stock: Vec<crate::ai::DemandRecommendationDto>,
+    pub important_alerts: Vec<DashboardAlertItemDto>,
+    pub recent_activity: Vec<DashboardRecentActivityItemDto>,
+}
+
+fn days_to_ymd(days: i64) -> (i32, u32, u32) {
+    let z = days + 719468;
+    let era = (if z >= 0 { z } else { z - 146096 }) / 146097;
+    let doe = (z - era * 146097) as u32;
+    let yoe = (doe - doe / 1024 + doe / 1461 - doe / 142401) / 365;
+    let y = (yoe as i32) + (era as i32) * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let y = if m <= 2 { y + 1 } else { y };
+    (y, m, d)
+}
+
+pub fn epoch_millis_to_iso(millis: u64) -> String {
+    let total_secs = (millis / 1000) as i64;
+    let ms = millis % 1000;
+    let days = total_secs.div_euclid(86400);
+    let day_secs = total_secs.rem_euclid(86400) as u32;
+    let hour = day_secs / 3600;
+    let minute = (day_secs % 3600) / 60;
+    let second = day_secs % 60;
+    let (year, month, day) = days_to_ymd(days);
+    format!(
+        "{:04}-{:02}-{:02}T{:02}:{:02}:{:02}.{:03}Z",
+        year, month, day, hour, minute, second, ms
+    )
+}
+
+pub fn format_timestamp_to_iso(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+
+    // 1. Windows SystemTime debug string: "SystemTime { intervals: 134344353312922832 }"
+    if trimmed.contains("intervals:") {
+        if let Some(pos) = trimmed.find("intervals:") {
+            let rest = &trimmed[pos + "intervals:".len()..];
+            let num_str: String = rest
+                .chars()
+                .skip_while(|c| c.is_whitespace())
+                .take_while(|c| c.is_ascii_digit())
+                .collect();
+            if let Ok(intervals) = num_str.parse::<u64>() {
+                if intervals >= 116_444_736_000_000_000 {
+                    let epoch_millis = (intervals - 116_444_736_000_000_000) / 10_000;
+                    return epoch_millis_to_iso(epoch_millis);
+                }
+            }
+        }
+    }
+
+    // 2. POSIX SystemTime debug string: "SystemTime { tv_sec: 1789961731, tv_nsec: 292000000 }"
+    if trimmed.contains("tv_sec:") {
+        let sec_str: String = if let Some(pos) = trimmed.find("tv_sec:") {
+            trimmed[pos + "tv_sec:".len()..]
+                .chars()
+                .skip_while(|c| c.is_whitespace())
+                .take_while(|c| c.is_ascii_digit())
+                .collect()
+        } else {
+            String::new()
+        };
+        let nsec_str: String = if let Some(pos) = trimmed.find("tv_nsec:") {
+            trimmed[pos + "tv_nsec:".len()..]
+                .chars()
+                .skip_while(|c| c.is_whitespace())
+                .take_while(|c| c.is_ascii_digit())
+                .collect()
+        } else {
+            String::new()
+        };
+        if let Ok(secs) = sec_str.parse::<u64>() {
+            let nsecs = nsec_str.parse::<u64>().unwrap_or(0);
+            let epoch_millis = secs * 1000 + nsecs / 1_000_000;
+            return epoch_millis_to_iso(epoch_millis);
+        }
+    }
+
+    // 3. Already an ISO-8601 or date-time string: "2026-09-21T03:35:31Z" or "2026-09-21 03:35:31"
+    if trimmed.len() >= 10
+        && trimmed.as_bytes()[4] == b'-'
+        && trimmed.as_bytes()[7] == b'-'
+    {
+        if trimmed.contains('T') {
+            return trimmed.to_string();
+        } else if trimmed.contains(' ') {
+            return trimmed.replace(' ', "T") + "Z";
+        }
+        return trimmed.to_string();
+    }
+
+    // 4. Epoch milliseconds or seconds string
+    if let Ok(num) = trimmed.parse::<u64>() {
+        if num > 1_000_000_000_000 {
+            return epoch_millis_to_iso(num);
+        } else if num > 1_000_000_000 {
+            return epoch_millis_to_iso(num * 1000);
+        }
+    }
+
+    trimmed.to_string()
+}
+
+pub fn get_dashboard_summary_inner(
+    db: &DatabaseManager,
+    session: &AuthSession,
+) -> Result<DashboardSummaryDto, String> {
+    let identity = session.get_identity()?;
+
+    db.with_connection(|conn| {
+        // Enforce employee permission (Admin automatically passes)
+        crate::auth::AuthorizationService::authorize(
+            conn,
+            &identity,
+            crate::auth::PermissionKey::Dashboard.as_str(),
+        )?;
+
+        // 1. Today's Sales
+        let today_iso: String = conn
+            .query_row("SELECT date('now')", [], |r| r.get(0))
+            .unwrap_or_default();
+
+        let mut sales_stmt = conn.prepare(
+            "SELECT total_amount_cents, paid_amount_cents, credit_amount_cents, sale_date, created_at
+             FROM sales",
+        )?;
+
+        let mut total_sales_cents: i64 = 0;
+        let mut total_sales_count: i64 = 0;
+        let mut paid_amount_cents: i64 = 0;
+        let mut credit_amount_cents: i64 = 0;
+
+        let mut rows = sales_stmt.query([])?;
+        while let Some(row) = rows.next()? {
+            let tot: i64 = row.get(0)?;
+            let paid: i64 = row.get(1)?;
+            let cred: i64 = row.get(2)?;
+            let s_date: String = row.get(3)?;
+            let c_at: String = row.get(4)?;
+
+            let is_today = if !today_iso.is_empty()
+                && (s_date.contains(&today_iso) || c_at.contains(&today_iso))
+            {
+                true
+            } else if s_date.starts_with("SystemTime") || c_at.starts_with("SystemTime") {
+                let s_iso = format_timestamp_to_iso(&s_date);
+                let c_iso = format_timestamp_to_iso(&c_at);
+                !today_iso.is_empty() && (s_iso.contains(&today_iso) || c_iso.contains(&today_iso))
+            } else {
+                false
+            };
+
+            if is_today {
+                total_sales_cents += tot;
+                paid_amount_cents += paid;
+                credit_amount_cents += cred;
+                total_sales_count += 1;
+            }
+        }
+
+        // 2. Stock Alerts
+        let mut stock_stmt = conn.prepare(
+            "SELECT p.id, p.min_stock_level, COALESCE(i.current_quantity, 0)
+             FROM products p
+             LEFT JOIN inventory i ON p.id = i.product_id
+             WHERE p.is_active = 1",
+        )?;
+
+        let mut low_stock_count = 0i64;
+        let mut out_of_stock_count = 0i64;
+        let mut stock_rows = stock_stmt.query([])?;
+        while let Some(row) = stock_rows.next()? {
+            let min_stock: i64 = row.get(1)?;
+            let current_stock: i64 = row.get(2)?;
+            if current_stock == 0 {
+                out_of_stock_count += 1;
+            } else if current_stock <= min_stock {
+                low_stock_count += 1;
+            }
+        }
+        let total_alerts_count = low_stock_count + out_of_stock_count;
+
+        // 3. Pending Customer Orders
+        let (pending_orders_count, pending_orders_total_cents): (i64, i64) = conn
+            .query_row(
+                "SELECT COUNT(*),
+                        COALESCE(SUM((SELECT COALESCE(SUM(quantity * unit_price_cents / 1000), 0)
+                                      FROM customer_order_items
+                                      WHERE order_id = o.id)), 0)
+                 FROM customer_orders o
+                 WHERE o.status = 'DRAFT'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap_or((0, 0));
+
+        // 4. Money Due (Customer credit + Supplier outstanding)
+        let customer_outstanding_cents: i64 = conn
+            .query_row(
+                "SELECT COALESCE(SUM(current_credit_cents), 0)
+                 FROM customers
+                 WHERE is_active = 1",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap_or(0);
+
+        let supplier_outstanding_cents: i64 = conn
+            .query_row(
+                "SELECT COALESCE(SUM(current_outstanding_cents), 0)
+                 FROM suppliers
+                 WHERE is_active = 1",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap_or(0);
+
+        let net_receivable_cents = customer_outstanding_cents - supplier_outstanding_cents;
+
+        // 5. Urgent Stock Recommendations (Reuses DemandIntelligenceService, top 5)
+        let all_recs = crate::ai::DemandIntelligenceService::generate_recommendations(conn)
+            .unwrap_or_default();
+        let urgent_stock: Vec<_> = all_recs.into_iter().take(5).collect();
+
+        // 6. Important Alerts
+        let mut important_alerts = Vec::new();
+        if out_of_stock_count > 0 {
+            important_alerts.push(DashboardAlertItemDto {
+                id: "alert_out_of_stock".to_string(),
+                level: "CRITICAL".to_string(),
+                title: format!("{} Products Out of Stock", out_of_stock_count),
+                message: "Items have reached zero inventory. Urgent restock required to prevent lost sales.".to_string(),
+            });
+        }
+        if low_stock_count > 0 {
+            important_alerts.push(DashboardAlertItemDto {
+                id: "alert_low_stock".to_string(),
+                level: "WARNING".to_string(),
+                title: format!("{} Products Below Minimum Stock", low_stock_count),
+                message: "Inventory has fallen below safe threshold. Plan reorders soon.".to_string(),
+            });
+        }
+        if pending_orders_count > 0 {
+            important_alerts.push(DashboardAlertItemDto {
+                id: "alert_pending_orders".to_string(),
+                level: "INFO".to_string(),
+                title: format!("{} Customer Orders Pending", pending_orders_count),
+                message: format!("₹{:.2} in pending orders awaiting conversion and delivery.", pending_orders_total_cents as f64 / 100.0),
+            });
+        }
+        if customer_outstanding_cents > 0 {
+            important_alerts.push(DashboardAlertItemDto {
+                id: "alert_khata_due".to_string(),
+                level: "INFO".to_string(),
+                title: "Customer Khata Outstanding".to_string(),
+                message: format!("Total ₹{:.2} in receivables due from credit customers.", customer_outstanding_cents as f64 / 100.0),
+            });
+        }
+        if supplier_outstanding_cents > 0 {
+            important_alerts.push(DashboardAlertItemDto {
+                id: "alert_supplier_payable".to_string(),
+                level: "INFO".to_string(),
+                title: "Supplier Dues Payable".to_string(),
+                message: format!("Total ₹{:.2} in outstanding payables to suppliers.", supplier_outstanding_cents as f64 / 100.0),
+            });
+        }
+        if important_alerts.is_empty() {
+            important_alerts.push(DashboardAlertItemDto {
+                id: "alert_healthy".to_string(),
+                level: "INFO".to_string(),
+                title: "All Systems Operational".to_string(),
+                message: "No urgent stock or financial alerts at this time.".to_string(),
+            });
+        }
+
+        // 7. Recent Business Activity (from immutable audit_logs)
+        let mut act_stmt = conn.prepare(
+            "SELECT id, action, entity_type, entity_id, user_id, details, created_at
+             FROM audit_logs
+             ORDER BY created_at DESC
+             LIMIT 8",
+        )?;
+
+        let recent_activity = act_stmt
+            .query_map([], |r| {
+                let raw_ts: String = r.get(6)?;
+                Ok(DashboardRecentActivityItemDto {
+                    id: r.get(0)?,
+                    action: r.get(1)?,
+                    entity_type: r.get(2)?,
+                    entity_id: r.get(3)?,
+                    user_id: r.get(4)?,
+                    details: r.get(5)?,
+                    timestamp: format_timestamp_to_iso(&raw_ts),
+                })
+            })?
+            .filter_map(|r| r.ok())
+            .collect();
+
+        Ok(DashboardSummaryDto {
+            today_sales: DashboardTodaySalesDto {
+                total_sales_cents,
+                total_sales_count,
+                paid_amount_cents,
+                credit_amount_cents,
+            },
+            stock_alerts: DashboardStockAlertsDto {
+                low_stock_count,
+                out_of_stock_count,
+                total_alerts_count,
+            },
+            pending_orders: DashboardPendingOrdersDto {
+                pending_orders_count,
+                pending_orders_total_cents,
+            },
+            money_due: DashboardMoneyDueDto {
+                customer_outstanding_cents,
+                supplier_outstanding_cents,
+                net_receivable_cents,
+            },
+            urgent_stock,
+            important_alerts,
+            recent_activity,
+        })
+    })
+    .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub fn get_dashboard_summary(
+    db: tauri::State<DatabaseManager>,
+    session: tauri::State<AuthSession>,
+) -> Result<DashboardSummaryDto, String> {
+    get_dashboard_summary_inner(&db, &session)
+}
+
+// ================================================================================================
+// FEATURE 2: PRODUCT CATALOG COMMANDS & DTOS
+// ================================================================================================
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProductCatalogItemDto {
+    pub id: String,
+    pub business_id: String,
+    pub name: String,
+    pub product_type: String, // "PACKAGED" | "LOOSE"
+    pub unit: String,
+    pub cost_price_cents: i64,
+    pub selling_price_cents: i64,
+    pub current_stock_millie: i64,
+    pub min_stock_level_millie: i64,
+    pub stock_status: String, // "LOW_STOCK" | "NORMAL"
+    pub barcode: Option<String>,
+    pub barcode_type: Option<String>,
+    pub is_active: i64,
+    pub created_at: String,
+    pub updated_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CreateProductDraftInput {
+    pub name: String,
+    pub product_type: String, // "PACKAGED" | "LOOSE"
+    pub unit: String,
+    pub barcode: Option<String>,
+    pub barcode_type: Option<String>,
+    pub cost_price_cents: i64,
+    pub selling_price_cents: i64,
+    pub initial_stock_millie: i64,
+    pub min_stock_level_millie: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CreateProductsBatchInput {
+    pub products: Vec<CreateProductDraftInput>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UpdateProductCatalogInput {
+    pub product_id: String,
+    pub name: Option<String>,
+    pub unit: Option<String>,
+    pub barcode: Option<String>,
+    pub barcode_type: Option<String>,
+    pub cost_price_cents: Option<i64>,
+    pub selling_price_cents: Option<i64>,
+    pub min_stock_level_millie: Option<i64>,
+}
+
+pub fn get_catalog_products_inner(
+    db: &DatabaseManager,
+    session: &AuthSession,
+) -> Result<Vec<ProductCatalogItemDto>, String> {
+    let identity = session.get_identity()?;
+
+    db.with_connection(|conn| {
+        AuthorizationService::authorize(conn, &identity, PermissionKey::Inventory.as_str())?;
+
+        let business_id: String = conn
+            .query_row(
+                "SELECT id FROM businesses ORDER BY created_at ASC LIMIT 1",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap_or_else(|_| "biz_default".to_string());
+
+        let mut stmt = conn.prepare(
+            "SELECT p.id, COALESCE(p.business_id, ?1), p.name, p.product_type, p.unit,
+                    p.cost_price_cents, p.selling_price_cents, p.min_stock_level,
+                    p.is_active, p.created_at, p.updated_at,
+                    COALESCE(i.current_quantity, 0),
+                    bm.barcode, bm.barcode_type
+             FROM products p
+             LEFT JOIN inventory i ON p.id = i.product_id
+             LEFT JOIN barcode_mappings bm ON p.id = bm.product_id
+             WHERE p.is_active = 1
+             ORDER BY p.name ASC",
+        )?;
+
+        let rows = stmt.query_map(params![business_id], |row| {
+            let current_stock: i64 = row.get(11)?;
+            let min_stock: i64 = row.get(7)?;
+            let stock_status = crate::engine::StockStatus::calculate(current_stock, min_stock)
+                .as_str()
+                .to_string();
+
+            let raw_created: String = row.get(9)?;
+            let raw_updated: String = row.get(10)?;
+
+            Ok(ProductCatalogItemDto {
+                id: row.get(0)?,
+                business_id: row.get(1)?,
+                name: row.get(2)?,
+                product_type: row.get(3)?,
+                unit: row.get(4)?,
+                cost_price_cents: row.get(5)?,
+                selling_price_cents: row.get(6)?,
+                min_stock_level_millie: min_stock,
+                current_stock_millie: current_stock,
+                stock_status,
+                barcode: row.get(12)?,
+                barcode_type: row.get(13)?,
+                is_active: row.get(8)?,
+                created_at: format_timestamp_to_iso(&raw_created),
+                updated_at: format_timestamp_to_iso(&raw_updated),
+            })
+        })?;
+
+        let mut products = Vec::new();
+        for r in rows {
+            products.push(r?);
+        }
+
+        Ok(products)
+    })
+    .map_err(|e| e.to_string())
+}
+
+pub fn get_catalog_product_inner(
+    db: &DatabaseManager,
+    session: &AuthSession,
+    product_id: String,
+) -> Result<ProductCatalogItemDto, String> {
+    let identity = session.get_identity()?;
+
+    db.with_connection(|conn| {
+        AuthorizationService::authorize(conn, &identity, PermissionKey::Inventory.as_str())?;
+
+        let mut stmt = conn.prepare(
+            "SELECT p.id, COALESCE(p.business_id, 'biz_default'), p.name, p.product_type, p.unit,
+                    p.cost_price_cents, p.selling_price_cents, p.min_stock_level,
+                    p.is_active, p.created_at, p.updated_at,
+                    COALESCE(i.current_quantity, 0),
+                    bm.barcode, bm.barcode_type
+             FROM products p
+             LEFT JOIN inventory i ON p.id = i.product_id
+             LEFT JOIN barcode_mappings bm ON p.id = bm.product_id
+             WHERE p.id = ?1",
+        )?;
+
+        let item = stmt
+            .query_row(params![product_id], |row| {
+                let current_stock: i64 = row.get(11)?;
+                let min_stock: i64 = row.get(7)?;
+                let stock_status = crate::engine::StockStatus::calculate(current_stock, min_stock)
+                    .as_str()
+                    .to_string();
+
+                let raw_created: String = row.get(9)?;
+                let raw_updated: String = row.get(10)?;
+
+                Ok(ProductCatalogItemDto {
+                    id: row.get(0)?,
+                    business_id: row.get(1)?,
+                    name: row.get(2)?,
+                    product_type: row.get(3)?,
+                    unit: row.get(4)?,
+                    cost_price_cents: row.get(5)?,
+                    selling_price_cents: row.get(6)?,
+                    min_stock_level_millie: min_stock,
+                    current_stock_millie: current_stock,
+                    stock_status,
+                    barcode: row.get(12)?,
+                    barcode_type: row.get(13)?,
+                    is_active: row.get(8)?,
+                    created_at: format_timestamp_to_iso(&raw_created),
+                    updated_at: format_timestamp_to_iso(&raw_updated),
+                })
+            })
+            .map_err(|_| EngineError::EntityNotFound(format!("Product {}", product_id)))?;
+
+        Ok(item)
+    })
+    .map_err(|e| e.to_string())
+}
+
+pub fn create_product_batch_inner(
+    db: &DatabaseManager,
+    session: &AuthSession,
+    input: CreateProductsBatchInput,
+) -> Result<Vec<ProductCatalogItemDto>, String> {
+    let identity = session.get_identity()?;
+
+    db.with_connection(|conn| {
+        // Enforce inventory authorization
+        AuthorizationService::authorize(conn, &identity, PermissionKey::Inventory.as_str())?;
+
+        // 1. Resolve or ensure business exists
+        let existing_biz: Option<String> = conn
+            .query_row(
+                "SELECT id FROM businesses ORDER BY created_at ASC LIMIT 1",
+                [],
+                |r| r.get(0),
+            )
+            .ok();
+
+        let business_id = match existing_biz {
+            Some(id) => id,
+            None => {
+                let default_id = "biz_default".to_string();
+                let now = format!("{:?}", SystemTime::now());
+                conn.execute(
+                    "INSERT INTO businesses (id, name, phone, address, created_at, updated_at)
+                     VALUES (?1, 'Default Business', '0000000000', 'Local Store', ?2, ?2)",
+                    params![default_id, now],
+                )?;
+                default_id
+            }
+        };
+
+        // 2. Map drafts to CreateProductRequest
+        let engine_products: Vec<crate::engine::CreateProductRequest> = input
+            .products
+            .into_iter()
+            .map(|p| crate::engine::CreateProductRequest {
+                product_id: None,
+                business_id: business_id.clone(),
+                name: p.name,
+                product_type: p.product_type,
+                unit: p.unit,
+                barcode: p.barcode,
+                barcode_type: p.barcode_type,
+                cost_price_cents: p.cost_price_cents,
+                selling_price_cents: p.selling_price_cents,
+                initial_stock: p.initial_stock_millie,
+                min_stock_level: p.min_stock_level_millie,
+            })
+            .collect();
+
+        let batch_req = crate::engine::CreateProductBatchRequest {
+            business_id,
+            products: engine_products,
+        };
+
+        // 3. Prepare through BusinessEngine (atomic batch validation)
+        let prepared_batch = BusinessEngine::prepare_create_product_batch(conn, &identity, batch_req)?;
+
+        // 4. Confirm batch
+        let confirmed_batch = prepared_batch.confirm(&identity);
+
+        // 5. Execute atomically through TransactionEngine
+        let executed_results = TransactionEngine::execute_create_product_batch(conn, confirmed_batch)?;
+
+        // 6. Fetch enriched DTOs for returned products
+        let mut catalog_items = Vec::new();
+        for res in executed_results {
+            let mut stmt = conn.prepare(
+                "SELECT p.id, COALESCE(p.business_id, 'biz_default'), p.name, p.product_type, p.unit,
+                        p.cost_price_cents, p.selling_price_cents, p.min_stock_level,
+                        p.is_active, p.created_at, p.updated_at,
+                        COALESCE(i.current_quantity, 0),
+                        bm.barcode, bm.barcode_type
+                 FROM products p
+                 LEFT JOIN inventory i ON p.id = i.product_id
+                 LEFT JOIN barcode_mappings bm ON p.id = bm.product_id
+                 WHERE p.id = ?1",
+            )?;
+
+            let item = stmt.query_row(params![res.id], |row| {
+                let current_stock: i64 = row.get(11)?;
+                let min_stock: i64 = row.get(7)?;
+                let stock_status = crate::engine::StockStatus::calculate(current_stock, min_stock)
+                    .as_str()
+                    .to_string();
+
+                let raw_created: String = row.get(9)?;
+                let raw_updated: String = row.get(10)?;
+
+                Ok(ProductCatalogItemDto {
+                    id: row.get(0)?,
+                    business_id: row.get(1)?,
+                    name: row.get(2)?,
+                    product_type: row.get(3)?,
+                    unit: row.get(4)?,
+                    cost_price_cents: row.get(5)?,
+                    selling_price_cents: row.get(6)?,
+                    min_stock_level_millie: min_stock,
+                    current_stock_millie: current_stock,
+                    stock_status,
+                    barcode: row.get(12)?,
+                    barcode_type: row.get(13)?,
+                    is_active: row.get(8)?,
+                    created_at: format_timestamp_to_iso(&raw_created),
+                    updated_at: format_timestamp_to_iso(&raw_updated),
+                })
+            })?;
+
+            catalog_items.push(item);
+        }
+
+        Ok(catalog_items)
+    })
+    .map_err(|e| e.to_string())
+}
+
+pub fn update_product_catalog_inner(
+    db: &DatabaseManager,
+    session: &AuthSession,
+    input: UpdateProductCatalogInput,
+) -> Result<ProductCatalogItemDto, String> {
+    let identity = session.get_identity()?;
+
+    db.with_connection(|conn| {
+        // Enforce inventory authorization
+        AuthorizationService::authorize(conn, &identity, PermissionKey::Inventory.as_str())?;
+
+        // 1. Fetch product business_id
+        let business_id: String = conn
+            .query_row(
+                "SELECT COALESCE(business_id, 'biz_default') FROM products WHERE id = ?1",
+                params![input.product_id],
+                |r| r.get(0),
+            )
+            .map_err(|_| EngineError::EntityNotFound(format!("Product {}", input.product_id)))?;
+
+        // 2. Build UpdateProductRequest
+        let barcode_opt = match input.barcode {
+            Some(ref b) => {
+                let trimmed = b.trim();
+                if trimmed.is_empty() {
+                    Some(None)
+                } else {
+                    Some(Some(trimmed.to_string()))
+                }
+            }
+            None => None,
+        };
+
+        let update_req = crate::engine::UpdateProductRequest {
+            product_id: input.product_id.clone(),
+            business_id,
+            name: input.name,
+            unit: input.unit,
+            barcode: barcode_opt,
+            barcode_type: input.barcode_type,
+            cost_price_cents: input.cost_price_cents,
+            selling_price_cents: input.selling_price_cents,
+            min_stock_level: input.min_stock_level_millie,
+        };
+
+        // 3. Prepare through BusinessEngine (validates permissions, unit immutability, duplicate barcode, etc.)
+        let prepared_up = BusinessEngine::prepare_update_product(conn, &identity, update_req)?;
+
+        // 4. Confirm
+        let confirmed_up = prepared_up.confirm(&identity);
+
+        // 5. Execute through TransactionEngine (NEVER modifies current inventory stock)
+        TransactionEngine::execute_update_product(conn, confirmed_up)?;
+
+        // 6. Fetch updated DTO
+        let mut stmt = conn.prepare(
+            "SELECT p.id, COALESCE(p.business_id, 'biz_default'), p.name, p.product_type, p.unit,
+                    p.cost_price_cents, p.selling_price_cents, p.min_stock_level,
+                    p.is_active, p.created_at, p.updated_at,
+                    COALESCE(i.current_quantity, 0),
+                    bm.barcode, bm.barcode_type
+             FROM products p
+             LEFT JOIN inventory i ON p.id = i.product_id
+             LEFT JOIN barcode_mappings bm ON p.id = bm.product_id
+             WHERE p.id = ?1",
+        )?;
+
+        let updated_item = stmt.query_row(params![input.product_id], |row| {
+            let current_stock: i64 = row.get(11)?;
+            let min_stock: i64 = row.get(7)?;
+            let stock_status = crate::engine::StockStatus::calculate(current_stock, min_stock)
+                .as_str()
+                .to_string();
+
+            let raw_created: String = row.get(9)?;
+            let raw_updated: String = row.get(10)?;
+
+            Ok(ProductCatalogItemDto {
+                id: row.get(0)?,
+                business_id: row.get(1)?,
+                name: row.get(2)?,
+                product_type: row.get(3)?,
+                unit: row.get(4)?,
+                cost_price_cents: row.get(5)?,
+                selling_price_cents: row.get(6)?,
+                min_stock_level_millie: min_stock,
+                current_stock_millie: current_stock,
+                stock_status,
+                barcode: row.get(12)?,
+                barcode_type: row.get(13)?,
+                is_active: row.get(8)?,
+                created_at: format_timestamp_to_iso(&raw_created),
+                updated_at: format_timestamp_to_iso(&raw_updated),
+            })
+        })?;
+
+        Ok(updated_item)
+    })
+    .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub fn get_catalog_products(
+    db: tauri::State<DatabaseManager>,
+    session: tauri::State<AuthSession>,
+) -> Result<Vec<ProductCatalogItemDto>, String> {
+    get_catalog_products_inner(&db, &session)
+}
+
+#[tauri::command]
+pub fn get_catalog_product(
+    db: tauri::State<DatabaseManager>,
+    session: tauri::State<AuthSession>,
+    product_id: String,
+) -> Result<ProductCatalogItemDto, String> {
+    get_catalog_product_inner(&db, &session, product_id)
+}
+
+#[tauri::command]
+pub fn create_product_batch(
+    db: tauri::State<DatabaseManager>,
+    session: tauri::State<AuthSession>,
+    input: CreateProductsBatchInput,
+) -> Result<Vec<ProductCatalogItemDto>, String> {
+    create_product_batch_inner(&db, &session, input)
+}
+
+#[tauri::command]
+pub fn update_product_catalog(
+    db: tauri::State<DatabaseManager>,
+    session: tauri::State<AuthSession>,
+    input: UpdateProductCatalogInput,
+) -> Result<ProductCatalogItemDto, String> {
+    update_product_catalog_inner(&db, &session, input)
+}
+
+// ==============================================================================================
+// FEATURE 3: STAFF & PERMISSIONS COMMANDS & DTOs
+// ==============================================================================================
+
+pub use crate::auth::EmployeeSummaryDto;
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CreateEmployeeInput {
+    pub username: String,
+    pub password: String,
+    pub confirm_password: String,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SetEmployeeStatusInput {
+    pub employee_id: String,
+    pub is_active: bool,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SetPermissionInput {
+    pub employee_id: String,
+    pub permission_key: String,
+}
+
+pub fn get_employees_inner(
+    db: &DatabaseManager,
+    session: &AuthSession,
+) -> Result<Vec<EmployeeSummaryDto>, String> {
+    let identity = session.get_identity()?;
+
+    db.with_connection(|conn| {
+        crate::auth::AuthorizationService::require_admin(&identity, "get employees")
+            .map_err(|e| crate::db::operations::BusinessError::DatabaseError(e.to_string()))?;
+
+        crate::auth::AuthService::get_employees(conn, &identity)
+            .map_err(|e| crate::db::operations::BusinessError::DatabaseError(e.to_string()))
+    })
+    .map_err(|e| match e {
+        crate::db::operations::BusinessError::DatabaseError(msg) => msg,
+        other => other.to_string(),
+    })
+}
+
+pub fn create_employee_inner(
+    db: &DatabaseManager,
+    session: &AuthSession,
+    input: CreateEmployeeInput,
+) -> Result<EmployeeSummaryDto, String> {
+    let identity = session.get_identity()?;
+
+    let trimmed_user = input.username.trim();
+    if trimmed_user.is_empty() {
+        return Err("Username cannot be empty".to_string());
+    }
+    if input.password.is_empty() {
+        return Err("Password cannot be empty".to_string());
+    }
+    if input.password != input.confirm_password {
+        return Err("Passwords do not match".to_string());
+    }
+    if input.password.len() < 6 {
+        return Err("Password must be at least 6 characters long".to_string());
+    }
+
+    db.with_connection(|conn| {
+        crate::auth::AuthorizationService::require_admin(&identity, "create employee")
+            .map_err(|e| crate::db::operations::BusinessError::DatabaseError(e.to_string()))?;
+
+        let emp_id = crate::auth::AuthService::create_employee(conn, &identity, trimmed_user, &input.password)
+            .map_err(|e| match e {
+                crate::auth::AuthError::WeakPassword(msg) => {
+                    crate::db::operations::BusinessError::DatabaseError(msg)
+                }
+                crate::auth::AuthError::DatabaseError(msg) => {
+                    crate::db::operations::BusinessError::DatabaseError(msg)
+                }
+                other => crate::db::operations::BusinessError::DatabaseError(other.to_string()),
+            })?;
+
+        crate::auth::AuthService::get_employee_summary(conn, &emp_id)
+            .map_err(|e| crate::db::operations::BusinessError::DatabaseError(e.to_string()))
+    })
+    .map_err(|e| match e {
+        crate::db::operations::BusinessError::DatabaseError(msg) => msg,
+        other => other.to_string(),
+    })
+}
+
+pub fn set_employee_status_inner(
+    db: &DatabaseManager,
+    session: &AuthSession,
+    input: SetEmployeeStatusInput,
+) -> Result<EmployeeSummaryDto, String> {
+    let identity = session.get_identity()?;
+
+    db.with_connection(|conn| {
+        crate::auth::AuthorizationService::require_admin(&identity, "set employee status")
+            .map_err(|e| crate::db::operations::BusinessError::DatabaseError(e.to_string()))?;
+
+        crate::auth::AuthService::set_employee_status(conn, &identity, &input.employee_id, input.is_active)
+            .map_err(|e| match e {
+                crate::auth::AuthError::AdminAuthorizationRequired(msg) => {
+                    crate::db::operations::BusinessError::DatabaseError(msg)
+                }
+                crate::auth::AuthError::DatabaseError(msg) => {
+                    crate::db::operations::BusinessError::DatabaseError(msg)
+                }
+                other => crate::db::operations::BusinessError::DatabaseError(other.to_string()),
+            })?;
+
+        crate::auth::AuthService::get_employee_summary(conn, &input.employee_id)
+            .map_err(|e| crate::db::operations::BusinessError::DatabaseError(e.to_string()))
+    })
+    .map_err(|e| match e {
+        crate::db::operations::BusinessError::DatabaseError(msg) => msg,
+        other => other.to_string(),
+    })
+}
+
+pub fn grant_permission_inner(
+    db: &DatabaseManager,
+    session: &AuthSession,
+    employee_id: String,
+    permission_key: String,
+) -> Result<EmployeeSummaryDto, String> {
+    let identity = session.get_identity()?;
+    let trimmed_key = permission_key.trim();
+
+    if crate::auth::PermissionKey::from_str(trimmed_key).is_none() {
+        return Err(format!("Invalid permission key: '{}'", permission_key));
+    }
+
+    db.with_connection(|conn| {
+        crate::auth::AuthorizationService::require_admin(&identity, "grant permission")
+            .map_err(|e| crate::db::operations::BusinessError::DatabaseError(e.to_string()))?;
+
+        crate::auth::AuthService::set_employee_permission(conn, &identity, &employee_id, trimmed_key, true)
+            .map_err(|e| match e {
+                crate::auth::AuthError::AdminAuthorizationRequired(msg) => {
+                    crate::db::operations::BusinessError::DatabaseError(msg)
+                }
+                crate::auth::AuthError::DatabaseError(msg) => {
+                    crate::db::operations::BusinessError::DatabaseError(msg)
+                }
+                other => crate::db::operations::BusinessError::DatabaseError(other.to_string()),
+            })?;
+
+        crate::auth::AuthService::get_employee_summary(conn, &employee_id)
+            .map_err(|e| crate::db::operations::BusinessError::DatabaseError(e.to_string()))
+    })
+    .map_err(|e| match e {
+        crate::db::operations::BusinessError::DatabaseError(msg) => msg,
+        other => other.to_string(),
+    })
+}
+
+pub fn revoke_permission_inner(
+    db: &DatabaseManager,
+    session: &AuthSession,
+    employee_id: String,
+    permission_key: String,
+) -> Result<EmployeeSummaryDto, String> {
+    let identity = session.get_identity()?;
+    let trimmed_key = permission_key.trim();
+
+    if crate::auth::PermissionKey::from_str(trimmed_key).is_none() {
+        return Err(format!("Invalid permission key: '{}'", permission_key));
+    }
+
+    db.with_connection(|conn| {
+        crate::auth::AuthorizationService::require_admin(&identity, "revoke permission")
+            .map_err(|e| crate::db::operations::BusinessError::DatabaseError(e.to_string()))?;
+
+        crate::auth::AuthService::set_employee_permission(conn, &identity, &employee_id, trimmed_key, false)
+            .map_err(|e| match e {
+                crate::auth::AuthError::AdminAuthorizationRequired(msg) => {
+                    crate::db::operations::BusinessError::DatabaseError(msg)
+                }
+                crate::auth::AuthError::DatabaseError(msg) => {
+                    crate::db::operations::BusinessError::DatabaseError(msg)
+                }
+                other => crate::db::operations::BusinessError::DatabaseError(other.to_string()),
+            })?;
+
+        crate::auth::AuthService::get_employee_summary(conn, &employee_id)
+            .map_err(|e| crate::db::operations::BusinessError::DatabaseError(e.to_string()))
+    })
+    .map_err(|e| match e {
+        crate::db::operations::BusinessError::DatabaseError(msg) => msg,
+        other => other.to_string(),
+    })
+}
+
+pub fn get_current_user_permissions_inner(
+    db: &DatabaseManager,
+    session: &AuthSession,
+) -> Result<Vec<String>, String> {
+    let identity = session.get_identity()?;
+
+    db.with_connection(|conn| {
+        crate::auth::AuthService::get_current_user_permissions(conn, &identity)
+            .map_err(|e| crate::db::operations::BusinessError::DatabaseError(e.to_string()))
+    })
+    .map_err(|e| match e {
+        crate::db::operations::BusinessError::DatabaseError(msg) => msg,
+        other => other.to_string(),
+    })
+}
+
+#[tauri::command]
+pub fn get_employees(
+    db: tauri::State<DatabaseManager>,
+    session: tauri::State<AuthSession>,
+) -> Result<Vec<EmployeeSummaryDto>, String> {
+    get_employees_inner(&db, &session)
+}
+
+#[tauri::command]
+pub fn create_employee(
+    db: tauri::State<DatabaseManager>,
+    session: tauri::State<AuthSession>,
+    input: CreateEmployeeInput,
+) -> Result<EmployeeSummaryDto, String> {
+    create_employee_inner(&db, &session, input)
+}
+
+#[tauri::command]
+pub fn set_employee_status(
+    db: tauri::State<DatabaseManager>,
+    session: tauri::State<AuthSession>,
+    input: SetEmployeeStatusInput,
+) -> Result<EmployeeSummaryDto, String> {
+    set_employee_status_inner(&db, &session, input)
+}
+
+#[tauri::command]
+pub fn grant_permission(
+    db: tauri::State<DatabaseManager>,
+    session: tauri::State<AuthSession>,
+    employee_id: String,
+    permission_key: String,
+) -> Result<EmployeeSummaryDto, String> {
+    grant_permission_inner(&db, &session, employee_id, permission_key)
+}
+
+#[tauri::command]
+pub fn revoke_permission(
+    db: tauri::State<DatabaseManager>,
+    session: tauri::State<AuthSession>,
+    employee_id: String,
+    permission_key: String,
+) -> Result<EmployeeSummaryDto, String> {
+    revoke_permission_inner(&db, &session, employee_id, permission_key)
+}
+
+#[tauri::command]
+pub fn get_current_user_permissions(
+    db: tauri::State<DatabaseManager>,
+    session: tauri::State<AuthSession>,
+) -> Result<Vec<String>, String> {
+    get_current_user_permissions_inner(&db, &session)
+}
 

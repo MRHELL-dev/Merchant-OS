@@ -131,7 +131,22 @@ pub fn run() {
             // BUILD 16 Business Profile Onboarding Commands
             commands::get_business_profile,
             commands::save_business_profile,
+            // FEATURE 1 Dashboard Commands
+            commands::get_dashboard_summary,
+            // FEATURE 2 Product Catalog Commands
+            commands::get_catalog_products,
+            commands::get_catalog_product,
+            commands::create_product_batch,
+            commands::update_product_catalog,
+            // FEATURE 3 Staff & Permissions Commands
+            commands::get_employees,
+            commands::create_employee,
+            commands::set_employee_status,
+            commands::grant_permission,
+            commands::revoke_permission,
+            commands::get_current_user_permissions,
             commands::get_system_status,
+
             commands::get_purchase_form_data,
             commands::create_supplier_for_purchase,
             commands::resolve_barcode_for_purchase,

@@ -84,6 +84,73 @@ export interface LoginInput {
   username: string;
   password: string;
 }
+
+export interface DemandRecommendationDto {
+  productId: string;
+  productName: string;
+  unit: string;
+  currentStockMillie: number;
+  minStockLevelMillie: number;
+  recentSalesMillie: number;
+  estimatedDaysToStockout: number | null;
+  recommendedReorderMillie: number;
+  suggestedSupplierId: string | null;
+  suggestedSupplierName: string | null;
+  reason: string;
+  confidence: number;
+}
+
+export interface DashboardTodaySalesDto {
+  totalSalesCents: number;
+  totalSalesCount: number;
+  paidAmountCents: number;
+  creditAmountCents: number;
+}
+
+export interface DashboardStockAlertsDto {
+  lowStockCount: number;
+  outOfStockCount: number;
+  totalAlertsCount: number;
+}
+
+export interface DashboardPendingOrdersDto {
+  pendingOrdersCount: number;
+  pendingOrdersTotalCents: number;
+}
+
+export interface DashboardMoneyDueDto {
+  customerOutstandingCents: number;
+  supplierOutstandingCents: number;
+  netReceivableCents: number;
+}
+
+export interface DashboardAlertItemDto {
+  id: string;
+  level: "CRITICAL" | "WARNING" | "INFO";
+  title: string;
+  message: string;
+}
+
+export interface DashboardRecentActivityItemDto {
+  id: string;
+  action: string;
+  entityType: string;
+  entityId: string;
+  userId: string;
+  details: string;
+  timestamp: string;
+}
+
+export interface DashboardSummaryDto {
+  todaySales: DashboardTodaySalesDto;
+  stockAlerts: DashboardStockAlertsDto;
+  pendingOrders: DashboardPendingOrdersDto;
+  moneyDue: DashboardMoneyDueDto;
+  urgentStock: DemandRecommendationDto[];
+  importantAlerts: DashboardAlertItemDto[];
+  recentActivity: DashboardRecentActivityItemDto[];
+}
+
 export type ProductType = "PACKAGED" | "LOOSE";
 export type StockStatus = "LOW_STOCK" | "NORMAL";
 export type BarcodeType = "MANUFACTURER" | "WEIGHING_SCALE" | "INTERNAL";
@@ -1481,5 +1548,77 @@ export interface AIStatusDto {
   supportedLanguages: string[];
 }
 
+// --- FEATURE 2: PRODUCT CATALOG CONTRACTS ---
 
+export interface ProductCatalogItemDto {
+  id: string;
+  businessId: string;
+  name: string;
+  productType: ProductType;
+  unit: string;
+  costPriceCents: number;
+  sellingPriceCents: number;
+  currentStockMillie: number;
+  minStockLevelMillie: number;
+  stockStatus: StockStatus;
+  barcode: string | null;
+  barcodeType: BarcodeType | null;
+  isActive: number;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface CreateProductDraftInput {
+  name: string;
+  productType: ProductType;
+  unit: string;
+  barcode?: string | null;
+  barcodeType?: BarcodeType | null;
+  costPriceCents: number;
+  sellingPriceCents: number;
+  initialStockMillie: number;
+  minStockLevelMillie: number;
+}
+
+export interface CreateProductsBatchInput {
+  products: CreateProductDraftInput[];
+}
+
+export interface UpdateProductCatalogInput {
+  productId: string;
+  name?: string | null;
+  unit?: string | null;
+  barcode?: string | null;
+  barcodeType?: BarcodeType | null;
+  costPriceCents?: number | null;
+  sellingPriceCents?: number | null;
+  minStockLevelMillie?: number | null;
+}
+
+// --- FEATURE 3: STAFF & PERMISSIONS CONTRACTS ---
+
+export interface EmployeeSummaryDto {
+  id: string;
+  username: string;
+  isActive: boolean;
+  permissionsCount: number;
+  permissions: string[];
+  createdAt: string;
+}
+
+export interface CreateEmployeeInput {
+  username: string;
+  password: string;
+  confirmPassword: string;
+}
+
+export interface SetEmployeeStatusInput {
+  employeeId: string;
+  isActive: boolean;
+}
+
+export interface SetPermissionInput {
+  employeeId: string;
+  permissionKey: string;
+}
 

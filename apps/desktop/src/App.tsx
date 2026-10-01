@@ -72,7 +72,16 @@ import {
   CreateManualBackupInput,
   ValidateBackupInput,
   RestoreBackupInput,
+  DashboardSummaryDto,
+  ProductCatalogItemDto,
+  CreateProductDraftInput,
+  CreateProductsBatchInput,
+  UpdateProductCatalogInput,
+  EmployeeSummaryDto,
+  CreateEmployeeInput,
+  SetEmployeeStatusInput,
 } from "@merchant-os/shared";
+
 
 interface LocalPurchaseItem {
   id: string; // client temporary row key
@@ -110,9 +119,276 @@ interface LocalReturnItem {
   availableStockMillie: number;
 }
 
+const ACTIVITY_MONTH_NAMES = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
+
+export function formatActivityTimestamp(raw: string | undefined | null, now: Date = new Date()): string {
+  if (!raw || !raw.trim()) return "";
+  const trimmed = raw.trim();
+
+  // 1. Resolve to Date object
+  let d = new Date(trimmed);
+
+  // 2. Defensive fallback for Windows SystemTime debug format
+  if (isNaN(d.getTime()) && trimmed.includes("intervals:")) {
+    const match = trimmed.match(/intervals:\s*(\d+)/);
+    if (match && match[1]) {
+      try {
+        const intervals = BigInt(match[1]);
+        if (intervals >= 116444736000000000n) {
+          const unixMillis = Number((intervals - 116444736000000000n) / 10000n);
+          d = new Date(unixMillis);
+        }
+      } catch {
+        // Ignore BigInt parse errors
+      }
+    }
+  } else if (isNaN(d.getTime()) && trimmed.includes("tv_sec:")) {
+    // 3. Defensive fallback for POSIX SystemTime debug format
+    const secMatch = trimmed.match(/tv_sec:\s*(\d+)/);
+    const nsecMatch = trimmed.match(/tv_nsec:\s*(\d+)/);
+    if (secMatch && secMatch[1]) {
+      const secs = Number(secMatch[1]);
+      const nsecs = nsecMatch && nsecMatch[1] ? Number(nsecMatch[1]) : 0;
+      d = new Date(secs * 1000 + Math.floor(nsecs / 1e6));
+    }
+  }
+
+  if (isNaN(d.getTime())) {
+    return "";
+  }
+
+  // Format 12-hour time: "09:05 AM", "11:42 PM", "04:30 PM"
+  let hours = d.getHours();
+  const minutes = d.getMinutes();
+  const ampm = hours >= 12 ? "PM" : "AM";
+  hours = hours % 12;
+  hours = hours ? hours : 12;
+  const strHours = hours < 10 ? "0" + hours : "" + hours;
+  const strMinutes = minutes < 10 ? "0" + minutes : "" + minutes;
+  const timeStr = `${strHours}:${strMinutes} ${ampm}`;
+
+  // Check if activity occurred today in user's local date/time
+  const isToday =
+    d.getFullYear() === now.getFullYear() &&
+    d.getMonth() === now.getMonth() &&
+    d.getDate() === now.getDate();
+
+  if (isToday) {
+    return timeStr;
+  }
+
+  const day = d.getDate();
+  const month = ACTIVITY_MONTH_NAMES[d.getMonth()];
+  return `${day} ${month} • ${timeStr}`;
+}
+
+export interface CanonicalPermissionInfo {
+  key: string;
+  name: string;
+  description: string;
+  category: "Core Operations" | "Inventory & Pricing" | "Customer & Khata" | "Telemetry & Analytics" | "Administration";
+}
+
+export const CANONICAL_PERMISSIONS: CanonicalPermissionInfo[] = [
+  {
+    key: "SALES",
+    name: "Sales / POS Billing",
+    description: "Operate POS cash register, scan barcodes, apply discounts, and generate sales invoices.",
+    category: "Core Operations",
+  },
+  {
+    key: "PURCHASES",
+    name: "Purchases & Invoicing",
+    description: "Record supplier purchase invoices, receive incoming inventory, and track supplier payables.",
+    category: "Core Operations",
+  },
+  {
+    key: "RETURNS",
+    name: "Returns & Restocking",
+    description: "Process customer sales returns and vendor purchase returns with automatic stock and ledger reversal.",
+    category: "Core Operations",
+  },
+  {
+    key: "CUSTOMER_ORDERS",
+    name: "Customer Orders",
+    description: "Book advance customer orders, manage order statuses, and convert fulfilled orders to sales.",
+    category: "Core Operations",
+  },
+  {
+    key: "INVENTORY",
+    name: "Product Catalog & Stock",
+    description: "View and search product inventory, manage catalog details, barcodes, and minimum stock alerts.",
+    category: "Inventory & Pricing",
+  },
+  {
+    key: "PRICES",
+    name: "Price Management",
+    description: "Modify product cost prices and retail selling prices across the catalog.",
+    category: "Inventory & Pricing",
+  },
+  {
+    key: "CORRECTION",
+    name: "Stock Adjustments",
+    description: "Execute manual inventory reconciliation for damaged, lost, or expired stock with audit reason logging.",
+    category: "Inventory & Pricing",
+  },
+  {
+    key: "CUSTOMERS",
+    name: "Customer Directory",
+    description: "Create and maintain customer profiles, contact numbers, and sovereign addresses.",
+    category: "Customer & Khata",
+  },
+  {
+    key: "CUSTOMER_CREDITS",
+    name: "Customer Credits (Khata)",
+    description: "Manage credit ledger balances (udhar), record partial customer repayments, and view statement histories.",
+    category: "Customer & Khata",
+  },
+  {
+    key: "SUPPLIERS",
+    name: "Supplier Directory",
+    description: "Maintain vendor details, trade terms, and outstanding payables balances.",
+    category: "Customer & Khata",
+  },
+  {
+    key: "DASHBOARD",
+    name: "Executive Dashboard",
+    description: "Access today's revenue totals, cash vs credit ratios, real-time inventory warnings, and AI recommendations.",
+    category: "Telemetry & Analytics",
+  },
+  {
+    key: "EXPENSES",
+    name: "Operating Expenses",
+    description: "Log daily shop overheads, utilities, salaries, and operational expenditure categories.",
+    category: "Telemetry & Analytics",
+  },
+  {
+    key: "TRANSACTION_HISTORY",
+    name: "Transaction History",
+    description: "Inspect historical sales bills, purchase invoices, payment receipts, and chronological ledgers.",
+    category: "Telemetry & Analytics",
+  },
+  {
+    key: "REPORTS",
+    name: "Reports & Financials",
+    description: "Generate end-of-day reports, tax summaries, P&L statements, and inventory valuation sheets.",
+    category: "Telemetry & Analytics",
+  },
+  {
+    key: "EMPLOYEES",
+    name: "Staff Management",
+    description: "Create employee accounts, manage activation statuses, and track staff administrative actions.",
+    category: "Administration",
+  },
+  {
+    key: "PERMISSIONS",
+    name: "Access Control & Permissions",
+    description: "Configure granular feature permissions and access rights for employee credentials.",
+    category: "Administration",
+  },
+  {
+    key: "BUSINESS_PROFILE",
+    name: "Business Profile Settings",
+    description: "Update sovereign merchant store name, trade license numbers, phone, and store address headers.",
+    category: "Administration",
+  },
+  {
+    key: "BACKUP_RESTORE",
+    name: "Backups & System Sync",
+    description: "Create encrypted local SQLite snapshots, verify archive integrity, and execute database restores.",
+    category: "Administration",
+  },
+];
+
 export default function App() {
+
   // --- Workspace Tab State ---
-  const [activeTab, setActiveTab] = useState<"pos" | "purchases" | "credits" | "orders" | "returns" | "corrections" | "backups">("pos");
+  const [activeTab, setActiveTab] = useState<
+    | "dashboard"
+    | "products"
+    | "pos"
+    | "purchases"
+    | "credits"
+    | "orders"
+    | "returns"
+    | "corrections"
+    | "backups"
+    | "employees"
+    | "permissions"
+  >("dashboard");
+
+
+  // --- BUILD 17 (Package A): DASHBOARD STATE ---
+  const [dashboardSummary, setDashboardSummary] = useState<DashboardSummaryDto | null>(null);
+  const [loadingDashboard, setLoadingDashboard] = useState(false);
+  const [dashboardError, setDashboardError] = useState<string | null>(null);
+
+  // --- PACKAGE A - FEATURE 2: PRODUCT CATALOG STATE ---
+  const [catalogProducts, setCatalogProducts] = useState<ProductCatalogItemDto[]>([]);
+  const [loadingCatalog, setLoadingCatalog] = useState(false);
+  const [catalogError, setCatalogError] = useState<string | null>(null);
+  const [catalogSearch, setCatalogSearch] = useState("");
+  const [catalogTypeFilter, setCatalogTypeFilter] = useState<"ALL" | "PACKAGED" | "LOOSE">("ALL");
+  const [catalogStockFilter, setCatalogStockFilter] = useState<"ALL" | "LOW_STOCK">("ALL");
+
+  // Multi-Row Draft Batch State
+  const [showAddProductsModal, setShowAddProductsModal] = useState(false);
+  const createEmptyDraftRow = () => ({
+    id: "draft_" + Math.random().toString(36).substring(2, 9),
+    name: "",
+    productType: "PACKAGED" as "PACKAGED" | "LOOSE",
+    unit: "pcs",
+    barcode: "",
+    costPriceRupees: "0.00",
+    sellingPriceRupees: "0.00",
+    initialStock: "0",
+    minStockLevel: "0",
+  });
+  const [draftRows, setDraftRows] = useState<Array<{
+    id: string;
+    name: string;
+    productType: "PACKAGED" | "LOOSE";
+    unit: string;
+    barcode: string;
+    costPriceRupees: string;
+    sellingPriceRupees: string;
+    initialStock: string;
+    minStockLevel: string;
+  }>>([createEmptyDraftRow()]);
+  const [submittingBatch, setSubmittingBatch] = useState(false);
+
+  // Product Details & Edit State
+  const [selectedProduct, setSelectedProduct] = useState<ProductCatalogItemDto | null>(null);
+  const [isEditingProduct, setIsEditingProduct] = useState(false);
+  const [editForm, setEditForm] = useState({
+    name: "",
+    unit: "",
+    barcode: "",
+    costPriceRupees: "",
+    sellingPriceRupees: "",
+    minStockLevel: "",
+  });
+  const [savingProductEdit, setSavingProductEdit] = useState(false);
+
+  // --- PACKAGE A - FEATURE 3: STAFF & PERMISSIONS STATE ---
+  const [currentUserPermissions, setCurrentUserPermissions] = useState<string[]>([]);
+  const [employeesList, setEmployeesList] = useState<EmployeeSummaryDto[]>([]);
+  const [loadingEmployees, setLoadingEmployees] = useState(false);
+  const [selectedEmployeeId, setSelectedEmployeeId] = useState<string | null>(null);
+
+  // Add Employee Modal State
+  const [showAddEmployeeModal, setShowAddEmployeeModal] = useState(false);
+  const [newEmployeeUsername, setNewEmployeeUsername] = useState("");
+  const [newEmployeePassword, setNewEmployeePassword] = useState("");
+  const [newEmployeeConfirmPassword, setNewEmployeeConfirmPassword] = useState("");
+  const [addEmployeeError, setAddEmployeeError] = useState<string | null>(null);
+  const [addEmployeeLoading, setAddEmployeeLoading] = useState(false);
+
+  // Deactivate confirmation modal
+  const [deactivatingEmployee, setDeactivatingEmployee] = useState<EmployeeSummaryDto | null>(null);
+  const [deactivateLoading, setDeactivateLoading] = useState(false);
+  const [permissionActionLoading, setPermissionActionLoading] = useState<string | null>(null);
+
 
   // --- System & Telemetry State ---
   const [systemStatus, setSystemStatus] = useState<SystemStatus>({
@@ -354,12 +630,200 @@ export default function App() {
   const [loadingRestoreValidation, setLoadingRestoreValidation] = useState(false);
   const [restoreConfirmedCheck, setRestoreConfirmedCheck] = useState(false);
 
+  // --- FEATURE 1: DASHBOARD LOADER ---
+  const loadDashboardSummary = useCallback(async () => {
+    try {
+      setLoadingDashboard(true);
+      setDashboardError(null);
+      const dashData = await invoke<DashboardSummaryDto>("get_dashboard_summary");
+      setDashboardSummary(dashData);
+    } catch (dashErr: any) {
+      const msg = typeof dashErr === "string" ? dashErr : dashErr.message || "Failed to load dashboard summary";
+      setDashboardError(msg);
+    } finally {
+      setLoadingDashboard(false);
+    }
+  }, []);
+
+  // --- FEATURE 2: PRODUCT CATALOG LOADER & ACTIONS ---
+  const loadCatalogProducts = useCallback(async () => {
+    try {
+      setLoadingCatalog(true);
+      setCatalogError(null);
+      const prods = await invoke<ProductCatalogItemDto[]>("get_catalog_products");
+      setCatalogProducts(prods);
+    } catch (err: any) {
+      const msg = typeof err === "string" ? err : err.message || "Failed to load product catalog";
+      setCatalogError(msg);
+    } finally {
+      setLoadingCatalog(false);
+    }
+  }, []);
+
+  const handleConfirmBatch = async () => {
+    if (draftRows.length === 0) {
+      showNotification("No product drafts to confirm", "error");
+      return;
+    }
+    for (let i = 0; i < draftRows.length; i++) {
+      const row = draftRows[i]!;
+      if (!row.name.trim()) {
+        showNotification(`Row #${i + 1}: Product name is required`, "error");
+        return;
+      }
+      const cost = parseFloat(row.costPriceRupees);
+      const selling = parseFloat(row.sellingPriceRupees);
+      if (isNaN(cost) || cost < 0) {
+        showNotification(`Row #${i + 1}: Invalid cost price`, "error");
+        return;
+      }
+      if (isNaN(selling) || selling < 0) {
+        showNotification(`Row #${i + 1}: Invalid selling price`, "error");
+        return;
+      }
+      const stock = parseFloat(row.initialStock);
+      if (isNaN(stock) || stock < 0) {
+        showNotification(`Row #${i + 1}: Initial stock cannot be negative`, "error");
+        return;
+      }
+      const minStock = parseFloat(row.minStockLevel);
+      if (isNaN(minStock) || minStock < 0) {
+        showNotification(`Row #${i + 1}: Minimum stock level cannot be negative`, "error");
+        return;
+      }
+    }
+
+    try {
+      setSubmittingBatch(true);
+      const drafts: CreateProductDraftInput[] = draftRows.map((r) => {
+        const costCents = Math.round(parseFloat(r.costPriceRupees || "0") * 100);
+        const sellingCents = Math.round(parseFloat(r.sellingPriceRupees || "0") * 100);
+        const initStockMillie = Math.round(parseFloat(r.initialStock || "0") * 1000);
+        const minStockMillie = Math.round(parseFloat(r.minStockLevel || "0") * 1000);
+        return {
+          name: r.name.trim(),
+          productType: r.productType,
+          unit: r.unit.trim(),
+          barcode: r.barcode.trim() ? r.barcode.trim() : null,
+          costPriceCents: costCents,
+          sellingPriceCents: sellingCents,
+          initialStockMillie: initStockMillie,
+          minStockLevelMillie: minStockMillie,
+        };
+      });
+
+      const input: CreateProductsBatchInput = { products: drafts };
+      const created = await invoke<ProductCatalogItemDto[]>("create_product_batch", { input });
+      showNotification(`Successfully created ${created.length} product(s)!`, "success");
+      setShowAddProductsModal(false);
+      setDraftRows([createEmptyDraftRow()]);
+      void loadCatalogProducts();
+      void loadDashboardSummary();
+
+      // Refresh Sales & Purchases product lookups
+      try {
+        const [salesData, purchaseData] = await Promise.all([
+          invoke<SalesFormData>("get_sales_form_data"),
+          invoke<PurchaseFormData>("get_purchase_form_data"),
+        ]);
+        setPosProducts(salesData.products);
+        setPurchaseProducts(purchaseData.products);
+      } catch {
+        // Non-fatal in offline preview
+      }
+    } catch (err: any) {
+      const msg = typeof err === "string" ? err : err.message || "Failed to create product batch";
+      showNotification(msg, "error");
+    } finally {
+      setSubmittingBatch(false);
+    }
+  };
+
+  const handleOpenProductDetail = (p: ProductCatalogItemDto, editMode: boolean = false) => {
+    setSelectedProduct(p);
+    setIsEditingProduct(editMode);
+    setEditForm({
+      name: p.name,
+      unit: p.unit,
+      barcode: p.barcode || "",
+      costPriceRupees: (p.costPriceCents / 100).toFixed(2),
+      sellingPriceRupees: (p.sellingPriceCents / 100).toFixed(2),
+      minStockLevel: (p.minStockLevelMillie / 1000).toString(),
+    });
+  };
+
+  const handleSaveProductEdit = async () => {
+    if (!selectedProduct) return;
+    if (!editForm.name.trim()) {
+      showNotification("Product name is required", "error");
+      return;
+    }
+    const cost = parseFloat(editForm.costPriceRupees);
+    const selling = parseFloat(editForm.sellingPriceRupees);
+    if (isNaN(cost) || cost < 0) {
+      showNotification("Invalid cost price", "error");
+      return;
+    }
+    if (isNaN(selling) || selling < 0) {
+      showNotification("Invalid selling price", "error");
+      return;
+    }
+    const minStock = parseFloat(editForm.minStockLevel);
+    if (isNaN(minStock) || minStock < 0) {
+      showNotification("Minimum stock cannot be negative", "error");
+      return;
+    }
+
+    try {
+      setSavingProductEdit(true);
+      const input: UpdateProductCatalogInput = {
+        productId: selectedProduct.id,
+        name: editForm.name.trim(),
+        unit: editForm.unit.trim(),
+        barcode: editForm.barcode.trim() ? editForm.barcode.trim() : null,
+        costPriceCents: Math.round(cost * 100),
+        sellingPriceCents: Math.round(selling * 100),
+        minStockLevelMillie: Math.round(minStock * 1000),
+      };
+
+      const updated = await invoke<ProductCatalogItemDto>("update_product_catalog", { input });
+      showNotification(`Product "${updated.name}" updated successfully!`, "success");
+      setSelectedProduct(updated);
+      setIsEditingProduct(false);
+      void loadCatalogProducts();
+      void loadDashboardSummary();
+
+      // Refresh Sales & Purchases product lookups
+      try {
+        const [salesData, purchaseData] = await Promise.all([
+          invoke<SalesFormData>("get_sales_form_data"),
+          invoke<PurchaseFormData>("get_purchase_form_data"),
+        ]);
+        setPosProducts(salesData.products);
+        setPurchaseProducts(purchaseData.products);
+      } catch {
+        // Non-fatal in offline preview
+      }
+    } catch (err: any) {
+      const msg = typeof err === "string" ? err : err.message || "Failed to update product";
+      showNotification(msg, "error");
+    } finally {
+      setSavingProductEdit(false);
+    }
+  };
+
   // --- Initial Data Loader ---
   const loadInitialData = useCallback(async () => {
     try {
       const statusRes = await invoke<SystemStatus>("get_system_status");
       setSystemStatus(statusRes);
       setIsTauri(true);
+
+      // 0. Fetch Dashboard Summary
+      void loadDashboardSummary();
+
+      // 0.1 Fetch Product Catalog
+      void loadCatalogProducts();
 
       // 1. Fetch Sales Form Data
       setPosLoading(true);
@@ -495,14 +959,29 @@ export default function App() {
       } else if (state.status === "AUTHENTICATED") {
         setAuthState("AUTHENTICATED");
         setCurrentUser(state.user);
+        try {
+          const perms = await invoke<string[]>("get_current_user_permissions");
+          setCurrentUserPermissions(perms || []);
+          if (state.user?.role === "ADMIN") {
+            const emps = await invoke<EmployeeSummaryDto[]>("get_employees");
+            setEmployeesList(emps || []);
+            if (emps && emps.length > 0 && emps[0] && !selectedEmployeeId) {
+              setSelectedEmployeeId(emps[0].id);
+            }
+          }
+        } catch (pe) {
+          console.error("Failed to load user permissions on auth check", pe);
+        }
         if (state.business) {
           setBusinessProfile(state.business);
           setShowBusinessOnboarding(false);
+          setActiveTab("dashboard");
           await loadInitialData();
         } else {
           setBusinessProfile(null);
           setShowBusinessOnboarding(true);
         }
+
       } else {
         setAuthState("UNAUTHENTICATED");
         setCurrentUser(null);
@@ -587,11 +1066,26 @@ export default function App() {
       setCurrentUser(user);
       setAuthState("AUTHENTICATED");
 
+      try {
+        const perms = await invoke<string[]>("get_current_user_permissions");
+        setCurrentUserPermissions(perms || []);
+        if (user.role === "ADMIN") {
+          const emps = await invoke<EmployeeSummaryDto[]>("get_employees");
+          setEmployeesList(emps || []);
+          if (emps && emps.length > 0 && emps[0] && !selectedEmployeeId) {
+            setSelectedEmployeeId(emps[0].id);
+          }
+        }
+      } catch (pe) {
+        console.error("Failed to load user permissions on login", pe);
+      }
+
       // Check if valid business profile exists
       const profile = await invoke<BusinessProfileDto | null>("get_business_profile");
       if (profile) {
         setBusinessProfile(profile);
         setShowBusinessOnboarding(false);
+        setActiveTab("dashboard");
         showNotification(`Welcome back, ${user.username}!`, "success");
         await loadInitialData();
       } else {
@@ -614,12 +1108,190 @@ export default function App() {
       console.warn("Logout error:", e);
     }
     setCurrentUser(null);
+    setCurrentUserPermissions([]);
+    setEmployeesList([]);
+    setSelectedEmployeeId(null);
     setAuthState("UNAUTHENTICATED");
     setLoginPassword("");
     setShowBusinessOnboarding(false);
     setShowEditProfileModal(false);
     showNotification("Logged out successfully", "info");
   };
+
+  // --- Feature 3: Staff & Permission Handlers ---
+  const isPermitted = useCallback(
+    (permKey: string): boolean => {
+      if (!currentUser) return false;
+      if (currentUser.role === "ADMIN") return true;
+      return currentUserPermissions.includes(permKey);
+    },
+    [currentUser, currentUserPermissions]
+  );
+
+  const loadEmployees = useCallback(async () => {
+    if (currentUser?.role !== "ADMIN") return;
+    setLoadingEmployees(true);
+    try {
+      const res = await invoke<EmployeeSummaryDto[]>("get_employees");
+      setEmployeesList(res || []);
+      if (res && res.length > 0 && res[0] && !selectedEmployeeId) {
+        setSelectedEmployeeId(res[0].id);
+      }
+    } catch (e: any) {
+      console.error("Failed to load employees", e);
+      showNotification("Failed to load employee directory", "error");
+    } finally {
+      setLoadingEmployees(false);
+    }
+  }, [currentUser, selectedEmployeeId]);
+
+  const handleAddEmployeeSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setAddEmployeeError(null);
+
+    const trimmedUser = newEmployeeUsername.trim();
+    if (!trimmedUser) {
+      setAddEmployeeError("Username cannot be empty");
+      return;
+    }
+    if (!newEmployeePassword) {
+      setAddEmployeeError("Password cannot be empty");
+      return;
+    }
+    if (newEmployeePassword.length < 6) {
+      setAddEmployeeError("Password must be at least 6 characters long");
+      return;
+    }
+    if (newEmployeePassword !== newEmployeeConfirmPassword) {
+      setAddEmployeeError("Passwords do not match");
+      return;
+    }
+
+    try {
+      setAddEmployeeLoading(true);
+      const payload: CreateEmployeeInput = {
+        username: trimmedUser,
+        password: newEmployeePassword,
+        confirmPassword: newEmployeeConfirmPassword,
+      };
+      const created = await invoke<EmployeeSummaryDto>("create_employee", { input: payload });
+      setEmployeesList((prev) => [...prev, created]);
+      setSelectedEmployeeId(created.id);
+      setShowAddEmployeeModal(false);
+      setNewEmployeeUsername("");
+      setNewEmployeePassword("");
+      setNewEmployeeConfirmPassword("");
+      showNotification(`Employee "${created.username}" successfully registered!`, "success");
+    } catch (err: any) {
+      const msg = typeof err === "string" ? err : err.message || "Failed to create employee";
+      setAddEmployeeError(msg);
+    } finally {
+      setAddEmployeeLoading(false);
+    }
+  };
+
+  const handleEnableEmployee = async (emp: EmployeeSummaryDto) => {
+    try {
+      const payload: SetEmployeeStatusInput = {
+        employeeId: emp.id,
+        isActive: true,
+      };
+      const updated = await invoke<EmployeeSummaryDto>("set_employee_status", { input: payload });
+      setEmployeesList((prev) => prev.map((item) => (item.id === updated.id ? updated : item)));
+      showNotification(`Employee "${updated.username}" account enabled.`, "success");
+    } catch (err: any) {
+      const msg = typeof err === "string" ? err : err.message || "Failed to enable employee";
+      showNotification(msg, "error");
+    }
+  };
+
+  const handleConfirmDeactivate = async () => {
+    if (!deactivatingEmployee) return;
+    try {
+      setDeactivateLoading(true);
+      const payload: SetEmployeeStatusInput = {
+        employeeId: deactivatingEmployee.id,
+        isActive: false,
+      };
+      const updated = await invoke<EmployeeSummaryDto>("set_employee_status", { input: payload });
+      setEmployeesList((prev) => prev.map((item) => (item.id === updated.id ? updated : item)));
+      setDeactivatingEmployee(null);
+      showNotification(`Employee "${updated.username}" account suspended.`, "info");
+    } catch (err: any) {
+      const msg = typeof err === "string" ? err : err.message || "Failed to disable employee";
+      showNotification(msg, "error");
+    } finally {
+      setDeactivateLoading(false);
+    }
+  };
+
+  const handleTogglePermission = async (employeeId: string, permissionKey: string, currentlyGranted: boolean) => {
+    try {
+      setPermissionActionLoading(permissionKey);
+      let updated: EmployeeSummaryDto;
+      if (currentlyGranted) {
+        updated = await invoke<EmployeeSummaryDto>("revoke_permission", {
+          employeeId,
+          permissionKey,
+        });
+        showNotification(`Permission "${permissionKey}" revoked.`, "info");
+      } else {
+        updated = await invoke<EmployeeSummaryDto>("grant_permission", {
+          employeeId,
+          permissionKey,
+        });
+        showNotification(`Permission "${permissionKey}" granted.`, "success");
+      }
+      setEmployeesList((prev) => prev.map((item) => (item.id === updated.id ? updated : item)));
+    } catch (err: any) {
+      const msg = typeof err === "string" ? err : err.message || "Failed to update permission";
+      showNotification(msg, "error");
+    } finally {
+      setPermissionActionLoading(null);
+    }
+  };
+
+  // Redirect unauthorized tab access for employees
+  useEffect(() => {
+    if (!currentUser || currentUser.role === "ADMIN") return;
+
+    const tabPermMap: Record<string, string> = {
+      dashboard: "DASHBOARD",
+      products: "INVENTORY",
+      pos: "SALES",
+      purchases: "PURCHASES",
+      credits: "CUSTOMER_CREDITS",
+      orders: "CUSTOMER_ORDERS",
+      returns: "RETURNS",
+      corrections: "CORRECTION",
+      backups: "BACKUP_RESTORE",
+      employees: "EMPLOYEES",
+      permissions: "PERMISSIONS",
+    };
+
+    const requiredPerm = tabPermMap[activeTab];
+    if (requiredPerm && !currentUserPermissions.includes(requiredPerm)) {
+      const candidateTabs: Array<"dashboard" | "products" | "pos" | "purchases" | "credits" | "orders" | "returns" | "corrections" | "backups"> = [
+        "dashboard",
+        "products",
+        "pos",
+        "purchases",
+        "credits",
+        "orders",
+        "returns",
+        "corrections",
+        "backups",
+      ];
+      const nextTab = candidateTabs.find((t) => {
+        const perm = tabPermMap[t];
+        return Boolean(perm && currentUserPermissions.includes(perm));
+      });
+      if (nextTab) {
+        setActiveTab(nextTab);
+      }
+    }
+  }, [currentUser, currentUserPermissions, activeTab]);
+
 
   const handleSaveBusinessProfile = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -654,6 +1326,7 @@ export default function App() {
       setBusinessProfile(profile);
       setShowBusinessOnboarding(false);
       setShowEditProfileModal(false);
+      setActiveTab("dashboard");
       showNotification(`Business profile "${profile.name}" saved successfully!`, "success");
       await loadInitialData();
     } catch (err: any) {
@@ -2457,91 +3130,176 @@ export default function App() {
 
         {/* Navigation Tabs */}
         <div className="header-nav-tabs">
-          <button
-            className={`nav-tab-btn ${activeTab === "pos" ? "active" : ""}`}
-            onClick={() => setActiveTab("pos")}
-          >
-            <span>Sales / POS</span>
-            <span className="tab-badge">{posLoading ? "..." : "F2"}</span>
-          </button>
-          <button
-            className={`nav-tab-btn ${activeTab === "purchases" ? "active" : ""}`}
-            onClick={() => setActiveTab("purchases")}
-          >
-            <span>Purchases</span>
-            {loadingPurchases && <span className="tab-badge">...</span>}
-          </button>
-          <button
-            className={`nav-tab-btn ${activeTab === "credits" ? "active" : ""}`}
-            onClick={() => {
-              setActiveTab("credits");
-              void loadCustomerCredits();
-            }}
-          >
-            <span>Customer Credits (Khata)</span>
-            {creditCustomers.filter((c) => c.currentCreditCents > 0).length > 0 && (
-              <span className="tab-badge" style={{ background: "rgba(245, 158, 11, 0.2)", color: "#fbbf24" }}>
-                {creditCustomers.filter((c) => c.currentCreditCents > 0).length} Due
-              </span>
-            )}
-          </button>
-          <button
-            className={`nav-tab-btn ${activeTab === "orders" ? "active" : ""}`}
-            onClick={() => {
-              setActiveTab("orders");
-              void loadCustomerOrders();
-            }}
-          >
-            <span>Orders</span>
-            {ordersSummary.filter((o) => o.status === "DRAFT").length > 0 && (
-              <span className="tab-badge" style={{ background: "rgba(59, 130, 246, 0.2)", color: "#60a5fa" }}>
-                {ordersSummary.filter((o) => o.status === "DRAFT").length} Draft
-              </span>
-            )}
-          </button>
-          <button
-            className={`nav-tab-btn ${activeTab === "returns" ? "active" : ""}`}
-            onClick={() => {
-              setActiveTab("returns");
-              void loadReturnsData();
-            }}
-          >
-            <span>Returns & Stock Reversal</span>
-            {returnsSummary.length > 0 && (
-              <span className="tab-badge" style={{ background: "rgba(16, 185, 129, 0.2)", color: "#34d399" }}>
-                {returnsSummary.length}
-              </span>
-            )}
-          </button>
-          <button
-            className={`nav-tab-btn ${activeTab === "corrections" ? "active" : ""}`}
-            onClick={() => {
-              setActiveTab("corrections");
-              void loadCorrectionsData();
-            }}
-          >
-            <span>Stock Adjustments</span>
-            {correctionHistory.length > 0 && (
-              <span className="tab-badge" style={{ background: "rgba(245, 158, 11, 0.2)", color: "#fbbf24" }}>
-                {correctionHistory.length}
-              </span>
-            )}
-          </button>
-          <button
-            className={`nav-tab-btn ${activeTab === "backups" ? "active" : ""}`}
-            onClick={() => {
-              setActiveTab("backups");
-              void loadBackupStatus();
-            }}
-          >
-            <span>Backups & Sync</span>
-            {backupsList.length > 0 && (
-              <span className="tab-badge" style={{ background: "rgba(99, 102, 241, 0.2)", color: "#a5b4fc" }}>
-                {backupsList.length}
-              </span>
-            )}
-          </button>
+          {isPermitted("DASHBOARD") && (
+            <button
+              className={`nav-tab-btn ${activeTab === "dashboard" ? "active" : ""}`}
+              onClick={() => {
+                setActiveTab("dashboard");
+                void loadDashboardSummary();
+              }}
+            >
+              <span>Dashboard</span>
+              {dashboardSummary && dashboardSummary.stockAlerts.totalAlertsCount > 0 && (
+                <span className="tab-badge" style={{ background: "rgba(239, 68, 68, 0.2)", color: "#f87171" }}>
+                  {dashboardSummary.stockAlerts.totalAlertsCount}
+                </span>
+              )}
+            </button>
+          )}
+
+          {isPermitted("INVENTORY") && (
+            <button
+              className={`nav-tab-btn ${activeTab === "products" ? "active" : ""}`}
+              onClick={() => {
+                setActiveTab("products");
+                void loadCatalogProducts();
+              }}
+            >
+              <span>Products</span>
+              {catalogProducts.length > 0 && (
+                <span className="tab-badge" style={{ background: "rgba(56, 189, 248, 0.2)", color: "#38bdf8" }}>
+                  {catalogProducts.length}
+                </span>
+              )}
+            </button>
+          )}
+
+          {isPermitted("SALES") && (
+            <button
+              className={`nav-tab-btn ${activeTab === "pos" ? "active" : ""}`}
+              onClick={() => setActiveTab("pos")}
+            >
+              <span>Sales / POS</span>
+              <span className="tab-badge">{posLoading ? "..." : "F2"}</span>
+            </button>
+          )}
+
+          {isPermitted("PURCHASES") && (
+            <button
+              className={`nav-tab-btn ${activeTab === "purchases" ? "active" : ""}`}
+              onClick={() => setActiveTab("purchases")}
+            >
+              <span>Purchases</span>
+              {loadingPurchases && <span className="tab-badge">...</span>}
+            </button>
+          )}
+
+          {isPermitted("CUSTOMER_CREDITS") && (
+            <button
+              className={`nav-tab-btn ${activeTab === "credits" ? "active" : ""}`}
+              onClick={() => {
+                setActiveTab("credits");
+                void loadCustomerCredits();
+              }}
+            >
+              <span>Customer Credits (Khata)</span>
+              {creditCustomers.filter((c) => c.currentCreditCents > 0).length > 0 && (
+                <span className="tab-badge" style={{ background: "rgba(245, 158, 11, 0.2)", color: "#fbbf24" }}>
+                  {creditCustomers.filter((c) => c.currentCreditCents > 0).length} Due
+                </span>
+              )}
+            </button>
+          )}
+
+          {isPermitted("CUSTOMER_ORDERS") && (
+            <button
+              className={`nav-tab-btn ${activeTab === "orders" ? "active" : ""}`}
+              onClick={() => {
+                setActiveTab("orders");
+                void loadCustomerOrders();
+              }}
+            >
+              <span>Orders</span>
+              {ordersSummary.filter((o) => o.status === "DRAFT").length > 0 && (
+                <span className="tab-badge" style={{ background: "rgba(59, 130, 246, 0.2)", color: "#60a5fa" }}>
+                  {ordersSummary.filter((o) => o.status === "DRAFT").length} Draft
+                </span>
+              )}
+            </button>
+          )}
+
+          {isPermitted("RETURNS") && (
+            <button
+              className={`nav-tab-btn ${activeTab === "returns" ? "active" : ""}`}
+              onClick={() => {
+                setActiveTab("returns");
+                void loadReturnsData();
+              }}
+            >
+              <span>Returns & Stock Reversal</span>
+              {returnsSummary.length > 0 && (
+                <span className="tab-badge" style={{ background: "rgba(16, 185, 129, 0.2)", color: "#34d399" }}>
+                  {returnsSummary.length}
+                </span>
+              )}
+            </button>
+          )}
+
+          {isPermitted("CORRECTION") && (
+            <button
+              className={`nav-tab-btn ${activeTab === "corrections" ? "active" : ""}`}
+              onClick={() => {
+                setActiveTab("corrections");
+                void loadCorrectionsData();
+              }}
+            >
+              <span>Stock Adjustments</span>
+              {correctionHistory.length > 0 && (
+                <span className="tab-badge" style={{ background: "rgba(245, 158, 11, 0.2)", color: "#fbbf24" }}>
+                  {correctionHistory.length}
+                </span>
+              )}
+            </button>
+          )}
+
+          {isPermitted("BACKUP_RESTORE") && (
+            <button
+              className={`nav-tab-btn ${activeTab === "backups" ? "active" : ""}`}
+              onClick={() => {
+                setActiveTab("backups");
+                void loadBackupStatus();
+              }}
+            >
+              <span>Backups & Sync</span>
+              {backupsList.length > 0 && (
+                <span className="tab-badge" style={{ background: "rgba(99, 102, 241, 0.2)", color: "#a5b4fc" }}>
+                  {backupsList.length}
+                </span>
+              )}
+            </button>
+          )}
+
+          {currentUser?.role === "ADMIN" && (
+            <>
+              <button
+                className={`nav-tab-btn ${activeTab === "employees" ? "active" : ""}`}
+                onClick={() => {
+                  setActiveTab("employees");
+                  void loadEmployees();
+                }}
+              >
+                <span>Employees</span>
+                <span className="tab-badge" style={{ background: "rgba(168, 85, 247, 0.2)", color: "#c084fc" }}>
+                  {employeesList.length}
+                </span>
+              </button>
+
+              <button
+                className={`nav-tab-btn ${activeTab === "permissions" ? "active" : ""}`}
+                onClick={() => {
+                  setActiveTab("permissions");
+                  void loadEmployees();
+                }}
+              >
+                <span>Permissions</span>
+                <span className="tab-badge" style={{ background: "rgba(236, 72, 153, 0.2)", color: "#f472b6" }}>
+                  18
+                </span>
+              </button>
+            </>
+          )}
         </div>
+
 
         {/* System Telemetry Badges */}
         <div className="header-status-group">
@@ -2589,6 +3347,718 @@ export default function App() {
           )}
         </div>
       </header>
+
+      {/* ======================================================================================== */}
+      {/* FEATURE 1: DASHBOARD WORKSPACE */}
+      {/* ======================================================================================== */}
+      {activeTab === "dashboard" && (
+        <main className="dashboard-workspace">
+          {/* Header Bar */}
+          <div className="dashboard-header-bar">
+            <div>
+              <h1 className="dashboard-title">Store Operations &amp; Intelligence</h1>
+              <p className="dashboard-subtitle">Authoritative SQLite telemetry • Real-time sales, inventory safety &amp; debt balances</p>
+            </div>
+            <div className="dashboard-header-actions">
+              <button
+                type="button"
+                className="btn btn-secondary dashboard-refresh-btn"
+                onClick={() => void loadDashboardSummary()}
+                disabled={loadingDashboard}
+              >
+                <span className={loadingDashboard ? "spinner-inline" : ""}>↻</span> Refresh Metrics
+              </button>
+            </div>
+          </div>
+
+          {/* Error / Access Denied Banner */}
+          {dashboardError && (
+            <div className={`panel-card ${dashboardError.toLowerCase().includes("permission") || dashboardError.toLowerCase().includes("denied") ? "dashboard-restricted-card" : "dashboard-error-card"}`}>
+              <div style={{ display: "flex", alignItems: "center", gap: "1rem" }}>
+                <div style={{ fontSize: "1.75rem" }}>
+                  {dashboardError.toLowerCase().includes("permission") || dashboardError.toLowerCase().includes("denied") ? "🔒" : "⚠️"}
+                </div>
+                <div style={{ flex: 1 }}>
+                  <h3 style={{ color: "var(--accent-rose)", margin: "0 0 0.25rem 0", fontSize: "1.05rem" }}>
+                    {dashboardError.toLowerCase().includes("permission") || dashboardError.toLowerCase().includes("denied")
+                      ? "Dashboard Access Restricted"
+                      : "Telemetry Query Failed"}
+                  </h3>
+                  <p style={{ margin: 0, color: "var(--text-secondary)", fontSize: "0.85rem" }}>
+                    {dashboardError.toLowerCase().includes("permission") || dashboardError.toLowerCase().includes("denied")
+                      ? "Your current employee role does not have the 'DASHBOARD' permission. Contact your store administrator to unlock business analytics."
+                      : dashboardError}
+                  </p>
+                </div>
+                {dashboardError.toLowerCase().includes("permission") || dashboardError.toLowerCase().includes("denied") ? (
+                  <button type="button" className="btn btn-primary" onClick={() => setActiveTab("pos")}>
+                    Go to Sales / POS
+                  </button>
+                ) : (
+                  <button type="button" className="btn btn-secondary" onClick={() => void loadDashboardSummary()}>
+                    Retry
+                  </button>
+                )}
+              </div>
+            </div>
+          )}
+
+          {/* Quick Actions Bar */}
+          <div className="dashboard-actions-bar">
+            <span className="actions-bar-label">⚡ Quick Actions:</span>
+            <button
+              type="button"
+              className="quick-action-btn action-scan"
+              onClick={() => {
+                setActiveTab("pos");
+                setTimeout(() => {
+                  const el = document.querySelector<HTMLInputElement>(".barcode-input");
+                  if (el) el.focus();
+                }, 100);
+              }}
+            >
+              <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" strokeWidth="2">
+                <path strokeLinecap="round" strokeLinejoin="round" d="M3 7V5a2 2 0 012-2h2m10 0h2a2 2 0 012 2v2m0 10v2a2 2 0 01-2 2h-2m-10 0H5a2 2 0 01-2-2v-2M7 9v6m4-6v6m4-6v6" />
+              </svg>
+              <span>Scan Barcode</span>
+            </button>
+            <button
+              type="button"
+              className="quick-action-btn action-sale"
+              onClick={() => setActiveTab("pos")}
+            >
+              <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" strokeWidth="2">
+                <path strokeLinecap="round" strokeLinejoin="round" d="M12 4v16m8-8H4" />
+              </svg>
+              <span>New Sale (F2)</span>
+            </button>
+            <button
+              type="button"
+              className="quick-action-btn action-purchase"
+              onClick={() => setActiveTab("purchases")}
+            >
+              <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" strokeWidth="2">
+                <path strokeLinecap="round" strokeLinejoin="round" d="M4 16v1a3 3 0 003 3h10a3 3 0 003-3v-1m-4-8l-4-4m0 0L8 8m4-4v12" />
+              </svg>
+              <span>New Purchase</span>
+            </button>
+            <button
+              type="button"
+              className="quick-action-btn action-order"
+              onClick={() => {
+                setActiveTab("orders");
+                setShowOrderModal(true);
+              }}
+            >
+              <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" strokeWidth="2">
+                <path strokeLinecap="round" strokeLinejoin="round" d="M9 5H7a2 2 0 00-2 2v12a2 2 0 002 2h10a2 2 0 002-2V7a2 2 0 00-2-2h-2M9 5a2 2 0 002 2h2a2 2 0 002-2M9 5a2 2 0 012-2h2a2 2 0 012 2" />
+              </svg>
+              <span>Customer Order</span>
+            </button>
+          </div>
+
+          {/* Hero KPI Cards */}
+          {dashboardSummary && (
+            <div className="dashboard-kpi-grid">
+              {/* Card 1: Today's Sales */}
+              <div className="panel-card dashboard-kpi-card kpi-sales">
+                <div className="kpi-card-header">
+                  <span className="kpi-title">TODAY'S SALES</span>
+                  <div className="kpi-icon-pill icon-emerald">📈</div>
+                </div>
+                <div className="kpi-primary-val">
+                  ₹{(dashboardSummary.todaySales.totalSalesCents / 100).toLocaleString("en-IN", { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
+                </div>
+                <div className="kpi-meta-row">
+                  <span className="kpi-meta-item">{dashboardSummary.todaySales.totalSalesCount} order{dashboardSummary.todaySales.totalSalesCount === 1 ? "" : "s"}</span>
+                  <span className="kpi-meta-sep">•</span>
+                  <span className="kpi-meta-item text-emerald">₹{(dashboardSummary.todaySales.paidAmountCents / 100).toFixed(0)} paid</span>
+                  {dashboardSummary.todaySales.creditAmountCents > 0 && (
+                    <>
+                      <span className="kpi-meta-sep">•</span>
+                      <span className="kpi-meta-item text-amber">₹{(dashboardSummary.todaySales.creditAmountCents / 100).toFixed(0)} credit</span>
+                    </>
+                  )}
+                </div>
+                <button type="button" className="kpi-quick-link" onClick={() => setActiveTab("pos")}>
+                  Open Register &rarr;
+                </button>
+              </div>
+
+              {/* Card 2: Stock Alerts */}
+              <div className="panel-card dashboard-kpi-card kpi-inventory">
+                <div className="kpi-card-header">
+                  <span className="kpi-title">STOCK ALERTS</span>
+                  <div className={`kpi-icon-pill ${dashboardSummary.stockAlerts.totalAlertsCount > 0 ? "icon-rose" : "icon-emerald"}`}>
+                    {dashboardSummary.stockAlerts.totalAlertsCount > 0 ? "⚠️" : "✓"}
+                  </div>
+                </div>
+                <div className={`kpi-primary-val ${dashboardSummary.stockAlerts.totalAlertsCount > 0 ? "text-rose" : "text-emerald"}`}>
+                  {dashboardSummary.stockAlerts.totalAlertsCount}
+                  <span className="kpi-unit-label"> {dashboardSummary.stockAlerts.totalAlertsCount === 1 ? "alert" : "alerts"}</span>
+                </div>
+                <div className="kpi-meta-row">
+                  <span className="kpi-meta-item text-rose font-medium">{dashboardSummary.stockAlerts.outOfStockCount} Out of Stock</span>
+                  <span className="kpi-meta-sep">•</span>
+                  <span className="kpi-meta-item text-amber font-medium">{dashboardSummary.stockAlerts.lowStockCount} Low Stock</span>
+                </div>
+                <button type="button" className="kpi-quick-link" onClick={() => setActiveTab("corrections")}>
+                  Manage Stock &rarr;
+                </button>
+              </div>
+
+              {/* Card 3: Pending Customer Orders */}
+              <div className="panel-card dashboard-kpi-card kpi-orders">
+                <div className="kpi-card-header">
+                  <span className="kpi-title">CUSTOMER ORDERS</span>
+                  <div className="kpi-icon-pill icon-blue">📦</div>
+                </div>
+                <div className="kpi-primary-val text-blue">
+                  {dashboardSummary.pendingOrders.pendingOrdersCount}
+                  <span className="kpi-unit-label"> pending</span>
+                </div>
+                <div className="kpi-meta-row">
+                  <span className="kpi-meta-item font-mono">
+                    ₹{(dashboardSummary.pendingOrders.pendingOrdersTotalCents / 100).toLocaleString("en-IN", { minimumFractionDigits: 2, maximumFractionDigits: 2 })} total
+                  </span>
+                  <span className="kpi-meta-sep">•</span>
+                  <span className="kpi-meta-item text-muted">Awaiting fulfillment</span>
+                </div>
+                <button type="button" className="kpi-quick-link" onClick={() => setActiveTab("orders")}>
+                  View Orders &rarr;
+                </button>
+              </div>
+
+              {/* Card 4: Money Due / Khata */}
+              <div className="panel-card dashboard-kpi-card kpi-money">
+                <div className="kpi-card-header">
+                  <span className="kpi-title">MONEY DUE / KHATA</span>
+                  <div className="kpi-icon-pill icon-amber">💳</div>
+                </div>
+                <div className="kpi-primary-val text-amber">
+                  ₹{(dashboardSummary.moneyDue.customerOutstandingCents / 100).toLocaleString("en-IN", { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
+                  <span className="kpi-unit-label" style={{ fontSize: "0.75rem", color: "var(--text-muted)" }}> Due from Customers</span>
+                </div>
+                <div className="kpi-meta-row">
+                  <span className="kpi-meta-item">
+                    Supplier: ₹{(dashboardSummary.moneyDue.supplierOutstandingCents / 100).toLocaleString("en-IN", { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
+                  </span>
+                  <span className="kpi-meta-sep">•</span>
+                  <span className={`kpi-meta-item font-medium ${dashboardSummary.moneyDue.netReceivableCents >= 0 ? "text-emerald" : "text-rose"}`}>
+                    Net: ₹{(Math.abs(dashboardSummary.moneyDue.netReceivableCents) / 100).toLocaleString("en-IN", { minimumFractionDigits: 2, maximumFractionDigits: 2 })} {dashboardSummary.moneyDue.netReceivableCents >= 0 ? "Rec" : "Pay"}
+                  </span>
+                </div>
+                <button type="button" className="kpi-quick-link" onClick={() => setActiveTab("credits")}>
+                  Khata Ledger &rarr;
+                </button>
+              </div>
+            </div>
+          )}
+
+          {/* Main 2-Column Intelligence & Activity Section */}
+          {dashboardSummary && (
+            <div className="dashboard-content-grid">
+              {/* Left Column: Urgent Stock & Important Alerts */}
+              <div className="dashboard-column">
+                {/* Urgent Stock Table */}
+                <div className="panel-card dashboard-section-card">
+                  <div className="panel-header" style={{ marginBottom: "0.75rem" }}>
+                    <div>
+                      <h2 className="panel-title">Urgent Stock &amp; Reorder Recommendations</h2>
+                      <p className="panel-desc">Top 5 critical products requiring replenishment based on velocity</p>
+                    </div>
+                    <span className="tab-badge" style={{ background: "rgba(245, 158, 11, 0.15)", color: "#fbbf24" }}>
+                      Top {dashboardSummary.urgentStock.length}
+                    </span>
+                  </div>
+
+                  {dashboardSummary.urgentStock.length === 0 ? (
+                    <div className="empty-state-container" style={{ padding: "2rem 1rem" }}>
+                      <span className="empty-icon">🛡️</span>
+                      <p className="empty-title">All Stock Healthy</p>
+                      <p className="empty-desc">No products have breached minimum safety thresholds.</p>
+                    </div>
+                  ) : (
+                    <div className="table-responsive-container" style={{ maxHeight: "280px" }}>
+                      <table className="data-table">
+                        <thead>
+                          <tr>
+                            <th>Product</th>
+                            <th style={{ textAlign: "right" }}>Current</th>
+                            <th style={{ textAlign: "right" }}>Min Stock</th>
+                            <th style={{ textAlign: "center" }}>Days Left</th>
+                            <th style={{ textAlign: "right" }}>Reorder</th>
+                            <th style={{ textAlign: "center" }}>Action</th>
+                          </tr>
+                        </thead>
+                        <tbody>
+                          {dashboardSummary.urgentStock.map((rec) => (
+                            <tr key={rec.productId}>
+                              <td>
+                                <div style={{ fontWeight: 600, color: "var(--text-primary)" }}>{rec.productName}</div>
+                                {rec.suggestedSupplierName && (
+                                  <div style={{ fontSize: "0.72rem", color: "var(--text-muted)" }}>
+                                    Supplier: {rec.suggestedSupplierName}
+                                  </div>
+                                )}
+                              </td>
+                              <td style={{ textAlign: "right", fontFamily: "var(--font-mono)", color: rec.currentStockMillie <= 0 ? "var(--accent-rose)" : "var(--accent-amber)", fontWeight: 600 }}>
+                                {(rec.currentStockMillie / 1000).toFixed(rec.unit === "pcs" ? 0 : 2)} {rec.unit}
+                              </td>
+                              <td style={{ textAlign: "right", fontFamily: "var(--font-mono)", color: "var(--text-secondary)" }}>
+                                {(rec.minStockLevelMillie / 1000).toFixed(rec.unit === "pcs" ? 0 : 2)} {rec.unit}
+                              </td>
+                              <td style={{ textAlign: "center" }}>
+                                {rec.estimatedDaysToStockout !== null ? (
+                                  <span className={`status-pill ${rec.estimatedDaysToStockout <= 1 ? "status-pill-offline" : "status-pill-sqlite"}`} style={{ fontSize: "0.7rem", padding: "2px 6px" }}>
+                                    {rec.estimatedDaysToStockout === 0 ? "Today" : `${rec.estimatedDaysToStockout}d`}
+                                  </span>
+                                ) : (
+                                  <span style={{ fontSize: "0.75rem", color: "var(--text-muted)" }}>—</span>
+                                )}
+                              </td>
+                              <td style={{ textAlign: "right", fontFamily: "var(--font-mono)", color: "var(--accent-cyan)", fontWeight: 600 }}>
+                                {(rec.recommendedReorderMillie / 1000).toFixed(rec.unit === "pcs" ? 0 : 2)} {rec.unit}
+                              </td>
+                              <td style={{ textAlign: "center" }}>
+                                <button
+                                  type="button"
+                                  className="btn btn-secondary"
+                                  style={{ padding: "3px 8px", fontSize: "0.72rem" }}
+                                  onClick={() => {
+                                    if (rec.suggestedSupplierId) {
+                                      setSelectedSupplierId(rec.suggestedSupplierId);
+                                    }
+                                    setActiveTab("purchases");
+                                  }}
+                                >
+                                  Restock
+                                </button>
+                              </td>
+                            </tr>
+                          ))}
+                        </tbody>
+                      </table>
+                    </div>
+                  )}
+                </div>
+
+                {/* Important Alerts */}
+                <div className="panel-card dashboard-section-card" style={{ marginTop: "1.25rem" }}>
+                  <div className="panel-header" style={{ marginBottom: "0.75rem" }}>
+                    <div>
+                      <h2 className="panel-title">Important Alerts</h2>
+                      <p className="panel-desc">Operational, inventory and credit status warnings</p>
+                    </div>
+                  </div>
+
+                  {dashboardSummary.importantAlerts.length === 0 ? (
+                    <div className="empty-state-container" style={{ padding: "1.5rem 1rem" }}>
+                      <span className="empty-icon">✓</span>
+                      <p className="empty-title">All Systems Operational</p>
+                      <p className="empty-desc">No active warnings or critical business alerts.</p>
+                    </div>
+                  ) : (
+                    <div className="dashboard-alerts-list">
+                      {dashboardSummary.importantAlerts.map((alert) => (
+                        <div key={alert.id} className={`dashboard-alert-card alert-${alert.level.toLowerCase()}`}>
+                          <div className="alert-card-header">
+                            <span className={`alert-level-badge badge-${alert.level.toLowerCase()}`}>
+                              {alert.level}
+                            </span>
+                            <span className="alert-title">{alert.title}</span>
+                          </div>
+                          <p className="alert-message">{alert.message}</p>
+                        </div>
+                      ))}
+                    </div>
+                  )}
+                </div>
+              </div>
+
+              {/* Right Column: Today's Activity Feed */}
+              <div className="dashboard-column">
+                <div className="panel-card dashboard-section-card" style={{ height: "100%" }}>
+                  <div className="panel-header" style={{ marginBottom: "0.75rem" }}>
+                    <div>
+                      <h2 className="panel-title">Today's Activity</h2>
+                      <p className="panel-desc">Authoritative audit log of recent store transactions</p>
+                    </div>
+                    <span className="status-pill status-pill-offline" style={{ fontSize: "0.7rem" }}>
+                      Real-time
+                    </span>
+                  </div>
+
+                  {dashboardSummary.recentActivity.length === 0 ? (
+                    <div className="empty-state-container" style={{ padding: "3rem 1rem" }}>
+                      <span className="empty-icon">📋</span>
+                      <p className="empty-title">No Activity Yet Today</p>
+                      <p className="empty-desc">New sales, purchases, and inventory updates will appear here automatically.</p>
+                    </div>
+                  ) : (
+                    <div className="activity-timeline-feed">
+                      {dashboardSummary.recentActivity.map((act) => {
+                        let actionLabel = act.action.replace(/_/g, " ");
+                        let actionBadgeClass = "badge-info";
+                        if (act.action.includes("SALE")) actionBadgeClass = "badge-emerald";
+                        else if (act.action.includes("PURCHASE")) actionBadgeClass = "badge-cyan";
+                        else if (act.action.includes("RETURN")) actionBadgeClass = "badge-rose";
+                        else if (act.action.includes("CORRECTION")) actionBadgeClass = "badge-amber";
+
+                        const timeFormatted = formatActivityTimestamp(act.timestamp);
+
+                        return (
+                          <div key={act.id} className="activity-timeline-item">
+                            <div className="activity-item-top">
+                              <span className={`activity-action-tag ${actionBadgeClass}`}>{actionLabel}</span>
+                              <span className="activity-time">{timeFormatted}</span>
+                            </div>
+                            <div className="activity-details">{act.details}</div>
+                            <div className="activity-meta">
+                              <span>User: {act.userId}</span>
+                              <span>•</span>
+                              <span>ID: {act.entityId}</span>
+                            </div>
+                          </div>
+                        );
+                      })}
+                    </div>
+                  )}
+                </div>
+              </div>
+            </div>
+          )}
+        </main>
+      )}
+
+      {/* ======================================================================================== */}
+      {/* 2. PRODUCT CATALOG WORKSPACE */}
+      {/* ======================================================================================== */}
+      {activeTab === "products" && (
+        <main className="catalog-workspace">
+          {/* Header & Controls */}
+          <div className="catalog-header-row">
+            <div>
+              <h1 className="catalog-title">Product Catalog</h1>
+              <p className="catalog-subtitle">
+                Centralized inventory reference, pricing & stock monitoring
+              </p>
+            </div>
+            <div className="catalog-header-actions">
+              <button
+                type="button"
+                className="btn btn-secondary catalog-refresh-btn"
+                onClick={() => void loadCatalogProducts()}
+                disabled={loadingCatalog}
+              >
+                <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" strokeWidth="2">
+                  <path strokeLinecap="round" strokeLinejoin="round" d="M4 4v5h.582m15.356 2A8.001 8.001 0 004.582 9m0 0H9m11 11v-5h-.581m0 0a8.003 8.003 0 01-15.357-2m15.357 2H15" />
+                </svg>
+                <span>{loadingCatalog ? "Refreshing..." : "Refresh"}</span>
+              </button>
+              <button
+                type="button"
+                className="btn btn-primary"
+                onClick={() => {
+                  setDraftRows([createEmptyDraftRow()]);
+                  setShowAddProductsModal(true);
+                }}
+              >
+                <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" strokeWidth="2">
+                  <path strokeLinecap="round" strokeLinejoin="round" d="M12 4v16m8-8H4" />
+                </svg>
+                <span>Add Products</span>
+              </button>
+            </div>
+          </div>
+
+          {/* Error Banner */}
+          {catalogError && (
+            <div className="panel-card" style={{ borderLeft: "4px solid #ef4444", background: "rgba(239, 68, 68, 0.08)" }}>
+              <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
+                <span style={{ color: "#f87171", fontSize: "0.85rem" }}>{catalogError}</span>
+                <button type="button" className="btn btn-secondary" style={{ padding: "3px 8px", fontSize: "0.75rem" }} onClick={() => void loadCatalogProducts()}>
+                  Retry
+                </button>
+              </div>
+            </div>
+          )}
+
+          {/* KPI Cards */}
+          <div className="catalog-kpi-grid">
+            <div className="kpi-card">
+              <div className="kpi-card-header">
+                <span className="kpi-card-title">Total Products</span>
+                <div className="kpi-card-icon" style={{ background: "rgba(56, 189, 248, 0.15)", color: "#38bdf8" }}>
+                  📦
+                </div>
+              </div>
+              <div className="kpi-card-value">{catalogProducts.length}</div>
+              <div className="kpi-card-meta">
+                <span className="kpi-meta-item">SKUs in database</span>
+              </div>
+            </div>
+
+            <div className="kpi-card">
+              <div className="kpi-card-header">
+                <span className="kpi-card-title">In Stock</span>
+                <div className="kpi-card-icon" style={{ background: "rgba(16, 185, 129, 0.15)", color: "#10b981" }}>
+                  ✓
+                </div>
+              </div>
+              <div className="kpi-card-value text-emerald">
+                {catalogProducts.filter((p) => p.currentStockMillie > 0).length}
+              </div>
+              <div className="kpi-card-meta">
+                <span className="kpi-meta-item text-emerald">Available for sale</span>
+              </div>
+            </div>
+
+            <div className="kpi-card">
+              <div className="kpi-card-header">
+                <span className="kpi-card-title">Low Stock Alerts</span>
+                <div className="kpi-card-icon" style={{ background: "rgba(239, 68, 68, 0.15)", color: "#f87171" }}>
+                  ⚠️
+                </div>
+              </div>
+              <div className={`kpi-card-value ${catalogProducts.filter((p) => p.stockStatus === "LOW_STOCK").length > 0 ? "text-rose" : ""}`}>
+                {catalogProducts.filter((p) => p.stockStatus === "LOW_STOCK").length}
+              </div>
+              <div className="kpi-card-meta">
+                <span className="kpi-meta-item text-rose">Below reorder threshold</span>
+              </div>
+            </div>
+
+            <div className="kpi-card">
+              <div className="kpi-card-header">
+                <span className="kpi-card-title">Packaged Products</span>
+                <div className="kpi-card-icon" style={{ background: "rgba(99, 102, 241, 0.15)", color: "#818cf8" }}>
+                  🏷️
+                </div>
+              </div>
+              <div className="kpi-card-value">
+                {catalogProducts.filter((p) => p.productType === "PACKAGED").length}
+              </div>
+              <div className="kpi-card-meta">
+                <span className="kpi-meta-item">Discrete barcoded units</span>
+              </div>
+            </div>
+
+            <div className="kpi-card">
+              <div className="kpi-card-header">
+                <span className="kpi-card-title">Loose Products</span>
+                <div className="kpi-card-icon" style={{ background: "rgba(245, 158, 11, 0.15)", color: "#fbbf24" }}>
+                  ⚖️
+                </div>
+              </div>
+              <div className="kpi-card-value">
+                {catalogProducts.filter((p) => p.productType === "LOOSE").length}
+              </div>
+              <div className="kpi-card-meta">
+                <span className="kpi-meta-item">Weighed / bulk items</span>
+              </div>
+            </div>
+          </div>
+
+          {/* Search & Filter Toolbar */}
+          <div className="panel-card catalog-toolbar-card">
+            <div className="catalog-search-wrap">
+              <span className="catalog-search-icon">🔍</span>
+              <input
+                type="text"
+                className="catalog-search-input"
+                placeholder="Search products by name or barcode..."
+                value={catalogSearch}
+                onChange={(e) => setCatalogSearch(e.target.value)}
+              />
+            </div>
+
+            <div className="catalog-filter-group">
+              <span className="catalog-filter-label">Type:</span>
+              <select
+                className="catalog-select"
+                value={catalogTypeFilter}
+                onChange={(e) => setCatalogTypeFilter(e.target.value as "ALL" | "PACKAGED" | "LOOSE")}
+              >
+                <option value="ALL">All Types</option>
+                <option value="PACKAGED">Packaged</option>
+                <option value="LOOSE">Loose / Bulk</option>
+              </select>
+            </div>
+
+            <div className="catalog-filter-group">
+              <span className="catalog-filter-label">Stock:</span>
+              <select
+                className="catalog-select"
+                value={catalogStockFilter}
+                onChange={(e) => setCatalogStockFilter(e.target.value as "ALL" | "LOW_STOCK")}
+              >
+                <option value="ALL">All Stock</option>
+                <option value="LOW_STOCK">Low Stock Only</option>
+              </select>
+            </div>
+
+            {(catalogSearch || catalogTypeFilter !== "ALL" || catalogStockFilter !== "ALL") && (
+              <button
+                type="button"
+                className="btn btn-secondary catalog-clear-btn"
+                onClick={() => {
+                  setCatalogSearch("");
+                  setCatalogTypeFilter("ALL");
+                  setCatalogStockFilter("ALL");
+                }}
+              >
+                Clear Filters
+              </button>
+            )}
+          </div>
+
+          {/* Catalog Data Table */}
+          <div className="panel-card catalog-table-card">
+            {catalogProducts.filter((p) => {
+              if (catalogSearch.trim()) {
+                const q = catalogSearch.trim().toLowerCase();
+                const matchName = p.name.toLowerCase().includes(q);
+                const matchBarcode = p.barcode ? p.barcode.toLowerCase().includes(q) : false;
+                if (!matchName && !matchBarcode) return false;
+              }
+              if (catalogTypeFilter !== "ALL" && p.productType !== catalogTypeFilter) {
+                return false;
+              }
+              if (catalogStockFilter === "LOW_STOCK" && p.stockStatus !== "LOW_STOCK") {
+                return false;
+              }
+              return true;
+            }).length === 0 ? (
+              <div className="empty-table-state">
+                <div className="empty-state-icon">📦</div>
+                <div className="empty-state-title">No products found</div>
+                <div className="empty-state-desc">
+                  {catalogProducts.length === 0
+                    ? "Your catalog is currently empty. Click 'Add Products' to register your inventory items."
+                    : "No products matched the active search and filter criteria."}
+                </div>
+                {catalogProducts.length === 0 && (
+                  <button
+                    type="button"
+                    className="btn btn-primary"
+                    style={{ marginTop: "1rem" }}
+                    onClick={() => {
+                      setDraftRows([createEmptyDraftRow()]);
+                      setShowAddProductsModal(true);
+                    }}
+                  >
+                    + Add Your First Products
+                  </button>
+                )}
+              </div>
+            ) : (
+              <div style={{ overflowX: "auto" }}>
+                <table className="catalog-table">
+                  <thead>
+                    <tr>
+                      <th>Product Name</th>
+                      <th>Type</th>
+                      <th>Unit</th>
+                      <th>Barcode</th>
+                      <th>Cost Price</th>
+                      <th>Selling Price</th>
+                      <th>Current Stock</th>
+                      <th>Min Stock</th>
+                      <th>Status</th>
+                      <th style={{ textAlign: "right" }}>Actions</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {catalogProducts
+                      .filter((p) => {
+                        if (catalogSearch.trim()) {
+                          const q = catalogSearch.trim().toLowerCase();
+                          const matchName = p.name.toLowerCase().includes(q);
+                          const matchBarcode = p.barcode ? p.barcode.toLowerCase().includes(q) : false;
+                          if (!matchName && !matchBarcode) return false;
+                        }
+                        if (catalogTypeFilter !== "ALL" && p.productType !== catalogTypeFilter) {
+                          return false;
+                        }
+                        if (catalogStockFilter === "LOW_STOCK" && p.stockStatus !== "LOW_STOCK") {
+                          return false;
+                        }
+                        return true;
+                      })
+                      .map((p) => {
+                        const stockQty = p.currentStockMillie / 1000;
+                        const minQty = p.minStockLevelMillie / 1000;
+                        const qtyFormatted = stockQty.toFixed(p.productType === "LOOSE" ? 2 : 0);
+                        const minFormatted = minQty.toFixed(p.productType === "LOOSE" ? 2 : 0);
+
+                        return (
+                          <tr key={p.id} className="catalog-row">
+                            <td style={{ fontWeight: 600, color: "var(--text-primary)" }}>{p.name}</td>
+                            <td>
+                              <span className={`type-pill ${p.productType === "PACKAGED" ? "pill-packaged" : "pill-loose"}`}>
+                                {p.productType}
+                              </span>
+                            </td>
+                            <td>{p.unit}</td>
+                            <td>
+                              {p.barcode ? (
+                                <span className="barcode-badge">{p.barcode}</span>
+                              ) : (
+                                <span style={{ color: "var(--text-muted)", fontSize: "0.75rem" }}>—</span>
+                              )}
+                            </td>
+                            <td style={{ fontFamily: "var(--font-mono)" }}>₹{(p.costPriceCents / 100).toFixed(2)}</td>
+                            <td style={{ fontFamily: "var(--font-mono)", fontWeight: 600, color: "var(--accent-cyan)" }}>
+                              ₹{(p.sellingPriceCents / 100).toFixed(2)}
+                            </td>
+                            <td style={{ fontFamily: "var(--font-mono)", fontWeight: 600 }}>
+                              {qtyFormatted} {p.unit}
+                            </td>
+                            <td style={{ fontFamily: "var(--font-mono)", color: "var(--text-muted)" }}>
+                              {minFormatted} {p.unit}
+                            </td>
+                            <td>
+                              <span
+                                className={`stock-badge ${
+                                  p.stockStatus === "NORMAL"
+                                    ? "badge-normal"
+                                    : p.stockStatus === "LOW_STOCK"
+                                    ? "badge-low"
+                                    : "badge-out"
+                                }`}
+                              >
+                                {p.stockStatus}
+                              </span>
+                            </td>
+                            <td style={{ textAlign: "right" }}>
+                              <div style={{ display: "inline-flex", gap: "0.4rem" }}>
+                                <button
+                                  type="button"
+                                  className="btn btn-secondary catalog-action-btn"
+                                  onClick={() => handleOpenProductDetail(p, false)}
+                                >
+                                  View
+                                </button>
+                                <button
+                                  type="button"
+                                  className="btn btn-secondary catalog-action-btn edit-action-btn"
+                                  onClick={() => handleOpenProductDetail(p, true)}
+                                >
+                                  Edit
+                                </button>
+                              </div>
+                            </td>
+                          </tr>
+                        );
+                      })}
+                  </tbody>
+                </table>
+              </div>
+            )}
+          </div>
+        </main>
+      )}
 
       {/* ======================================================================================== */}
       {/* 1. SALES / POS WORKSPACE */}
@@ -4539,6 +6009,367 @@ export default function App() {
           </section>
         </main>
       )}
+
+      {/* ======================================================================================== */}
+      {/* FEATURE 3: STAFF MANAGEMENT WORKSPACE */}
+      {/* ======================================================================================== */}
+      {activeTab === "employees" && (
+        <main className="purchase-workspace">
+          {/* Top KPI Metrics Cards */}
+          <div className="product-kpi-bar" style={{ gridTemplateColumns: "repeat(3, 1fr)" }}>
+            <div className="product-kpi-card">
+              <span className="product-kpi-label">Total Staff</span>
+              <span className="product-kpi-val cyan">{employeesList.length}</span>
+              <span className="product-kpi-sub">Registered Staff Accounts</span>
+            </div>
+            <div className="product-kpi-card">
+              <span className="product-kpi-label">Active Staff</span>
+              <span className="product-kpi-val emerald">
+                {employeesList.filter((e) => e.isActive).length}
+              </span>
+              <span className="product-kpi-sub">Authorized to Sign In</span>
+            </div>
+            <div className="product-kpi-card">
+              <span className="product-kpi-label">Suspended Staff</span>
+              <span className="product-kpi-val rose">
+                {employeesList.filter((e) => !e.isActive).length}
+              </span>
+              <span className="product-kpi-sub">Login Disabled</span>
+            </div>
+          </div>
+
+          {/* Action Header & List */}
+          <section className="product-table-section">
+            <div className="product-filter-bar">
+              <div style={{ display: "flex", alignItems: "center", gap: "0.75rem" }}>
+                <span style={{ fontWeight: 600, color: "var(--text-primary)", fontSize: "0.95rem" }}>
+                  Staff Directory
+                </span>
+                <span className="tab-badge" style={{ background: "rgba(168, 85, 247, 0.2)", color: "#c084fc" }}>
+                  {employeesList.length} Accounts
+                </span>
+              </div>
+              <div style={{ display: "flex", gap: "0.6rem" }}>
+                <button
+                  type="button"
+                  className="btn btn-secondary"
+                  onClick={() => void loadEmployees()}
+                  disabled={loadingEmployees}
+                  style={{ fontSize: "0.8rem", padding: "0.4rem 0.8rem" }}
+                >
+                  {loadingEmployees ? "Refreshing..." : "↻ Refresh"}
+                </button>
+                <button
+                  type="button"
+                  className="btn btn-primary"
+                  onClick={() => {
+                    setNewEmployeeUsername("");
+                    setNewEmployeePassword("");
+                    setNewEmployeeConfirmPassword("");
+                    setAddEmployeeError(null);
+                    setShowAddEmployeeModal(true);
+                  }}
+                  style={{ fontSize: "0.8rem", padding: "0.4rem 0.9rem" }}
+                >
+                  + Add Employee
+                </button>
+              </div>
+            </div>
+
+            {/* Employees Table */}
+            <div className="catalog-table-container">
+              {employeesList.length === 0 ? (
+                <div className="catalog-empty-box">
+                  <div className="catalog-empty-title">No Employees Found</div>
+                  <div className="catalog-empty-sub">
+                    Click "+ Add Employee" to create credentials for your first staff member.
+                  </div>
+                </div>
+              ) : (
+                <table className="catalog-table">
+                  <thead>
+                    <tr>
+                      <th>Employee</th>
+                      <th>Account Role</th>
+                      <th>Status</th>
+                      <th>Active Permissions</th>
+                      <th>Created</th>
+                      <th style={{ textAlign: "right" }}>Actions</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {employeesList.map((emp) => (
+                      <tr key={emp.id}>
+                        <td>
+                          <div style={{ display: "flex", alignItems: "center", gap: "0.5rem" }}>
+                            <span style={{ fontSize: "1.1rem" }}>👤</span>
+                            <div>
+                              <div style={{ fontWeight: 600, color: "var(--text-primary)" }}>{emp.username}</div>
+                              <div className="font-mono" style={{ fontSize: "0.7rem", color: "var(--text-muted)" }}>{emp.id}</div>
+                            </div>
+                          </div>
+                        </td>
+                        <td>
+                          <span className="role-badge employee">EMPLOYEE</span>
+                        </td>
+                        <td>
+                          {emp.isActive ? (
+                            <span className="status-badge active">● ACTIVE</span>
+                          ) : (
+                            <span className="status-badge disabled">✕ DISABLED</span>
+                          )}
+                        </td>
+                        <td>
+                          <span
+                            className="font-mono"
+                            style={{
+                              fontSize: "0.78rem",
+                              fontWeight: 600,
+                              color: emp.permissionsCount > 0 ? "var(--accent-cyan)" : "var(--text-muted)",
+                            }}
+                          >
+                            {emp.permissionsCount} / 18 Granted
+                          </span>
+                        </td>
+                        <td style={{ fontSize: "0.78rem", color: "var(--text-muted)" }}>
+                          {formatActivityTimestamp(emp.createdAt)}
+                        </td>
+                        <td style={{ textAlign: "right" }}>
+                          <div style={{ display: "inline-flex", gap: "0.45rem", justifyContent: "flex-end" }}>
+                            <button
+                              type="button"
+                              className="btn btn-secondary"
+                              style={{ padding: "0.25rem 0.65rem", fontSize: "0.72rem" }}
+                              onClick={() => {
+                                setSelectedEmployeeId(emp.id);
+                                setActiveTab("permissions");
+                              }}
+                            >
+                              Manage Permissions
+                            </button>
+                            {emp.isActive ? (
+                              <button
+                                type="button"
+                                className="btn"
+                                style={{
+                                  padding: "0.25rem 0.65rem",
+                                  fontSize: "0.72rem",
+                                  background: "rgba(239, 68, 68, 0.12)",
+                                  color: "#f87171",
+                                  border: "1px solid rgba(239, 68, 68, 0.25)",
+                                }}
+                                onClick={() => setDeactivatingEmployee(emp)}
+                              >
+                                Disable
+                              </button>
+                            ) : (
+                              <button
+                                type="button"
+                                className="btn"
+                                style={{
+                                  padding: "0.25rem 0.65rem",
+                                  fontSize: "0.72rem",
+                                  background: "rgba(16, 185, 129, 0.12)",
+                                  color: "#34d399",
+                                  border: "1px solid rgba(16, 185, 129, 0.25)",
+                                }}
+                                onClick={() => void handleEnableEmployee(emp)}
+                              >
+                                Enable
+                              </button>
+                            )}
+                          </div>
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              )}
+            </div>
+          </section>
+        </main>
+      )}
+
+      {/* ======================================================================================== */}
+      {/* FEATURE 3: PERMISSION CONTROL WORKSPACE */}
+      {/* ======================================================================================== */}
+      {activeTab === "permissions" && (() => {
+        const selectedEmployee =
+          employeesList.find((e) => e.id === selectedEmployeeId) ||
+          (employeesList.length > 0 ? employeesList[0] : null);
+
+        return (
+          <main className="purchase-workspace">
+            {/* Employee Picker Banner */}
+            <div className="panel-card" style={{ padding: "1.2rem", marginBottom: "1.25rem" }}>
+              <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", flexWrap: "wrap", gap: "1rem" }}>
+                <div>
+                  <span className="panel-tag">Security & Access Matrix</span>
+                  <h3 style={{ fontSize: "1.1rem", fontWeight: 700, margin: "0.3rem 0 0.2rem 0", color: "var(--text-primary)" }}>
+                    Employee Capability Matrix
+                  </h3>
+                  <p style={{ margin: 0, fontSize: "0.78rem", color: "var(--text-secondary)" }}>
+                    Authoritative backend security. Granted permissions enable features and tabs immediately.
+                  </p>
+                </div>
+
+                {/* Selected Employee Dropdown */}
+                {employeesList.length > 0 && (
+                  <div style={{ display: "flex", alignItems: "center", gap: "0.6rem" }}>
+                    <span style={{ fontSize: "0.8rem", color: "var(--text-muted)", fontWeight: 600 }}>Employee:</span>
+                    <select
+                      className="form-control"
+                      style={{ minWidth: "240px", fontSize: "0.85rem", padding: "0.45rem 0.75rem", background: "var(--bg-input)", border: "1px solid var(--border-medium)" }}
+                      value={selectedEmployee?.id || ""}
+                      onChange={(e) => setSelectedEmployeeId(e.target.value)}
+                    >
+                      {employeesList.map((e) => (
+                        <option key={e.id} value={e.id}>
+                          {e.username} {e.isActive ? "(Active)" : "(Disabled)"} — {e.permissionsCount}/18
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+                )}
+              </div>
+
+              {/* Selected Employee Detail Banner */}
+              {selectedEmployee && (
+                <div
+                  style={{
+                    marginTop: "1rem",
+                    padding: "0.75rem 1rem",
+                    borderRadius: "0.5rem",
+                    background: "rgba(0, 0, 0, 0.25)",
+                    border: "1px solid var(--border-subtle)",
+                    display: "flex",
+                    alignItems: "center",
+                    justifyContent: "space-between",
+                    flexWrap: "wrap",
+                    gap: "0.75rem",
+                  }}
+                >
+                  <div style={{ display: "flex", alignItems: "center", gap: "0.75rem" }}>
+                    <span style={{ fontSize: "1.3rem" }}>👤</span>
+                    <div>
+                      <span style={{ fontWeight: 700, color: "var(--text-primary)", fontSize: "0.95rem" }}>
+                        {selectedEmployee.username}
+                      </span>
+                      <span className="font-mono" style={{ fontSize: "0.72rem", color: "var(--text-muted)", marginLeft: "0.6rem" }}>
+                        {selectedEmployee.id}
+                      </span>
+                    </div>
+                    {selectedEmployee.isActive ? (
+                      <span className="status-badge active" style={{ marginLeft: "0.5rem" }}>● ACTIVE</span>
+                    ) : (
+                      <span className="status-badge disabled" style={{ marginLeft: "0.5rem" }}>✕ DISABLED</span>
+                    )}
+                  </div>
+                  <div style={{ display: "flex", alignItems: "center", gap: "0.8rem" }}>
+                    <span className="font-mono" style={{ fontSize: "0.85rem", fontWeight: 700, color: "var(--accent-cyan)" }}>
+                      {selectedEmployee.permissionsCount} of 18 Features Enabled
+                    </span>
+                    <button
+                      type="button"
+                      className="btn btn-secondary"
+                      style={{ fontSize: "0.75rem", padding: "0.3rem 0.65rem" }}
+                      onClick={() => setActiveTab("employees")}
+                    >
+                      ← Back to Staff List
+                    </button>
+                  </div>
+                </div>
+              )}
+            </div>
+
+            {/* Permissions Matrix Grouped by Domain */}
+            {!selectedEmployee ? (
+              <div className="catalog-empty-box" style={{ padding: "3rem" }}>
+                <div className="catalog-empty-title">No Employees Configured</div>
+                <div className="catalog-empty-sub">
+                  Create your first employee account in the Staff Directory to configure granular permissions.
+                </div>
+              </div>
+            ) : (
+              <div style={{ display: "flex", flexDirection: "column", gap: "1.25rem" }}>
+                {(["Core Operations", "Inventory & Pricing", "Customer & Khata", "Telemetry & Analytics", "Administration"] as const).map((category) => {
+                  const categoryPerms = CANONICAL_PERMISSIONS.filter((p) => p.category === category);
+                  const activeCount = categoryPerms.filter((p) => selectedEmployee.permissions.includes(p.key)).length;
+                  return (
+                    <div key={category} className="panel-card" style={{ padding: "1.1rem" }}>
+                      <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: "0.85rem", borderBottom: "1px solid var(--border-subtle)", paddingBottom: "0.5rem" }}>
+                        <span style={{ fontSize: "0.85rem", fontWeight: 700, textTransform: "uppercase", letterSpacing: "0.05em", color: "var(--accent-cyan)" }}>
+                          {category}
+                        </span>
+                        <span className="font-mono" style={{ fontSize: "0.72rem", color: "var(--text-muted)" }}>
+                          {activeCount} / {categoryPerms.length} Active
+                        </span>
+                      </div>
+
+                      <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fill, minmax(320px, 1fr))", gap: "0.85rem" }}>
+                        {categoryPerms.map((perm) => {
+                          const isGranted = selectedEmployee.permissions.includes(perm.key);
+                          const isLoading = permissionActionLoading === perm.key;
+                          return (
+                            <div
+                              key={perm.key}
+                              style={{
+                                background: isGranted ? "rgba(56, 189, 248, 0.04)" : "rgba(0, 0, 0, 0.2)",
+                                border: isGranted ? "1px solid rgba(56, 189, 248, 0.25)" : "1px solid var(--border-subtle)",
+                                borderRadius: "0.5rem",
+                                padding: "0.85rem",
+                                display: "flex",
+                                flexDirection: "column",
+                                justifyContent: "space-between",
+                                gap: "0.6rem",
+                              }}
+                            >
+                              <div>
+                                <div style={{ display: "flex", justifyContent: "space-between", alignItems: "flex-start", marginBottom: "0.3rem" }}>
+                                  <span style={{ fontWeight: 700, fontSize: "0.88rem", color: "var(--text-primary)" }}>
+                                    {perm.name}
+                                  </span>
+                                  <span className="font-mono" style={{ fontSize: "0.68rem", color: "var(--text-muted)" }}>
+                                    {perm.key}
+                                  </span>
+                                </div>
+                                <p style={{ margin: 0, fontSize: "0.75rem", color: "var(--text-secondary)", lineHeight: 1.35 }}>
+                                  {perm.description}
+                                </p>
+                              </div>
+
+                              <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", paddingTop: "0.4rem", borderTop: "1px solid rgba(255, 255, 255, 0.05)" }}>
+                                <span
+                                  style={{
+                                    fontSize: "0.72rem",
+                                    fontWeight: 700,
+                                    color: isGranted ? "var(--accent-emerald)" : "var(--text-muted)",
+                                  }}
+                                >
+                                  {isGranted ? "✓ GRANTED" : "✕ REVOKED"}
+                                </span>
+                                <button
+                                  type="button"
+                                  disabled={isLoading}
+                                  className={`cyber-switch-btn ${isGranted ? "on" : "off"}`}
+                                  onClick={() => void handleTogglePermission(selectedEmployee.id, perm.key, isGranted)}
+                                >
+                                  {isLoading ? "..." : isGranted ? "REVOKE" : "GRANT"}
+                                </button>
+                              </div>
+                            </div>
+                          );
+                        })}
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
+            )}
+          </main>
+        );
+      })()}
+
 
       {/* ======================================================================================== */}
       {/* 4. MODALS: SALE QUOTE CONFIRMATION */}
@@ -7318,6 +9149,669 @@ export default function App() {
           </div>
         </div>
       )}
+
+      {/* ======================================================================================== */}
+      {/* ADD PRODUCTS MULTI-ROW DRAFT BATCH MODAL */}
+      {/* ======================================================================================== */}
+      {showAddProductsModal && (
+        <div className="modal-backdrop">
+          <div className="modal-card draft-batch-modal">
+            <div className="modal-header">
+              <div>
+                <h3 className="modal-title">Add Products (Multi-Row Draft Creator)</h3>
+                <p style={{ margin: 0, color: "var(--text-secondary)", fontSize: "0.78rem" }}>
+                  Enter one or more product drafts. All items are committed atomically when confirmed.
+                </p>
+              </div>
+              <button
+                type="button"
+                className="btn btn-secondary"
+                style={{ padding: "2px 8px" }}
+                onClick={() => {
+                  if (!submittingBatch) setShowAddProductsModal(false);
+                }}
+                disabled={submittingBatch}
+              >
+                ✕
+              </button>
+            </div>
+
+            <div className="draft-table-wrapper">
+              <table className="draft-products-table">
+                <thead>
+                  <tr>
+                    <th style={{ width: "25px" }}>#</th>
+                    <th style={{ width: "22%" }}>Product Name *</th>
+                    <th style={{ width: "13%" }}>Type</th>
+                    <th style={{ width: "16%" }}>Unit *</th>
+                    <th style={{ width: "15%" }}>Barcode</th>
+                    <th style={{ width: "11%" }}>Cost (₹)</th>
+                    <th style={{ width: "11%" }}>Sell (₹)</th>
+                    <th style={{ width: "11%" }}>Initial Qty</th>
+                    <th style={{ width: "11%" }}>Min Stock</th>
+                    <th style={{ width: "30px" }}></th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {draftRows.map((row, idx) => (
+                    <tr key={row.id}>
+                      <td style={{ color: "var(--text-muted)", fontSize: "0.75rem", paddingTop: "0.6rem" }}>
+                        {idx + 1}
+                      </td>
+                      <td>
+                        <input
+                          type="text"
+                          className="draft-input"
+                          placeholder="e.g. Basmati Rice 5kg"
+                          value={row.name}
+                          onChange={(e) => {
+                            const val = e.target.value;
+                            setDraftRows((prev) =>
+                              prev.map((r) => (r.id === row.id ? { ...r, name: val } : r))
+                            );
+                          }}
+                          disabled={submittingBatch}
+                        />
+                      </td>
+                      <td>
+                        <select
+                          className="draft-select"
+                          value={row.productType}
+                          onChange={(e) => {
+                            const val = e.target.value as "PACKAGED" | "LOOSE";
+                            setDraftRows((prev) =>
+                              prev.map((r) =>
+                                r.id === row.id
+                                  ? {
+                                      ...r,
+                                      productType: val,
+                                      unit: val === "LOOSE" && r.unit === "pcs" ? "kg" : r.unit,
+                                    }
+                                  : r
+                              )
+                            );
+                          }}
+                          disabled={submittingBatch}
+                        >
+                          <option value="PACKAGED">PACKAGED</option>
+                          <option value="LOOSE">LOOSE</option>
+                        </select>
+                      </td>
+                      <td>
+                        <input
+                          type="text"
+                          className="draft-input"
+                          placeholder="Unit (e.g. pcs, kg)"
+                          value={row.unit}
+                          onChange={(e) => {
+                            const val = e.target.value;
+                            setDraftRows((prev) =>
+                              prev.map((r) => (r.id === row.id ? { ...r, unit: val } : r))
+                            );
+                          }}
+                          disabled={submittingBatch}
+                        />
+                        <div className="unit-presets" style={{ marginTop: "3px" }}>
+                          {["packet", "kg", "litre", "pcs"].map((u) => (
+                            <button
+                              key={u}
+                              type="button"
+                              className="unit-preset-btn"
+                              onClick={() => {
+                                setDraftRows((prev) =>
+                                  prev.map((r) => (r.id === row.id ? { ...r, unit: u } : r))
+                                );
+                              }}
+                              disabled={submittingBatch}
+                            >
+                              {u}
+                            </button>
+                          ))}
+                        </div>
+                      </td>
+                      <td>
+                        <input
+                          type="text"
+                          className="draft-input mono-input"
+                          placeholder="Barcode (optional)"
+                          value={row.barcode}
+                          onChange={(e) => {
+                            const val = e.target.value;
+                            setDraftRows((prev) =>
+                              prev.map((r) => (r.id === row.id ? { ...r, barcode: val } : r))
+                            );
+                          }}
+                          disabled={submittingBatch}
+                        />
+                      </td>
+                      <td>
+                        <input
+                          type="number"
+                          step="0.01"
+                          min="0"
+                          className="draft-input mono-input"
+                          placeholder="0.00"
+                          value={row.costPriceRupees}
+                          onChange={(e) => {
+                            const val = e.target.value;
+                            setDraftRows((prev) =>
+                              prev.map((r) => (r.id === row.id ? { ...r, costPriceRupees: val } : r))
+                            );
+                          }}
+                          disabled={submittingBatch}
+                        />
+                      </td>
+                      <td>
+                        <input
+                          type="number"
+                          step="0.01"
+                          min="0"
+                          className="draft-input mono-input"
+                          placeholder="0.00"
+                          value={row.sellingPriceRupees}
+                          onChange={(e) => {
+                            const val = e.target.value;
+                            setDraftRows((prev) =>
+                              prev.map((r) => (r.id === row.id ? { ...r, sellingPriceRupees: val } : r))
+                            );
+                          }}
+                          disabled={submittingBatch}
+                        />
+                      </td>
+                      <td>
+                        <input
+                          type="number"
+                          step={row.productType === "LOOSE" ? "0.001" : "1"}
+                          min="0"
+                          className="draft-input mono-input"
+                          placeholder="0"
+                          value={row.initialStock}
+                          onChange={(e) => {
+                            const val = e.target.value;
+                            setDraftRows((prev) =>
+                              prev.map((r) => (r.id === row.id ? { ...r, initialStock: val } : r))
+                            );
+                          }}
+                          disabled={submittingBatch}
+                        />
+                      </td>
+                      <td>
+                        <input
+                          type="number"
+                          step={row.productType === "LOOSE" ? "0.001" : "1"}
+                          min="0"
+                          className="draft-input mono-input"
+                          placeholder="0"
+                          value={row.minStockLevel}
+                          onChange={(e) => {
+                            const val = e.target.value;
+                            setDraftRows((prev) =>
+                              prev.map((r) => (r.id === row.id ? { ...r, minStockLevel: val } : r))
+                            );
+                          }}
+                          disabled={submittingBatch}
+                        />
+                      </td>
+                      <td style={{ textAlign: "center" }}>
+                        <button
+                          type="button"
+                          className="draft-delete-row-btn"
+                          title="Remove Row"
+                          onClick={() => {
+                            if (draftRows.length > 1) {
+                              setDraftRows((prev) => prev.filter((r) => r.id !== row.id));
+                            }
+                          }}
+                          disabled={draftRows.length <= 1 || submittingBatch}
+                        >
+                          ×
+                        </button>
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+
+            <div className="draft-modal-footer">
+              <button
+                type="button"
+                className="btn btn-secondary"
+                onClick={() => setDraftRows((prev) => [...prev, createEmptyDraftRow()])}
+                disabled={submittingBatch}
+              >
+                + Add Row
+              </button>
+
+              <div style={{ display: "flex", gap: "0.6rem" }}>
+                <button
+                  type="button"
+                  className="btn btn-secondary"
+                  onClick={() => setShowAddProductsModal(false)}
+                  disabled={submittingBatch}
+                >
+                  Cancel
+                </button>
+                <button
+                  type="button"
+                  className="btn btn-primary"
+                  onClick={() => void handleConfirmBatch()}
+                  disabled={submittingBatch}
+                >
+                  {submittingBatch ? "Committing..." : `Confirm All (${draftRows.length})`}
+                </button>
+              </div>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* ======================================================================================== */}
+      {/* PRODUCT DETAILS & EDIT MODAL */}
+      {/* ======================================================================================== */}
+      {selectedProduct && (
+        <div className="modal-backdrop">
+          <div className="modal-card product-detail-modal">
+            <div className="modal-header">
+              <div>
+                <h3 className="modal-title">
+                  {isEditingProduct ? "Edit Product Reference" : "Product Details"}
+                </h3>
+                <p style={{ margin: 0, color: "var(--text-secondary)", fontSize: "0.78rem" }}>
+                  {isEditingProduct
+                    ? "Update reference pricing, name, unit, and threshold"
+                    : "Comprehensive SKU inventory and pricing specification"}
+                </p>
+              </div>
+              <button
+                type="button"
+                className="btn btn-secondary"
+                style={{ padding: "2px 8px" }}
+                onClick={() => {
+                  if (!savingProductEdit) setSelectedProduct(null);
+                }}
+                disabled={savingProductEdit}
+              >
+                ✕
+              </button>
+            </div>
+
+            <div className="product-detail-body">
+              {/* Product Hero Box */}
+              <div className="detail-hero-box">
+                <div>
+                  <div className="detail-product-name">{selectedProduct.name}</div>
+                  <div className="detail-id-text">ID: {selectedProduct.id}</div>
+                </div>
+                <div>
+                  <span
+                    className={`stock-badge ${
+                      selectedProduct.stockStatus === "NORMAL"
+                        ? "badge-normal"
+                        : selectedProduct.stockStatus === "LOW_STOCK"
+                        ? "badge-low"
+                        : "badge-out"
+                    }`}
+                  >
+                    {selectedProduct.stockStatus}
+                  </span>
+                </div>
+              </div>
+
+              {/* CRITICAL: Stock Immutability & Lock Notice */}
+              <div className="stock-lock-notice">
+                <span className="lock-icon">🔒</span>
+                <div>
+                  <div className="stock-lock-title">Stock Immutability Enforced</div>
+                  <div className="stock-lock-desc">
+                    Current stock is strictly read-only. Stock is updated only through Purchases, Sales, Returns, and Stock Corrections.
+                  </div>
+                </div>
+              </div>
+
+              {/* Form / Details Grid */}
+              <div className="detail-fields-grid">
+                {/* Product Name */}
+                <div className="detail-field">
+                  <label>Product Name</label>
+                  {isEditingProduct ? (
+                    <input
+                      type="text"
+                      className="form-input"
+                      value={editForm.name}
+                      onChange={(e) => setEditForm({ ...editForm, name: e.target.value })}
+                      disabled={savingProductEdit}
+                    />
+                  ) : (
+                    <div className="detail-readonly-val">{selectedProduct.name}</div>
+                  )}
+                </div>
+
+                {/* Product Type (Read-Only) */}
+                <div className="detail-field">
+                  <label>Product Type</label>
+                  <div className="detail-readonly-val">
+                    <span className={`type-pill ${selectedProduct.productType === "PACKAGED" ? "pill-packaged" : "pill-loose"}`}>
+                      {selectedProduct.productType}
+                    </span>
+                  </div>
+                </div>
+
+                {/* Unit */}
+                <div className="detail-field">
+                  <label>Unit</label>
+                  {isEditingProduct ? (
+                    <input
+                      type="text"
+                      className="form-input"
+                      value={editForm.unit}
+                      onChange={(e) => setEditForm({ ...editForm, unit: e.target.value })}
+                      disabled={savingProductEdit}
+                    />
+                  ) : (
+                    <div className="detail-readonly-val">{selectedProduct.unit}</div>
+                  )}
+                </div>
+
+                {/* Barcode */}
+                <div className="detail-field">
+                  <label>Barcode</label>
+                  {isEditingProduct ? (
+                    <input
+                      type="text"
+                      className="form-input mono-input"
+                      placeholder="Optional barcode"
+                      value={editForm.barcode}
+                      onChange={(e) => setEditForm({ ...editForm, barcode: e.target.value })}
+                      disabled={savingProductEdit}
+                    />
+                  ) : (
+                    <div className="detail-readonly-val mono-val">
+                      {selectedProduct.barcode || "None"}
+                    </div>
+                  )}
+                </div>
+
+                {/* Cost Price */}
+                <div className="detail-field">
+                  <label>Cost Price (₹)</label>
+                  {isEditingProduct ? (
+                    <div className="input-rupee-group">
+                      <span>₹</span>
+                      <input
+                        type="number"
+                        step="0.01"
+                        min="0"
+                        className="form-input mono-input"
+                        value={editForm.costPriceRupees}
+                        onChange={(e) => setEditForm({ ...editForm, costPriceRupees: e.target.value })}
+                        disabled={savingProductEdit}
+                      />
+                    </div>
+                  ) : (
+                    <div className="detail-readonly-val mono-val">
+                      ₹{(selectedProduct.costPriceCents / 100).toFixed(2)}
+                    </div>
+                  )}
+                </div>
+
+                {/* Selling Price */}
+                <div className="detail-field">
+                  <label>Selling Price (₹)</label>
+                  {isEditingProduct ? (
+                    <div className="input-rupee-group">
+                      <span>₹</span>
+                      <input
+                        type="number"
+                        step="0.01"
+                        min="0"
+                        className="form-input mono-input"
+                        value={editForm.sellingPriceRupees}
+                        onChange={(e) => setEditForm({ ...editForm, sellingPriceRupees: e.target.value })}
+                        disabled={savingProductEdit}
+                      />
+                    </div>
+                  ) : (
+                    <div className="detail-readonly-val mono-val" style={{ color: "var(--accent-cyan)", fontWeight: 600 }}>
+                      ₹{(selectedProduct.sellingPriceCents / 100).toFixed(2)}
+                    </div>
+                  )}
+                </div>
+
+                {/* Current Stock (ALWAYS READ-ONLY LOCKED) */}
+                <div className="detail-field">
+                  <label>Current Stock (Locked)</label>
+                  <div className="detail-readonly-val locked-stock-val">
+                    {(selectedProduct.currentStockMillie / 1000).toFixed(selectedProduct.productType === "LOOSE" ? 2 : 0)} {selectedProduct.unit} 🔒
+                  </div>
+                </div>
+
+                {/* Minimum Stock Level */}
+                <div className="detail-field">
+                  <label>Minimum Stock Level</label>
+                  {isEditingProduct ? (
+                    <input
+                      type="number"
+                      step={selectedProduct.productType === "LOOSE" ? "0.001" : "1"}
+                      min="0"
+                      className="form-input mono-input"
+                      value={editForm.minStockLevel}
+                      onChange={(e) => setEditForm({ ...editForm, minStockLevel: e.target.value })}
+                      disabled={savingProductEdit}
+                    />
+                  ) : (
+                    <div className="detail-readonly-val mono-val">
+                      {(selectedProduct.minStockLevelMillie / 1000).toFixed(selectedProduct.productType === "LOOSE" ? 2 : 0)} {selectedProduct.unit}
+                    </div>
+                  )}
+                </div>
+              </div>
+            </div>
+
+            <div className="modal-footer" style={{ marginTop: "1rem" }}>
+              {isEditingProduct ? (
+                <>
+                  <button
+                    type="button"
+                    className="btn btn-secondary"
+                    onClick={() => setIsEditingProduct(false)}
+                    disabled={savingProductEdit}
+                  >
+                    Cancel Edit
+                  </button>
+                  <button
+                    type="button"
+                    className="btn btn-primary"
+                    onClick={() => void handleSaveProductEdit()}
+                    disabled={savingProductEdit}
+                  >
+                    {savingProductEdit ? "Saving..." : "Save Product"}
+                  </button>
+                </>
+              ) : (
+                <>
+                  <button
+                    type="button"
+                    className="btn btn-secondary"
+                    onClick={() => setSelectedProduct(null)}
+                  >
+                    Close
+                  </button>
+                  <button
+                    type="button"
+                    className="btn btn-primary"
+                    onClick={() => {
+                      setEditForm({
+                        name: selectedProduct.name,
+                        unit: selectedProduct.unit,
+                        barcode: selectedProduct.barcode || "",
+                        costPriceRupees: (selectedProduct.costPriceCents / 100).toFixed(2),
+                        sellingPriceRupees: (selectedProduct.sellingPriceCents / 100).toFixed(2),
+                        minStockLevel: (selectedProduct.minStockLevelMillie / 1000).toString(),
+                      });
+                      setIsEditingProduct(true);
+                    }}
+                  >
+                    Edit Product
+                  </button>
+                </>
+              )}
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* ======================================================================================== */}
+      {/* 8. MODALS: ADD EMPLOYEE */}
+      {/* ======================================================================================== */}
+      {showAddEmployeeModal && (
+        <div className="modal-backdrop">
+          <div className="modal-card" style={{ maxWidth: "440px" }}>
+            <div className="modal-header">
+              <h3 className="modal-title">Register Employee Account</h3>
+              <button
+                type="button"
+                className="modal-close"
+                onClick={() => setShowAddEmployeeModal(false)}
+              >
+                &times;
+              </button>
+            </div>
+
+            <form onSubmit={handleAddEmployeeSubmit}>
+              <div className="modal-body" style={{ display: "flex", flexDirection: "column", gap: "0.85rem" }}>
+                {addEmployeeError && (
+                  <div className="onboarding-error-alert" style={{ margin: 0, padding: "0.6rem 0.8rem", fontSize: "0.8rem" }}>
+                    <span>⚠️</span>
+                    <span>{addEmployeeError}</span>
+                  </div>
+                )}
+                <div className="form-group">
+                  <label className="field-label">Username *</label>
+                  <input
+                    type="text"
+                    required
+                    placeholder="e.g. cashier_rahul"
+                    value={newEmployeeUsername}
+                    onChange={(e) => setNewEmployeeUsername(e.target.value)}
+                    className="input-field"
+                    autoFocus
+                  />
+                  <span style={{ fontSize: "0.7rem", color: "var(--text-muted)", marginTop: "0.2rem", display: "block" }}>
+                    Unique login username for staff sign-in.
+                  </span>
+                </div>
+                <div className="form-group">
+                  <label className="field-label">Password *</label>
+                  <input
+                    type="password"
+                    required
+                    placeholder="Minimum 6 characters"
+                    value={newEmployeePassword}
+                    onChange={(e) => setNewEmployeePassword(e.target.value)}
+                    className="input-field"
+                  />
+                </div>
+                <div className="form-group">
+                  <label className="field-label">Confirm Password *</label>
+                  <input
+                    type="password"
+                    required
+                    placeholder="Repeat password"
+                    value={newEmployeeConfirmPassword}
+                    onChange={(e) => setNewEmployeeConfirmPassword(e.target.value)}
+                    className="input-field"
+                  />
+                </div>
+              </div>
+
+              <div className="modal-footer" style={{ display: "flex", justifyContent: "flex-end", gap: "0.6rem" }}>
+                <button
+                  type="button"
+                  className="btn btn-secondary"
+                  onClick={() => setShowAddEmployeeModal(false)}
+                  disabled={addEmployeeLoading}
+                >
+                  Cancel
+                </button>
+                <button
+                  type="submit"
+                  className="btn btn-primary"
+                  disabled={addEmployeeLoading}
+                >
+                  {addEmployeeLoading ? "Registering..." : "Create Employee"}
+                </button>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
+
+      {/* ======================================================================================== */}
+      {/* 9. MODALS: CONFIRM DISABLE EMPLOYEE */}
+      {/* ======================================================================================== */}
+      {deactivatingEmployee && (
+        <div className="modal-backdrop">
+          <div className="modal-card" style={{ maxWidth: "440px" }}>
+            <div className="modal-header">
+              <h3 className="modal-title" style={{ color: "#f87171" }}>
+                Suspend Employee Access?
+              </h3>
+              <button
+                type="button"
+                className="modal-close"
+                onClick={() => setDeactivatingEmployee(null)}
+              >
+                &times;
+              </button>
+            </div>
+
+            <div className="modal-body">
+              <p style={{ margin: "0 0 0.75rem 0", fontSize: "0.85rem", color: "var(--text-primary)", lineHeight: 1.4 }}>
+                Are you sure you want to disable <strong>{deactivatingEmployee.username}</strong>?
+              </p>
+              <div
+                style={{
+                  background: "rgba(239, 68, 68, 0.08)",
+                  border: "1px solid rgba(239, 68, 68, 0.25)",
+                  borderRadius: "0.4rem",
+                  padding: "0.75rem",
+                  fontSize: "0.78rem",
+                  color: "var(--text-secondary)",
+                }}
+              >
+                ⚠️ The user will immediately be prevented from signing in. All historical audit logs and past sales remain preserved. You can re-enable this account at any time.
+              </div>
+            </div>
+
+            <div className="modal-footer" style={{ display: "flex", justifyContent: "flex-end", gap: "0.6rem" }}>
+              <button
+                type="button"
+                className="btn btn-secondary"
+                onClick={() => setDeactivatingEmployee(null)}
+                disabled={deactivateLoading}
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                className="btn"
+                style={{
+                  background: "rgba(239, 68, 68, 0.9)",
+                  color: "#fff",
+                  fontWeight: 600,
+                  border: "none",
+                }}
+                disabled={deactivateLoading}
+                onClick={() => void handleConfirmDeactivate()}
+              >
+                {deactivateLoading ? "Suspending..." : "Yes, Disable Account"}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   );
 }
+
