@@ -3,10 +3,11 @@ use crate::db::math::calculate_line_total;
 use crate::db::DatabaseManager;
 use crate::engine::{
     BusinessEngine, ConfirmPurchaseRequest, ConfirmSaleRequest, ConvertOrderToSaleRequest,
-    EngineError, Prepared, PreparedCustomerPayment, PreparedOrderConversion, PreparedPurchase,
-    PreparedSale, PreparedStockCorrection, PreparedSupplierPayment, PurchaseItemRequest,
-    RecordCustomerPaymentRequest, RecordStockCorrectionRequest, RecordSupplierPaymentRequest,
-    SaleItemRequest, TransactionEngine,
+    EngineError, Prepared, PreparedCustomerPayment, PreparedExpense, PreparedOrderConversion,
+    PreparedPurchase, PreparedSale, PreparedStockCorrection, PreparedSupplierPayment,
+    PurchaseItemRequest, RecordCustomerPaymentRequest, RecordExpenseRequest,
+    RecordStockCorrectionRequest, RecordSupplierPaymentRequest, SaleItemRequest,
+    TransactionEngine,
 };
 use argon2::password_hash::rand_core::{OsRng, RngCore};
 use rusqlite::params;
@@ -76,6 +77,15 @@ impl AuthSession {
 
     /// Explicitly terminates active session and purges any prepared supplier payments owned by this user.
     pub fn logout_supplier_payments(&self, cache: &PreparedSupplierPaymentCache) {
+        if let Ok(mut guard) = self.current_user.lock() {
+            if let Some(user) = guard.take() {
+                cache.clear_for_user(user.user_id());
+            }
+        }
+    }
+
+    /// Explicitly terminates active session and purges any prepared expenses owned by this user.
+    pub fn logout_expenses(&self, cache: &PreparedExpenseCache) {
         if let Ok(mut guard) = self.current_user.lock() {
             if let Some(user) = guard.take() {
                 cache.clear_for_user(user.user_id());
@@ -277,6 +287,43 @@ impl Default for PreparedSupplierPaymentCache {
 }
 
 impl PreparedSupplierPaymentCache {
+    pub fn clear_for_user(&self, user_id: &str) {
+        if let Ok(mut entries) = self.entries.lock() {
+            entries.retain(|(uid, _), _| uid != user_id);
+        }
+    }
+}
+
+/// A prepared expense held in memory awaiting explicit merchant confirmation.
+/// Bound strictly to the session user that created it.
+#[derive(Clone)]
+pub struct CachedPreparedExpense {
+    pub owner_user_id: String,
+    pub prepared: Prepared<PreparedExpense>,
+    pub expense_name: String,
+    pub amount_cents: i64,
+    pub category: String,
+    pub expense_date: String,
+    pub expense_time: String,
+    pub notes: Option<String>,
+}
+
+/// Server-side temporary cache for prepared expenses.
+/// Bound strictly to session ownership: keyed by (owner_user_id, preparation_token).
+/// Single-use lifecycle: consumed on confirmation; evicted on logout.
+pub struct PreparedExpenseCache {
+    pub entries: Mutex<HashMap<(String, String), CachedPreparedExpense>>,
+}
+
+impl Default for PreparedExpenseCache {
+    fn default() -> Self {
+        Self {
+            entries: Mutex::new(HashMap::new()),
+        }
+    }
+}
+
+impl PreparedExpenseCache {
     pub fn clear_for_user(&self, user_id: &str) {
         if let Ok(mut entries) = self.entries.lock() {
             entries.retain(|(uid, _), _| uid != user_id);
@@ -945,6 +992,79 @@ pub struct SupplierPaymentReceipt {
     pub payment_method: String,
     pub notes: Option<String>,
     pub payment_date: String,
+    pub created_at: String,
+}
+
+// --- PACKAGE B / FEATURE 2: Expenses Contracts ---
+
+#[derive(Serialize, Deserialize, Clone, Debug)]
+#[serde(rename_all = "camelCase")]
+pub struct ExpenseItem {
+    pub id: String,
+    pub expense_name: String,
+    pub amount_cents: i64,
+    pub category: String,
+    pub expense_date: String,
+    pub expense_time: String,
+    pub notes: Option<String>,
+    pub user_id: String,
+    pub user_name: Option<String>,
+    pub created_at: String,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug)]
+#[serde(rename_all = "camelCase")]
+pub struct ExpensesSummary {
+    pub expenses: Vec<ExpenseItem>,
+    pub total_expense_cents: i64,
+    pub total_count: i64,
+    pub total_amount_cents: i64,
+    pub categories: Vec<String>,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug)]
+#[serde(rename_all = "camelCase")]
+pub struct PrepareExpenseIpcInput {
+    pub expense_name: String,
+    pub amount_cents: i64,
+    pub category: String,
+    pub expense_date: String,
+    pub expense_time: String,
+    pub notes: Option<String>,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug)]
+#[serde(rename_all = "camelCase")]
+pub struct PreparedExpenseQuote {
+    pub preparation_token: String,
+    pub expense_id: String,
+    pub expense_name: String,
+    pub amount_cents: i64,
+    pub category: String,
+    pub expense_date: String,
+    pub expense_time: String,
+    pub notes: Option<String>,
+    pub prepared_at: String,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug)]
+#[serde(rename_all = "camelCase")]
+pub struct ConfirmExpenseIpcInput {
+    pub preparation_token: String,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug)]
+#[serde(rename_all = "camelCase")]
+pub struct ExpenseReceipt {
+    pub expense_id: String,
+    pub expense_name: String,
+    pub amount_cents: i64,
+    pub category: String,
+    pub expense_date: String,
+    pub expense_time: String,
+    pub notes: Option<String>,
+    pub user_id: String,
+    pub user_name: Option<String>,
     pub created_at: String,
 }
 
@@ -3244,6 +3364,352 @@ pub fn confirm_supplier_payment(
     input: ConfirmSupplierPaymentIpcInput,
 ) -> Result<SupplierPaymentReceipt, String> {
     confirm_supplier_payment_inner(&db, &session, &cache, input)
+}
+
+// ================================================================================================
+// PACKAGE B / FEATURE 2: EXPENSES COMMANDS
+// ================================================================================================
+
+pub const VALID_EXPENSE_CATEGORIES: &[&str] = &[
+    "RENT",
+    "ELECTRICITY",
+    "WATER",
+    "INTERNET",
+    "TRANSPORT",
+    "SALARY",
+    "MAINTENANCE",
+    "PACKAGING",
+    "MISCELLANEOUS",
+    "UTILITIES",
+    "TEA_SNACKS",
+    "OTHER",
+];
+
+pub fn normalize_expense_category(cat: &str) -> Result<String, String> {
+    let norm = cat.trim().to_uppercase().replace(' ', "_");
+    if VALID_EXPENSE_CATEGORIES.contains(&norm.as_str()) {
+        Ok(norm)
+    } else {
+        Err(format!(
+            "Invalid expense category '{}'. Allowed categories: {:?}",
+            cat, VALID_EXPENSE_CATEGORIES
+        ))
+    }
+}
+
+pub fn validate_expense_date(date_str: &str) -> Result<(), String> {
+    let parts: Vec<&str> = date_str.split('-').collect();
+    if parts.len() != 3 || parts[0].len() != 4 || parts[1].len() != 2 || parts[2].len() != 2 {
+        return Err("Expense date must be in YYYY-MM-DD format".to_string());
+    }
+    let year: i32 = parts[0].parse().map_err(|_| "Invalid year in expense date".to_string())?;
+    let month: u32 = parts[1].parse().map_err(|_| "Invalid month in expense date".to_string())?;
+    let day: u32 = parts[2].parse().map_err(|_| "Invalid day in expense date".to_string())?;
+
+    if !(1900..=2100).contains(&year) {
+        return Err("Year out of valid range (1900-2100)".to_string());
+    }
+    if !(1..=12).contains(&month) {
+        return Err("Month out of valid range (01-12)".to_string());
+    }
+    let max_days = match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 => {
+            let is_leap = (year % 4 == 0 && year % 100 != 0) || (year % 400 == 0);
+            if is_leap { 29 } else { 28 }
+        }
+        _ => 31,
+    };
+    if day < 1 || day > max_days {
+        return Err(format!("Day {} is invalid for month {}", day, month));
+    }
+    Ok(())
+}
+
+pub fn validate_expense_time(time_str: &str) -> Result<String, String> {
+    let trimmed = time_str.trim();
+    if trimmed.is_empty() {
+        return Err("Expense time cannot be empty".to_string());
+    }
+    let parts: Vec<&str> = trimmed.split(':').collect();
+    if parts.len() != 2 && parts.len() != 3 {
+        return Err("Expense time must be in HH:MM or HH:MM:SS format".to_string());
+    }
+    let hours: u32 = parts[0].parse().map_err(|_| "Invalid hours in expense time".to_string())?;
+    let minutes: u32 = parts[1].parse().map_err(|_| "Invalid minutes in expense time".to_string())?;
+    if hours > 23 {
+        return Err("Hours must be between 00 and 23".to_string());
+    }
+    if minutes > 59 {
+        return Err("Minutes must be between 00 and 59".to_string());
+    }
+    if parts.len() == 3 {
+        let seconds: u32 = parts[2].parse().map_err(|_| "Invalid seconds in expense time".to_string())?;
+        if seconds > 59 {
+            return Err("Seconds must be between 00 and 59".to_string());
+        }
+        Ok(format!("{:02}:{:02}:{:02}", hours, minutes, seconds))
+    } else {
+        Ok(format!("{:02}:{:02}", hours, minutes))
+    }
+}
+
+pub fn get_expenses_summary_inner(
+    db: &DatabaseManager,
+    session: &AuthSession,
+) -> Result<ExpensesSummary, String> {
+    let identity = session.get_identity()?;
+
+    db.with_connection(|conn| {
+        AuthorizationService::authorize(conn, &identity, PermissionKey::Expenses.as_str())?;
+
+        let mut stmt = conn.prepare(
+            "SELECT e.id, e.expense_name, e.amount_cents, e.category, e.expense_date, e.notes, e.user_id, u.username, e.created_at
+             FROM expenses e
+             LEFT JOIN users u ON e.user_id = u.id
+             ORDER BY e.expense_date DESC, e.created_at DESC, e.id DESC",
+        )?;
+
+        let expenses = stmt
+            .query_map([], |row| {
+                let id: String = row.get(0)?;
+                let expense_name: String = row.get(1)?;
+                let amount_cents: i64 = row.get(2)?;
+                let category: String = row.get(3)?;
+                let raw_date: String = row.get(4)?;
+                let notes: Option<String> = row.get(5)?;
+                let user_id: String = row.get(6)?;
+                let user_name: Option<String> = row.get(7)?;
+                let created_at: String = row.get(8)?;
+
+                let (expense_date, expense_time) = if let Some((d, t)) = raw_date.split_once(' ') {
+                    (d.to_string(), t.to_string())
+                } else {
+                    (raw_date, "".to_string())
+                };
+
+                Ok(ExpenseItem {
+                    id,
+                    expense_name,
+                    amount_cents,
+                    category,
+                    expense_date,
+                    expense_time,
+                    notes,
+                    user_id,
+                    user_name,
+                    created_at,
+                })
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+
+        let total_amount_cents = expenses.iter().map(|e| e.amount_cents).sum();
+        let total_count = expenses.len() as i64;
+        let categories = VALID_EXPENSE_CATEGORIES.iter().map(|s| s.to_string()).collect();
+
+        Ok(ExpensesSummary {
+            expenses,
+            total_expense_cents: total_amount_cents,
+            total_count,
+            total_amount_cents,
+            categories,
+        })
+    })
+    .map_err(|e| e.to_string())
+}
+
+pub fn prepare_expense_inner(
+    db: &DatabaseManager,
+    session: &AuthSession,
+    cache: &PreparedExpenseCache,
+    input: PrepareExpenseIpcInput,
+) -> Result<PreparedExpenseQuote, String> {
+    let identity = session.get_identity()?;
+
+    let trimmed_name = input.expense_name.trim();
+    if trimmed_name.is_empty() {
+        return Err("Expense name cannot be empty".to_string());
+    }
+
+    if input.amount_cents <= 0 {
+        return Err("Expense amount must be strictly positive".to_string());
+    }
+
+    let norm_category = normalize_expense_category(&input.category)?;
+    validate_expense_date(&input.expense_date)?;
+    let norm_time = validate_expense_time(&input.expense_time)?;
+
+    let combined_datetime = format!("{} {}", input.expense_date.trim(), norm_time);
+
+    let (quote, cached_item) = db
+        .with_connection(|conn| {
+            AuthorizationService::authorize(conn, &identity, PermissionKey::Expenses.as_str())?;
+
+            let expense_id = format!(
+                "exp_{}",
+                SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .unwrap()
+                    .as_nanos()
+            );
+
+            let engine_req = RecordExpenseRequest {
+                expense_id: expense_id.clone(),
+                expense_name: trimmed_name.to_string(),
+                amount_cents: input.amount_cents,
+                category: norm_category.clone(),
+                expense_date: combined_datetime.clone(),
+                notes: input.notes.clone(),
+                user_id: identity.user_id().to_string(),
+            };
+
+            let prepared = BusinessEngine::prepare_expense(conn, &identity, engine_req)?;
+            let prep_token = generate_preparation_token();
+
+            let quote = PreparedExpenseQuote {
+                preparation_token: prep_token.clone(),
+                expense_id: prepared.payload.expense_id.clone(),
+                expense_name: trimmed_name.to_string(),
+                amount_cents: prepared.payload.amount_cents,
+                category: norm_category.clone(),
+                expense_date: input.expense_date.trim().to_string(),
+                expense_time: norm_time.clone(),
+                notes: input.notes.clone(),
+                prepared_at: prepared.prepared_at.clone(),
+            };
+
+            let cached = CachedPreparedExpense {
+                owner_user_id: identity.user_id().to_string(),
+                prepared,
+                expense_name: trimmed_name.to_string(),
+                amount_cents: quote.amount_cents,
+                category: norm_category,
+                expense_date: input.expense_date.trim().to_string(),
+                expense_time: norm_time,
+                notes: input.notes,
+            };
+
+            Ok((quote, (prep_token, cached)))
+        })
+        .map_err(|e| e.to_string())?;
+
+    let (prep_token, cached_entry) = cached_item;
+    let mut cache_guard = cache.entries.lock().map_err(|e| e.to_string())?;
+    cache_guard.insert((identity.user_id().to_string(), prep_token), cached_entry);
+
+    Ok(quote)
+}
+
+pub fn confirm_expense_inner(
+    db: &DatabaseManager,
+    session: &AuthSession,
+    cache: &PreparedExpenseCache,
+    input: ConfirmExpenseIpcInput,
+) -> Result<ExpenseReceipt, String> {
+    let identity = session.get_identity()?;
+
+    // 1. Single-use consumption
+    let cached = {
+        let mut cache_guard = cache.entries.lock().map_err(|e| e.to_string())?;
+        cache_guard
+            .remove(&(identity.user_id().to_string(), input.preparation_token.clone()))
+            .ok_or_else(|| {
+                "StaleOrInvalidPreparation: Prepared expense not found, already confirmed, or owned by another session".to_string()
+            })?
+    };
+
+    // 2. Revalidation before transaction
+    db.with_connection(|conn| {
+        AuthorizationService::authorize(conn, &identity, PermissionKey::Expenses.as_str())?;
+
+        if cached.expense_name.trim().is_empty() {
+            return Err(EngineError::InvalidExpenseName("Expense name cannot be empty".to_string()));
+        }
+
+        if cached.amount_cents <= 0 {
+            return Err(EngineError::InvalidAmount {
+                field: "amount_cents".to_string(),
+                amount: cached.amount_cents,
+                message: "Expense amount must be strictly positive".to_string(),
+            });
+        }
+
+        let target_expense_id = cached.prepared.payload.expense_id.clone();
+        let confirmed = cached.prepared.confirm(&identity);
+
+        TransactionEngine::execute_expense(conn, confirmed)?;
+
+        // 3. Build authoritative receipt from committed state
+        let receipt = conn.query_row(
+            "SELECT e.id, e.expense_name, e.amount_cents, e.category, e.expense_date, e.notes, e.user_id, u.username, e.created_at
+             FROM expenses e
+             LEFT JOIN users u ON e.user_id = u.id
+             WHERE e.id = ?1",
+            params![target_expense_id],
+            |r| {
+                let exp_id: String = r.get(0)?;
+                let exp_name: String = r.get(1)?;
+                let amt: i64 = r.get(2)?;
+                let cat: String = r.get(3)?;
+                let raw_date: String = r.get(4)?;
+                let notes: Option<String> = r.get(5)?;
+                let u_id: String = r.get(6)?;
+                let u_name: Option<String> = r.get(7)?;
+                let created_at: String = r.get(8)?;
+
+                let (d, t) = if let Some((date_part, time_part)) = raw_date.split_once(' ') {
+                    (date_part.to_string(), time_part.to_string())
+                } else {
+                    (raw_date, "".to_string())
+                };
+
+                Ok(ExpenseReceipt {
+                    expense_id: exp_id,
+                    expense_name: exp_name,
+                    amount_cents: amt,
+                    category: cat,
+                    expense_date: d,
+                    expense_time: t,
+                    notes,
+                    user_id: u_id,
+                    user_name: u_name,
+                    created_at,
+                })
+            },
+        )?;
+
+        Ok(receipt)
+    })
+    .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub fn get_expenses_summary(
+    db: tauri::State<DatabaseManager>,
+    session: tauri::State<AuthSession>,
+) -> Result<ExpensesSummary, String> {
+    get_expenses_summary_inner(&db, &session)
+}
+
+#[tauri::command]
+pub fn prepare_expense(
+    db: tauri::State<DatabaseManager>,
+    session: tauri::State<AuthSession>,
+    cache: tauri::State<PreparedExpenseCache>,
+    input: PrepareExpenseIpcInput,
+) -> Result<PreparedExpenseQuote, String> {
+    prepare_expense_inner(&db, &session, &cache, input)
+}
+
+#[tauri::command]
+pub fn confirm_expense(
+    db: tauri::State<DatabaseManager>,
+    session: tauri::State<AuthSession>,
+    cache: tauri::State<PreparedExpenseCache>,
+    input: ConfirmExpenseIpcInput,
+) -> Result<ExpenseReceipt, String> {
+    confirm_expense_inner(&db, &session, &cache, input)
 }
 
 // ================================================================================================

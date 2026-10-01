@@ -6,8 +6,8 @@ pub mod db;
 pub mod engine;
 
 use commands::{
-    AuthSession, PreparedCustomerPaymentCache, PreparedOrderConversionCache, PreparedPurchaseCache,
-    PreparedReturnCache, PreparedSaleCache, PreparedStockCorrectionCache,
+    AuthSession, PreparedCustomerPaymentCache, PreparedExpenseCache, PreparedOrderConversionCache,
+    PreparedPurchaseCache, PreparedReturnCache, PreparedSaleCache, PreparedStockCorrectionCache,
     PreparedSupplierPaymentCache,
 };
 use db::DatabaseManager;
@@ -110,6 +110,7 @@ pub fn run() {
             let sale_cache = PreparedSaleCache::default();
             let customer_payment_cache = PreparedCustomerPaymentCache::default();
             let supplier_payment_cache = PreparedSupplierPaymentCache::default();
+            let expense_cache = PreparedExpenseCache::default();
             let order_conversion_cache = PreparedOrderConversionCache::default();
             let return_cache = PreparedReturnCache::default();
             let stock_correction_cache = PreparedStockCorrectionCache::default();
@@ -120,6 +121,7 @@ pub fn run() {
             app.manage(sale_cache);
             app.manage(customer_payment_cache);
             app.manage(supplier_payment_cache);
+            app.manage(expense_cache);
             app.manage(order_conversion_cache);
             app.manage(return_cache);
             app.manage(stock_correction_cache);
@@ -171,6 +173,10 @@ pub fn run() {
             commands::get_supplier_ledger_history,
             commands::prepare_supplier_payment,
             commands::confirm_supplier_payment,
+            // PACKAGE B / FEATURE 2 Expenses Commands
+            commands::get_expenses_summary,
+            commands::prepare_expense,
+            commands::confirm_expense,
             // BUILD 09 Customer Orders Commands
             commands::get_customer_orders_form_data,
             commands::get_customer_orders_summary,

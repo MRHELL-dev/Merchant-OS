@@ -88,6 +88,13 @@ import {
   PreparedSupplierPaymentQuote,
   ConfirmSupplierPaymentIpcInput,
   SupplierPaymentReceipt,
+  ExpenseCategory,
+  ExpenseItem,
+  ExpensesSummary,
+  PrepareExpenseIpcInput,
+  PreparedExpenseQuote,
+  ConfirmExpenseIpcInput,
+  ExpenseReceipt,
 } from "@merchant-os/shared";
 
 
@@ -317,6 +324,7 @@ export default function App() {
     | "pos"
     | "purchases"
     | "suppliers"
+    | "expenses"
     | "credits"
     | "orders"
     | "returns"
@@ -542,6 +550,28 @@ export default function App() {
   const [preparingSupplierPayment, setPreparingSupplierPayment] = useState(false);
   const [confirmingSupplierPayment, setConfirmingSupplierPayment] = useState(false);
   const [completedSupplierPaymentReceipt, setCompletedSupplierPaymentReceipt] = useState<SupplierPaymentReceipt | null>(null);
+
+  // ==============================================================================================
+  // PACKAGE B / FEATURE 2: EXPENSES STATE
+  // ==============================================================================================
+  const [expensesSummary, setExpensesSummary] = useState<ExpensesSummary | null>(null);
+  const [loadingExpenses, setLoadingExpenses] = useState(false);
+  const [expenseSearchQuery, setExpenseSearchQuery] = useState("");
+  const [expenseCategoryFilter, setExpenseCategoryFilter] = useState<string>("ALL");
+
+  // Add Expense Form & Confirmation State
+  const [showAddExpenseModal, setShowAddExpenseModal] = useState(false);
+  const [expenseNameInput, setExpenseNameInput] = useState("");
+  const [expenseAmountRupees, setExpenseAmountRupees] = useState("");
+  const [expenseCategoryInput, setExpenseCategoryInput] = useState<ExpenseCategory>("MISCELLANEOUS");
+  const [expenseDateInput, setExpenseDateInput] = useState("");
+  const [expenseTimeInput, setExpenseTimeInput] = useState("");
+  const [expenseNotesInput, setExpenseNotesInput] = useState("");
+
+  const [preparedExpenseQuote, setPreparedExpenseQuote] = useState<PreparedExpenseQuote | null>(null);
+  const [preparingExpense, setPreparingExpense] = useState(false);
+  const [confirmingExpense, setConfirmingExpense] = useState(false);
+  const [completedExpenseReceipt, setCompletedExpenseReceipt] = useState<ExpenseReceipt | null>(null);
 
   // ==============================================================================================
   // BUILD 09: CUSTOMER ORDERS STATE
@@ -1292,6 +1322,7 @@ export default function App() {
       pos: "SALES",
       purchases: "PURCHASES",
       suppliers: "SUPPLIERS",
+      expenses: "EXPENSES",
       credits: "CUSTOMER_CREDITS",
       orders: "CUSTOMER_ORDERS",
       returns: "RETURNS",
@@ -1303,12 +1334,13 @@ export default function App() {
 
     const requiredPerm = tabPermMap[activeTab];
     if (requiredPerm && !currentUserPermissions.includes(requiredPerm)) {
-      const candidateTabs: Array<"dashboard" | "products" | "pos" | "purchases" | "suppliers" | "credits" | "orders" | "returns" | "corrections" | "backups"> = [
+      const candidateTabs: Array<"dashboard" | "products" | "pos" | "purchases" | "suppliers" | "expenses" | "credits" | "orders" | "returns" | "corrections" | "backups"> = [
         "dashboard",
         "products",
         "pos",
         "purchases",
         "suppliers",
+        "expenses",
         "credits",
         "orders",
         "returns",
@@ -2242,6 +2274,166 @@ export default function App() {
       showNotification(err?.toString() || "Supplier payment confirmation failed", "error");
     } finally {
       setConfirmingSupplierPayment(false);
+    }
+  };
+
+  // ==============================================================================================
+  // PACKAGE B / FEATURE 2: EXPENSES OPERATIONS
+  // ==============================================================================================
+
+  const loadExpensesSummary = useCallback(async () => {
+    setLoadingExpenses(true);
+    try {
+      if (isTauri) {
+        const summary = await invoke<ExpensesSummary>("get_expenses_summary");
+        setExpensesSummary(summary);
+      } else {
+        setExpensesSummary({
+          expenses: [
+            {
+              id: "exp_mock_1",
+              expenseName: "Store Monthly Rent",
+              amountCents: 1500000,
+              category: "RENT",
+              expenseDate: "2026-10-01",
+              expenseTime: "10:00",
+              notes: "October rent payment",
+              userId: "usr_admin",
+              userName: "admin",
+              createdAt: new Date().toISOString(),
+            },
+          ],
+          totalExpenseCents: 1500000,
+          totalCount: 1,
+          totalAmountCents: 1500000,
+          categories: [
+            "RENT", "ELECTRICITY", "WATER", "INTERNET", "TRANSPORT", "SALARY",
+            "MAINTENANCE", "PACKAGING", "MISCELLANEOUS", "UTILITIES", "TEA_SNACKS", "OTHER",
+          ],
+        });
+      }
+    } catch (err: any) {
+      showNotification(err?.toString() || "Failed to load expenses summary", "error");
+    } finally {
+      setLoadingExpenses(false);
+    }
+  }, [isTauri]);
+
+  const handleOpenAddExpenseModal = () => {
+    const now = new Date();
+    const yyyy = now.getFullYear();
+    const mm = String(now.getMonth() + 1).padStart(2, "0");
+    const dd = String(now.getDate()).padStart(2, "0");
+    const hh = String(now.getHours()).padStart(2, "0");
+    const min = String(now.getMinutes()).padStart(2, "0");
+
+    setExpenseNameInput("");
+    setExpenseAmountRupees("");
+    setExpenseCategoryInput("MISCELLANEOUS");
+    setExpenseDateInput(`${yyyy}-${mm}-${dd}`);
+    setExpenseTimeInput(`${hh}:${min}`);
+    setExpenseNotesInput("");
+    setShowAddExpenseModal(true);
+  };
+
+  const handlePrepareExpense = async (e: React.FormEvent) => {
+    e.preventDefault();
+
+    const trimmedName = expenseNameInput.trim();
+    if (!trimmedName) {
+      showNotification("Expense name cannot be empty", "error");
+      return;
+    }
+
+    const parsedRupees = parseFloat(expenseAmountRupees);
+    if (isNaN(parsedRupees) || parsedRupees <= 0) {
+      showNotification("Please enter a valid expense amount greater than zero", "error");
+      return;
+    }
+
+    if (!expenseDateInput) {
+      showNotification("Please enter a valid expense date", "error");
+      return;
+    }
+
+    if (!expenseTimeInput) {
+      showNotification("Please enter a valid expense time", "error");
+      return;
+    }
+
+    const amountCents = Math.round(parsedRupees * 100);
+
+    setPreparingExpense(true);
+    try {
+      if (isTauri) {
+        const quote = await invoke<PreparedExpenseQuote>("prepare_expense", {
+          input: {
+            expenseName: trimmedName,
+            amountCents,
+            category: expenseCategoryInput,
+            expenseDate: expenseDateInput,
+            expenseTime: expenseTimeInput,
+            notes: expenseNotesInput.trim() ? expenseNotesInput.trim() : null,
+          } as PrepareExpenseIpcInput,
+        });
+        setPreparedExpenseQuote(quote);
+        setShowAddExpenseModal(false);
+      } else {
+        setPreparedExpenseQuote({
+          preparationToken: `prep_exp_mock_${Date.now()}`,
+          expenseId: `exp_mock_${Date.now()}`,
+          expenseName: trimmedName,
+          amountCents,
+          category: expenseCategoryInput,
+          expenseDate: expenseDateInput,
+          expenseTime: expenseTimeInput,
+          notes: expenseNotesInput.trim() ? expenseNotesInput.trim() : null,
+          preparedAt: new Date().toISOString(),
+        });
+        setShowAddExpenseModal(false);
+      }
+    } catch (err: any) {
+      showNotification(err?.toString() || "Failed to prepare expense quote", "error");
+    } finally {
+      setPreparingExpense(false);
+    }
+  };
+
+  const handleConfirmExpense = async () => {
+    if (!preparedExpenseQuote) return;
+    setConfirmingExpense(true);
+    try {
+      if (isTauri) {
+        const receipt = await invoke<ExpenseReceipt>("confirm_expense", {
+          input: {
+            preparationToken: preparedExpenseQuote.preparationToken,
+          } as ConfirmExpenseIpcInput,
+        });
+        setCompletedExpenseReceipt(receipt);
+        setPreparedExpenseQuote(null);
+        showNotification(`Expense "${receipt.expenseName}" for ₹${(receipt.amountCents / 100).toFixed(2)} recorded successfully!`, "success");
+        void loadExpensesSummary();
+      } else {
+        const receipt: ExpenseReceipt = {
+          expenseId: preparedExpenseQuote.expenseId,
+          expenseName: preparedExpenseQuote.expenseName,
+          amountCents: preparedExpenseQuote.amountCents,
+          category: preparedExpenseQuote.category,
+          expenseDate: preparedExpenseQuote.expenseDate,
+          expenseTime: preparedExpenseQuote.expenseTime,
+          notes: preparedExpenseQuote.notes,
+          userId: currentUser?.userId || "usr_admin",
+          userName: currentUser?.username || "admin",
+          createdAt: new Date().toISOString(),
+        };
+        setCompletedExpenseReceipt(receipt);
+        setPreparedExpenseQuote(null);
+        showNotification("Expense recorded in preview mode!", "success");
+      }
+    } catch (err: any) {
+      showNotification(err?.toString() || "Expense confirmation failed", "error");
+    } finally {
+      setConfirmingExpense(false);
     }
   };
 
@@ -3423,6 +3615,23 @@ export default function App() {
               {suppliersSummary && suppliersSummary.suppliers.filter((s) => s.currentOutstandingCents > 0).length > 0 && (
                 <span className="tab-badge" style={{ background: "rgba(239, 68, 68, 0.2)", color: "#f87171" }}>
                   {suppliersSummary.suppliers.filter((s) => s.currentOutstandingCents > 0).length} Due
+                </span>
+              )}
+            </button>
+          )}
+
+          {isPermitted("EXPENSES") && (
+            <button
+              className={`nav-tab-btn ${activeTab === "expenses" ? "active" : ""}`}
+              onClick={() => {
+                setActiveTab("expenses");
+                void loadExpensesSummary();
+              }}
+            >
+              <span>Expenses</span>
+              {expensesSummary && expensesSummary.expenses.length > 0 && (
+                <span className="tab-badge" style={{ background: "rgba(236, 72, 153, 0.2)", color: "#f472b6" }}>
+                  {expensesSummary.expenses.length}
                 </span>
               )}
             </button>
@@ -5055,6 +5264,241 @@ export default function App() {
                   </div>
                 </>
               )}
+            </section>
+          </div>
+        </main>
+      )}
+
+      {/* ======================================================================================== */}
+      {/* PACKAGE B / FEATURE 2: EXPENSES WORKSPACE                                                */}
+      {/* ======================================================================================== */}
+      {activeTab === "expenses" && (
+        <main className="purchase-workspace">
+          <div style={{ display: "flex", flexDirection: "column", gap: "1.25rem", width: "100%" }}>
+            {/* Header with Title, Description, and Actions */}
+            <div className="panel-card" style={{ marginBottom: 0 }}>
+              <div className="panel-header" style={{ marginBottom: 0, paddingBottom: 0, borderBottom: "none" }}>
+                <div>
+                  <h1 className="panel-title" style={{ fontSize: "1.4rem", display: "flex", alignItems: "center", gap: "0.5rem" }}>
+                    <span>💳</span> Business Expenses
+                  </h1>
+                  <p className="panel-desc">
+                    Record, categorize, and audit merchant operating expenses, utility bills, and business overheads.
+                  </p>
+                </div>
+                <div style={{ display: "flex", gap: "0.6rem" }}>
+                  <button
+                    type="button"
+                    className="btn btn-secondary"
+                    onClick={() => void loadExpensesSummary()}
+                    disabled={loadingExpenses}
+                  >
+                    {loadingExpenses ? "Refreshing..." : "↻ Refresh"}
+                  </button>
+                  <button
+                    type="button"
+                    className="btn btn-primary"
+                    style={{ background: "linear-gradient(135deg, #ec4899 0%, #be185d 100%)", borderColor: "#f472b6" }}
+                    onClick={handleOpenAddExpenseModal}
+                  >
+                    + Record Expense
+                  </button>
+                </div>
+              </div>
+            </div>
+
+            {/* Metric KPI Banner */}
+            <div
+              className="khata-summary-banner"
+              style={{
+                background: "linear-gradient(135deg, rgba(236, 72, 153, 0.12) 0%, rgba(13, 20, 36, 0.85) 100%)",
+                borderColor: "rgba(236, 72, 153, 0.3)",
+              }}
+            >
+              <div className="banner-metric">
+                <span className="banner-label" style={{ color: "#f472b6" }}>Total Operating Expenses Recorded</span>
+                <div className="banner-amount" style={{ color: "#ec4899", textShadow: "0 0 12px rgba(236, 72, 153, 0.3)" }}>
+                  ₹{((expensesSummary?.totalAmountCents ?? 0) / 100).toLocaleString("en-IN", { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
+                </div>
+              </div>
+              <div className="banner-badge-group">
+                <div className="banner-sub-pill" style={{ borderColor: "rgba(236, 72, 153, 0.3)", color: "#fbcfe8" }}>
+                  {expensesSummary?.expenses.length ?? 0} Recorded Vouchers
+                </div>
+                <div className="banner-sub-pill" style={{ borderColor: "rgba(236, 72, 153, 0.3)", color: "#fbcfe8" }}>
+                  {(expensesSummary?.categories ?? []).length} Categories Available
+                </div>
+              </div>
+            </div>
+
+            {/* Controls: Filter by Category & Search */}
+            <div className="panel-card" style={{ padding: "0.85rem 1rem" }}>
+              <div style={{ display: "flex", gap: "1rem", alignItems: "center", flexWrap: "wrap" }}>
+                <div style={{ flex: 1, minWidth: "220px" }}>
+                  <input
+                    type="text"
+                    placeholder="Search by expense title, notes, or actor..."
+                    value={expenseSearchQuery}
+                    onChange={(e) => setExpenseSearchQuery(e.target.value)}
+                    className="input-field"
+                    style={{ margin: 0 }}
+                  />
+                </div>
+                <div style={{ display: "flex", alignItems: "center", gap: "0.5rem" }}>
+                  <label style={{ fontSize: "0.8rem", color: "var(--text-secondary)", whiteSpace: "nowrap" }}>
+                    Category:
+                  </label>
+                  <select
+                    value={expenseCategoryFilter}
+                    onChange={(e) => setExpenseCategoryFilter(e.target.value)}
+                    className="select-field"
+                    style={{ margin: 0, minWidth: "160px" }}
+                  >
+                    <option value="ALL">All Categories</option>
+                    {(expensesSummary?.categories ?? [
+                      "RENT", "ELECTRICITY", "WATER", "INTERNET", "TRANSPORT", "SALARY",
+                      "MAINTENANCE", "PACKAGING", "MISCELLANEOUS", "UTILITIES", "TEA_SNACKS", "OTHER",
+                    ]).map((cat: string) => (
+                      <option key={cat} value={cat}>
+                        {cat.replace("_", " ")}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+                {expenseSearchQuery || expenseCategoryFilter !== "ALL" ? (
+                  <button
+                    type="button"
+                    className="btn btn-secondary"
+                    style={{ fontSize: "0.75rem", padding: "0.35rem 0.6rem" }}
+                    onClick={() => {
+                      setExpenseSearchQuery("");
+                      setExpenseCategoryFilter("ALL");
+                    }}
+                  >
+                    Clear Filters
+                  </button>
+                ) : null}
+              </div>
+            </div>
+
+            {/* Expenses List Table */}
+            <section className="panel-card" style={{ flex: 1 }}>
+              <div className="panel-header">
+                <h3 className="panel-title" style={{ fontSize: "1.1rem" }}>Expense Ledger &amp; Audit Trail</h3>
+                <span style={{ fontSize: "0.8rem", color: "var(--text-secondary)" }}>
+                  Showing{" "}
+                  {(expensesSummary?.expenses ?? [])
+                    .filter((e) => {
+                      const matchesCat = expenseCategoryFilter === "ALL" || e.category === expenseCategoryFilter;
+                      const q = expenseSearchQuery.toLowerCase().trim();
+                      const matchesSearch =
+                        !q ||
+                        e.expenseName.toLowerCase().includes(q) ||
+                        (e.notes && e.notes.toLowerCase().includes(q)) ||
+                        (e.userName && e.userName.toLowerCase().includes(q));
+                      return matchesCat && matchesSearch;
+                    }).length}{" "}
+                  entries
+                </span>
+              </div>
+
+              <div className="table-container">
+                <table className="data-table">
+                  <thead>
+                    <tr>
+                      <th style={{ width: "160px" }}>Date &amp; Time</th>
+                      <th>Expense Name</th>
+                      <th style={{ width: "140px" }}>Category</th>
+                      <th style={{ textAlign: "right", width: "140px" }}>Amount (₹)</th>
+                      <th style={{ width: "140px" }}>Recorded By</th>
+                      <th>Notes / Reference</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {(() => {
+                      const filtered = (expensesSummary?.expenses ?? []).filter((e) => {
+                        const matchesCat = expenseCategoryFilter === "ALL" || e.category === expenseCategoryFilter;
+                        const q = expenseSearchQuery.toLowerCase().trim();
+                        const matchesSearch =
+                          !q ||
+                          e.expenseName.toLowerCase().includes(q) ||
+                          (e.notes && e.notes.toLowerCase().includes(q)) ||
+                          (e.userName && e.userName.toLowerCase().includes(q));
+                        return matchesCat && matchesSearch;
+                      });
+
+                      if (filtered.length === 0) {
+                        return (
+                          <tr>
+                            <td colSpan={6} style={{ textAlign: "center", padding: "3rem", color: "var(--text-tertiary)" }}>
+                              <div style={{ fontSize: "2rem", marginBottom: "0.5rem" }}>💳</div>
+                              <div style={{ fontSize: "0.95rem", color: "var(--text-secondary)", marginBottom: "0.25rem" }}>
+                                {expenseSearchQuery || expenseCategoryFilter !== "ALL"
+                                  ? "No expenses matched your filter criteria."
+                                  : "No business expenses recorded yet."}
+                              </div>
+                              <div style={{ fontSize: "0.8rem" }}>
+                                Click <strong>+ Record Expense</strong> above to record your first operational expense.
+                              </div>
+                            </td>
+                          </tr>
+                        );
+                      }
+
+                      return filtered.map((item: ExpenseItem) => (
+                        <tr key={item.id}>
+                          <td style={{ fontFamily: "var(--font-mono)", fontSize: "0.8rem", color: "var(--text-secondary)" }}>
+                            <div>{item.expenseDate}</div>
+                            {item.expenseTime && (
+                              <div style={{ fontSize: "0.72rem", color: "var(--text-tertiary)" }}>{item.expenseTime}</div>
+                            )}
+                          </td>
+                          <td>
+                            <div style={{ fontWeight: 600, color: "var(--text-primary)" }}>
+                              {item.expenseName}
+                            </div>
+                            <div style={{ fontSize: "0.7rem", fontFamily: "var(--font-mono)", color: "var(--text-tertiary)" }}>
+                              ID: {item.id}
+                            </div>
+                          </td>
+                          <td>
+                            <span
+                              className="badge"
+                              style={{
+                                background: "rgba(236, 72, 153, 0.15)",
+                                color: "#f472b6",
+                                border: "1px solid rgba(236, 72, 153, 0.3)",
+                                fontSize: "0.7rem",
+                                padding: "0.2rem 0.5rem",
+                              }}
+                            >
+                              {item.category.replace("_", " ")}
+                            </span>
+                          </td>
+                          <td style={{ textAlign: "right", fontFamily: "var(--font-mono)", fontSize: "0.95rem", fontWeight: 700, color: "#f472b6" }}>
+                            ₹{(item.amountCents / 100).toFixed(2)}
+                          </td>
+                          <td>
+                            <div style={{ fontSize: "0.82rem", color: "var(--text-primary)" }}>
+                              👤 {item.userName || "Admin"}
+                            </div>
+                            <div style={{ fontSize: "0.7rem", color: "var(--text-tertiary)", fontFamily: "var(--font-mono)" }}>
+                              {item.userId.slice(-6)}
+                            </div>
+                          </td>
+                          <td style={{ fontSize: "0.8rem", color: "var(--text-secondary)" }}>
+                            {item.notes ? (
+                              <span>{item.notes}</span>
+                            ) : (
+                              <span style={{ color: "var(--text-tertiary)", fontStyle: "italic" }}>—</span>
+                            )}
+                          </td>
+                        </tr>
+                      ));
+                    })()}
+                  </tbody>
+                </table>
+              </div>
             </section>
           </div>
         </main>
@@ -8085,6 +8529,348 @@ export default function App() {
                 type="button"
                 className="btn btn-primary"
                 onClick={() => setCompletedSupplierPaymentReceipt(null)}
+              >
+                Done
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* ======================================================================================== */}
+      {/* PACKAGE B / FEATURE 2: MODALS - ADD EXPENSE FORM                                         */}
+      {/* ======================================================================================== */}
+      {showAddExpenseModal && (
+        <div className="modal-backdrop">
+          <div className="modal-card" style={{ maxWidth: "520px" }}>
+            <div className="modal-header">
+              <div>
+                <h3 className="modal-title">Record Operating Expense</h3>
+                <div className="header-subtitle">Record authorized store expenditure with audit trail</div>
+              </div>
+              <button
+                type="button"
+                className="modal-close"
+                onClick={() => setShowAddExpenseModal(false)}
+              >
+                &times;
+              </button>
+            </div>
+
+            <form onSubmit={handlePrepareExpense}>
+              <div className="modal-body">
+                {/* Expense Name */}
+                <div className="form-group">
+                  <label className="field-label">
+                    Expense Title / Name <span className="label-required">* Mandatory</span>
+                  </label>
+                  <input
+                    type="text"
+                    required
+                    placeholder="e.g. Shop Rent, Electricity Bill, Packaging Materials"
+                    value={expenseNameInput}
+                    onChange={(e) => setExpenseNameInput(e.target.value)}
+                    className="input-field"
+                    autoFocus
+                  />
+                </div>
+
+                {/* Amount and Category Grid */}
+                <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: "1rem" }}>
+                  <div className="form-group">
+                    <label className="field-label">
+                      Amount (₹) <span className="label-required">* Mandatory</span>
+                    </label>
+                    <input
+                      type="number"
+                      step="0.01"
+                      min="0.01"
+                      required
+                      placeholder="0.00"
+                      value={expenseAmountRupees}
+                      onChange={(e) => setExpenseAmountRupees(e.target.value)}
+                      className="input-field"
+                      style={{ fontSize: "1.1rem", fontWeight: 700 }}
+                    />
+                  </div>
+
+                  <div className="form-group">
+                    <label className="field-label">
+                      Category <span className="label-required">* Mandatory</span>
+                    </label>
+                    <select
+                      value={expenseCategoryInput}
+                      onChange={(e) => setExpenseCategoryInput(e.target.value as ExpenseCategory)}
+                      className="select-field"
+                    >
+                      <option value="RENT">Rent</option>
+                      <option value="ELECTRICITY">Electricity</option>
+                      <option value="WATER">Water</option>
+                      <option value="INTERNET">Internet</option>
+                      <option value="TRANSPORT">Transport</option>
+                      <option value="SALARY">Salary</option>
+                      <option value="MAINTENANCE">Maintenance</option>
+                      <option value="PACKAGING">Packaging</option>
+                      <option value="UTILITIES">Utilities</option>
+                      <option value="TEA_SNACKS">Tea &amp; Snacks</option>
+                      <option value="MISCELLANEOUS">Miscellaneous</option>
+                      <option value="OTHER">Other</option>
+                    </select>
+                  </div>
+                </div>
+
+                {/* Date and Time Grid */}
+                <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: "1rem" }}>
+                  <div className="form-group">
+                    <label className="field-label">
+                      Date <span className="label-required">* Mandatory</span>
+                    </label>
+                    <input
+                      type="date"
+                      required
+                      value={expenseDateInput}
+                      onChange={(e) => setExpenseDateInput(e.target.value)}
+                      className="input-field"
+                    />
+                  </div>
+
+                  <div className="form-group">
+                    <label className="field-label">
+                      Time <span className="label-required">* Mandatory</span>
+                    </label>
+                    <input
+                      type="time"
+                      required
+                      value={expenseTimeInput}
+                      onChange={(e) => setExpenseTimeInput(e.target.value)}
+                      className="input-field"
+                    />
+                  </div>
+                </div>
+
+                {/* Notes */}
+                <div className="form-group">
+                  <label className="field-label">Notes / Justification (Optional)</label>
+                  <textarea
+                    rows={2}
+                    placeholder="e.g. Receipt #7821, Paid via Cash, Delivered by vendor"
+                    value={expenseNotesInput}
+                    onChange={(e) => setExpenseNotesInput(e.target.value)}
+                    className="input-field"
+                    style={{ resize: "vertical" }}
+                  />
+                </div>
+              </div>
+
+              <div className="modal-footer">
+                <button
+                  type="button"
+                  className="btn btn-secondary"
+                  onClick={() => setShowAddExpenseModal(false)}
+                  disabled={preparingExpense}
+                >
+                  Cancel
+                </button>
+                <button
+                  type="submit"
+                  className="btn btn-primary"
+                  style={{ background: "linear-gradient(135deg, #ec4899 0%, #be185d 100%)", borderColor: "#f472b6" }}
+                  disabled={preparingExpense || !expenseNameInput.trim() || !expenseAmountRupees || parseFloat(expenseAmountRupees) <= 0}
+                >
+                  {preparingExpense ? "Preparing..." : "Review Expense →"}
+                </button>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
+
+      {/* ======================================================================================== */}
+      {/* PACKAGE B / FEATURE 2: MODALS - REVIEW EXPENSE QUOTE BOUNDARY                            */}
+      {/* ======================================================================================== */}
+      {preparedExpenseQuote && (
+        <div className="modal-backdrop">
+          <div className="modal-card" style={{ maxWidth: "480px" }}>
+            <div className="modal-header">
+              <div>
+                <h3 className="modal-title" style={{ color: "#f472b6" }}>Review Business Expense</h3>
+                <div className="header-subtitle">Quote Verification &amp; Confirmation Boundary</div>
+              </div>
+              <button
+                type="button"
+                className="modal-close"
+                onClick={() => setPreparedExpenseQuote(null)}
+              >
+                &times;
+              </button>
+            </div>
+
+            <div className="modal-body">
+              {/* Critical Review Boundary Alert */}
+              <div
+                className="alert-box-info"
+                style={{
+                  background: "rgba(236, 72, 153, 0.08)",
+                  borderColor: "rgba(236, 72, 153, 0.35)",
+                  color: "#fbcfe8",
+                  marginBottom: "1.25rem",
+                }}
+              >
+                <p style={{ margin: 0, fontSize: "0.82rem", lineHeight: 1.5 }}>
+                  ⚠️ <strong>Review Boundary:</strong> This expense has <strong>NOT</strong> been recorded yet. Canceling produces zero changes to the database.
+                </p>
+              </div>
+
+              <div className="quote-summary-card">
+                <div className="quote-row">
+                  <span className="quote-label">Expense Title</span>
+                  <span className="quote-val" style={{ fontWeight: 700, color: "var(--text-primary)" }}>
+                    {preparedExpenseQuote.expenseName}
+                  </span>
+                </div>
+                <div className="quote-row">
+                  <span className="quote-label">Category</span>
+                  <span
+                    className="badge"
+                    style={{
+                      background: "rgba(236, 72, 153, 0.15)",
+                      color: "#f472b6",
+                      border: "1px solid rgba(236, 72, 153, 0.3)",
+                      fontSize: "0.75rem",
+                      padding: "0.2rem 0.6rem",
+                    }}
+                  >
+                    {preparedExpenseQuote.category.replace("_", " ")}
+                  </span>
+                </div>
+                <div className="quote-row">
+                  <span className="quote-label">Date &amp; Time</span>
+                  <span className="quote-val" style={{ fontFamily: "var(--font-mono)" }}>
+                    {preparedExpenseQuote.expenseDate} {preparedExpenseQuote.expenseTime}
+                  </span>
+                </div>
+                {preparedExpenseQuote.notes && (
+                  <div className="quote-row">
+                    <span className="quote-label">Note</span>
+                    <span className="quote-val">{preparedExpenseQuote.notes}</span>
+                  </div>
+                )}
+
+                <div className="divider-dashed" style={{ margin: "0.75rem 0" }} />
+
+                <div className="quote-row" style={{ fontSize: "1.2rem", fontWeight: 700 }}>
+                  <span className="quote-label" style={{ color: "var(--text-primary)" }}>Total Expense Amount:</span>
+                  <span className="quote-val" style={{ color: "#ec4899" }}>
+                    ₹{(preparedExpenseQuote.amountCents / 100).toFixed(2)}
+                  </span>
+                </div>
+              </div>
+            </div>
+
+            <div className="modal-footer">
+              <button
+                type="button"
+                className="btn btn-secondary"
+                onClick={() => setPreparedExpenseQuote(null)}
+                disabled={confirmingExpense}
+              >
+                Cancel &amp; Discard
+              </button>
+              <button
+                type="button"
+                className="btn btn-primary"
+                style={{ background: "linear-gradient(135deg, #ec4899 0%, #be185d 100%)", borderColor: "#f472b6" }}
+                onClick={handleConfirmExpense}
+                disabled={confirmingExpense}
+              >
+                {confirmingExpense ? "Recording Expense..." : "Confirm Expense"}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* ======================================================================================== */}
+      {/* PACKAGE B / FEATURE 2: MODALS - COMPLETED EXPENSE RECEIPT                                */}
+      {/* ======================================================================================== */}
+      {completedExpenseReceipt && (
+        <div className="modal-backdrop">
+          <div className="modal-card" style={{ maxWidth: "440px" }}>
+            <div className="modal-header">
+              <div className="receipt-header">
+                <div className="receipt-check-icon" style={{ background: "rgba(236, 72, 153, 0.15)", color: "#ec4899", border: "1px solid rgba(236, 72, 153, 0.4)" }}>
+                  &#10003;
+                </div>
+                <div>
+                  <h3 className="modal-title" style={{ color: "#f472b6" }}>Expense Recorded</h3>
+                  <div className="header-subtitle">Voucher #{completedExpenseReceipt.expenseId}</div>
+                </div>
+              </div>
+              <button
+                type="button"
+                className="modal-close"
+                onClick={() => setCompletedExpenseReceipt(null)}
+              >
+                &times;
+              </button>
+            </div>
+
+            <div className="modal-body">
+              <div className="receipt-voucher-card">
+                <div className="receipt-title">EXPENSE VOUCHER</div>
+                <div className="receipt-sub">Authoritative Store Disbursement</div>
+                <div className="divider-dashed" />
+
+                <div className="receipt-row">
+                  <span>Expense Title:</span>
+                  <span style={{ fontWeight: 700 }}>{completedExpenseReceipt.expenseName}</span>
+                </div>
+                <div className="receipt-row">
+                  <span>Category:</span>
+                  <span style={{ fontWeight: 600 }}>{completedExpenseReceipt.category.replace("_", " ")}</span>
+                </div>
+                <div className="receipt-row">
+                  <span>Date &amp; Time:</span>
+                  <span>{completedExpenseReceipt.expenseDate} {completedExpenseReceipt.expenseTime}</span>
+                </div>
+                <div className="receipt-row">
+                  <span>Recorded By:</span>
+                  <span>{currentUser?.username || "Admin"}</span>
+                </div>
+                {completedExpenseReceipt.notes && (
+                  <div className="receipt-row">
+                    <span>Note:</span>
+                    <span>{completedExpenseReceipt.notes}</span>
+                  </div>
+                )}
+
+                <div className="divider-dashed" />
+
+                <div className="receipt-row receipt-total-row">
+                  <span>AMOUNT DISBURSED:</span>
+                  <span style={{ color: "#ec4899" }}>₹{(completedExpenseReceipt.amountCents / 100).toFixed(2)}</span>
+                </div>
+
+                <div className="divider-dashed" />
+                <div style={{ textAlign: "center", fontSize: "0.7rem", color: "#64748b" }}>
+                  Disbursement Executed • Audit Trail &amp; Financial Ledger Committed
+                </div>
+              </div>
+            </div>
+
+            <div className="modal-footer">
+              <button
+                type="button"
+                className="btn btn-secondary"
+                onClick={() => window.print()}
+              >
+                Print Voucher
+              </button>
+              <button
+                type="button"
+                className="btn btn-primary"
+                style={{ background: "linear-gradient(135deg, #ec4899 0%, #be185d 100%)", borderColor: "#f472b6" }}
+                onClick={() => setCompletedExpenseReceipt(null)}
               >
                 Done
               </button>

@@ -683,12 +683,30 @@ impl BusinessEngine {
     ) -> Result<Prepared<PreparedExpense>, EngineError> {
         AuthorizationService::authorize(conn, identity, PermissionKey::Expenses.as_str())?;
 
+        if request.expense_name.trim().is_empty() {
+            return Err(EngineError::InvalidExpenseName(
+                "Expense name cannot be empty".to_string(),
+            ));
+        }
+
         if request.amount_cents <= 0 {
             return Err(EngineError::InvalidAmount {
                 field: "amount_cents".to_string(),
                 amount: request.amount_cents,
                 message: "Expense amount must be strictly positive".to_string(),
             });
+        }
+
+        const VALID_CATEGORIES: &[&str] = &[
+            "RENT", "ELECTRICITY", "WATER", "INTERNET", "TRANSPORT", "SALARY",
+            "MAINTENANCE", "PACKAGING", "MISCELLANEOUS", "UTILITIES", "TEA_SNACKS", "OTHER",
+        ];
+        let norm_cat = request.category.trim().to_uppercase().replace(' ', "_");
+        if !VALID_CATEGORIES.contains(&norm_cat.as_str()) {
+            return Err(EngineError::InvalidCategory(format!(
+                "Invalid expense category '{}'",
+                request.category
+            )));
         }
 
         // Verify user exists

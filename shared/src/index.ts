@@ -171,12 +171,17 @@ export type PaymentType =
 export type RelatedEntityType = "SALE" | "CUSTOMER" | "PURCHASE" | "SUPPLIER" | "RETURN";
 export type ReturnType = "CUSTOMER_RETURN" | "SUPPLIER_RETURN";
 export type ExpenseCategory =
-  | "UTILITIES"
   | "RENT"
+  | "ELECTRICITY"
+  | "WATER"
+  | "INTERNET"
   | "TRANSPORT"
-  | "TEA_SNACKS"
-  | "PACKAGING"
+  | "SALARY"
   | "MAINTENANCE"
+  | "PACKAGING"
+  | "MISCELLANEOUS"
+  | "UTILITIES"
+  | "TEA_SNACKS"
   | "OTHER";
 
 // --- Domain Entity Contracts ---
@@ -994,6 +999,67 @@ export interface SupplierPaymentReceipt {
   paymentMethod: PaymentMethod;
   notes: string | null;
   paymentDate: string;
+  createdAt: string;
+}
+
+// --- PACKAGE B / FEATURE 2: Expenses IPC Contracts ---
+
+export interface ExpenseItem {
+  id: string;
+  expenseName: string;
+  amountCents: number;
+  category: ExpenseCategory;
+  expenseDate: string;
+  expenseTime: string | null;
+  notes: string | null;
+  userId: string;
+  userName?: string | null;
+  createdAt: string;
+}
+
+export interface ExpensesSummary {
+  expenses: ExpenseItem[];
+  totalExpenseCents: number;
+  totalCount: number;
+  totalAmountCents?: number;
+  categories?: string[];
+}
+
+export interface PrepareExpenseIpcInput {
+  expenseName: string;
+  amountCents: number;
+  category: string;
+  expenseDate: string;
+  expenseTime?: string | null;
+  notes?: string | null;
+}
+
+export interface PreparedExpenseQuote {
+  preparationToken: string;
+  expenseId: string;
+  expenseName: string;
+  amountCents: number;
+  category: string;
+  expenseDate: string;
+  expenseTime: string | null;
+  notes: string | null;
+  preparedAt: string;
+}
+
+export interface ConfirmExpenseIpcInput {
+  preparationToken: string;
+}
+
+export interface ExpenseReceipt {
+  expenseId: string;
+  expenseName: string;
+  amountCents: number;
+  category: string;
+  expenseDate: string;
+  expenseTime: string | null;
+  notes: string | null;
+  userId: string;
+  userName?: string | null;
   createdAt: string;
 }
 

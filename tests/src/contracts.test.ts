@@ -53,6 +53,13 @@ import type {
   PreparedSupplierPaymentQuote,
   ConfirmSupplierPaymentIpcInput,
   SupplierPaymentReceipt,
+  ExpenseCategory,
+  ExpenseItem,
+  ExpensesSummary,
+  PrepareExpenseIpcInput,
+  PreparedExpenseQuote,
+  ConfirmExpenseIpcInput,
+  ExpenseReceipt,
 } from "@merchant-os/shared";
 import {
   systemMetadata,
@@ -1097,6 +1104,76 @@ test("Contract Verification: PACKAGE B / Feature 1 Supplier Payments IPC contrac
   };
   assert.equal(receipt.paymentId, "pmt_supp_001");
   assert.equal(receipt.balanceAfterCents, 300000);
+});
+
+test("Contract Verification: PACKAGE B / Feature 2 Expenses IPC contracts and integrity structures", () => {
+  const sampleCategory: ExpenseCategory = "ELECTRICITY";
+  const sampleExpense: ExpenseItem = {
+    id: "exp_test_001",
+    expenseName: "Shop electricity bill",
+    amountCents: 450000,
+    category: sampleCategory,
+    expenseDate: "2026-10-01",
+    expenseTime: "14:30",
+    notes: "September power billing",
+    userId: "usr_admin",
+    userName: "admin",
+    createdAt: "2026-10-01T14:30:00Z",
+  };
+  assert.equal(sampleExpense.amountCents, 450000);
+  assert.equal(sampleExpense.category, "ELECTRICITY");
+
+  const sampleSummary: ExpensesSummary = {
+    expenses: [sampleExpense],
+    totalExpenseCents: 450000,
+    totalCount: 1,
+  };
+  assert.equal(sampleSummary.expenses.length, 1);
+  assert.equal(sampleSummary.totalExpenseCents, 450000);
+
+  const prepareInput: PrepareExpenseIpcInput = {
+    expenseName: "Shop electricity bill",
+    amountCents: 450000,
+    category: "ELECTRICITY",
+    expenseDate: "2026-10-01",
+    expenseTime: "14:30",
+    notes: "September power billing",
+  };
+  assert.equal(prepareInput.expenseName, "Shop electricity bill");
+  assert.equal(prepareInput.amountCents, 450000);
+
+  const quote: PreparedExpenseQuote = {
+    preparationToken: "tok_exp_prep_test",
+    expenseId: "exp_test_001",
+    expenseName: "Shop electricity bill",
+    amountCents: 450000,
+    category: "ELECTRICITY",
+    expenseDate: "2026-10-01",
+    expenseTime: "14:30",
+    notes: "September power billing",
+    preparedAt: "2026-10-01T14:30:00Z",
+  };
+  assert.equal(quote.preparationToken, "tok_exp_prep_test");
+
+  const confirmInput: ConfirmExpenseIpcInput = {
+    preparationToken: quote.preparationToken,
+  };
+  assert.equal(confirmInput.preparationToken, "tok_exp_prep_test");
+
+  const receipt: ExpenseReceipt = {
+    expenseId: "exp_test_001",
+    expenseName: "Shop electricity bill",
+    amountCents: 450000,
+    category: "ELECTRICITY",
+    expenseDate: "2026-10-01",
+    expenseTime: "14:30",
+    notes: "September power billing",
+    userId: "usr_admin",
+    userName: "admin",
+    createdAt: "2026-10-01T14:30:01Z",
+  };
+  assert.equal(receipt.expenseId, "exp_test_001");
+  assert.equal(receipt.amountCents, 450000);
 });
 
 

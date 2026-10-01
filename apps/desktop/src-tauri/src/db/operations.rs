@@ -4,7 +4,7 @@ use crate::auth::{AuthenticatedIdentity, Role};
 use crate::engine::{
     BusinessEngine, ConfirmPurchaseRequest, ConfirmSaleRequest, ConvertOrderToSaleRequest,
     EngineError, ProcessCustomerReturnRequest, ProcessSupplierReturnRequest,
-    PurchaseItemRequest, RecordPaymentRequest, RecordStockCorrectionRequest,
+    PurchaseItemRequest, RecordExpenseRequest, RecordPaymentRequest, RecordStockCorrectionRequest,
     RecordSupplierPaymentRequest, ReturnItemRequest, SaleItemRequest, TransactionEngine,
 };
 
@@ -274,5 +274,36 @@ pub fn record_supplier_payment(
     let prepared = BusinessEngine::prepare_supplier_payment(conn, &identity, req)?;
     let confirmed = prepared.confirm(&identity);
     TransactionEngine::execute_supplier_payment(conn, confirmed)?;
+    Ok(())
+}
+
+// ------------------------------------------------------------------------------------------------
+// 9. RECORD EXPENSE (ADAPTER)
+// ------------------------------------------------------------------------------------------------
+pub fn record_expense(
+    conn: &mut Connection,
+    expense_id: &str,
+    expense_name: &str,
+    amount_cents: i64,
+    category: &str,
+    expense_date: &str,
+    user_id: &str,
+    notes: Option<&str>,
+) -> Result<(), BusinessError> {
+    let identity = resolve_identity(conn, user_id)?;
+
+    let req = RecordExpenseRequest {
+        expense_id: expense_id.to_string(),
+        expense_name: expense_name.to_string(),
+        amount_cents,
+        category: category.to_string(),
+        expense_date: expense_date.to_string(),
+        notes: notes.map(|s| s.to_string()),
+        user_id: user_id.to_string(),
+    };
+
+    let prepared = BusinessEngine::prepare_expense(conn, &identity, req)?;
+    let confirmed = prepared.confirm(&identity);
+    TransactionEngine::execute_expense(conn, confirmed)?;
     Ok(())
 }

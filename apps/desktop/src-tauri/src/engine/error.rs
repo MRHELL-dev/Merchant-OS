@@ -53,6 +53,8 @@ pub enum EngineError {
     DirectStockModificationRejected,
     MathError(String),
     DatabaseError(String),
+    InvalidExpenseName(String),
+    InvalidCategory(String),
 }
 
 impl fmt::Display for EngineError {
@@ -142,6 +144,8 @@ impl fmt::Display for EngineError {
             }
             EngineError::MathError(msg) => write!(f, "Math calculation error: {}", msg),
             EngineError::DatabaseError(msg) => write!(f, "Database error: {}", msg),
+            EngineError::InvalidExpenseName(msg) => write!(f, "Invalid expense name: {}", msg),
+            EngineError::InvalidCategory(msg) => write!(f, "Invalid category: {}", msg),
         }
     }
 }
