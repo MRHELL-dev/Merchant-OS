@@ -769,3 +769,165 @@ fn test_12_offline_resilience_and_voice_distinction() {
         Ok(())
     }).unwrap();
 }
+
+// ==============================================================================================
+// 13. REPRESENTATIVE QUERIES END-TO-END VERIFICATION (ALL 12 CATEGORIES)
+// ==============================================================================================
+
+#[test]
+fn test_13_representative_queries_e2e_verification() {
+    let (db, _temp_dir) = setup_test_db("rep_queries_e2e");
+    let provider = DeterministicLocalInterpreter::new();
+    let admin = get_admin(&db);
+    let employee = get_employee(&db);
+    let emp_id = employee.user_id().to_string();
+
+    // 1. Informational: "How much Basmati Rice do I have?"
+    db.with_connection(|conn| {
+        let res = AIInterpreter::process_query(conn, &admin, &provider, "How much Basmati Rice do I have?", false);
+        assert_eq!(res.mode, AIResponseMode::Informational);
+        assert_eq!(res.intent_type, "CHECK_STOCK");
+        assert!(res.explanation.contains("25.000 kg"));
+        assert!(res.explanation.contains("₹150.00"));
+        assert!(res.prepared_action.is_none());
+        assert!(res.ambiguity_options.is_empty());
+        Ok(())
+    }).unwrap();
+
+    // 2. Low stock: "Show me low stock items."
+    db.with_connection(|conn| {
+        let res = AIInterpreter::process_query(conn, &admin, &provider, "Show me low stock items.", false);
+        assert_eq!(res.mode, AIResponseMode::Recommendation);
+        assert_eq!(res.intent_type, "CHECK_LOW_STOCK");
+        assert!(!res.recommendations.is_empty());
+        assert_eq!(res.recommendations[0].product_name, "Refined Sugar 1kg");
+        assert!(res.prepared_action.is_none());
+        Ok(())
+    }).unwrap();
+
+    // 3. Customer credit: "How much does Ramesh owe?"
+    db.with_connection(|conn| {
+        let res = AIInterpreter::process_query(conn, &admin, &provider, "How much does Ramesh owe?", false);
+        assert_eq!(res.mode, AIResponseMode::Informational);
+        assert_eq!(res.intent_type, "CHECK_CUSTOMER_CREDIT");
+        assert!(res.explanation.contains("Ramesh Kumar"));
+        assert!(res.explanation.contains("₹25.00"));
+        assert!(res.prepared_action.is_none());
+        Ok(())
+    }).unwrap();
+
+    // 4. Sales: "What were today's sales?"
+    db.with_connection(|conn| {
+        let res = AIInterpreter::process_query(conn, &admin, &provider, "What were today's sales?", false);
+        assert_eq!(res.mode, AIResponseMode::Informational);
+        assert_eq!(res.intent_type, "CHECK_SALES");
+        assert!(res.explanation.contains("TODAY"));
+        assert!(res.explanation.contains("₹150.00"));
+        assert!(res.prepared_action.is_none());
+        Ok(())
+    }).unwrap();
+
+    // 5. Demand/reorder: "Give me reorder recommendations."
+    db.with_connection(|conn| {
+        let res = AIInterpreter::process_query(conn, &admin, &provider, "Give me reorder recommendations.", false);
+        assert_eq!(res.mode, AIResponseMode::Recommendation);
+        assert_eq!(res.intent_type, "PREPARE_REORDER");
+        assert!(!res.recommendations.is_empty());
+        assert!(res.prepared_action.is_none());
+        Ok(())
+    }).unwrap();
+
+    // 6. Prepared sale: "Sold 2 packets of Basmati Rice for cash."
+    db.with_connection(|conn| {
+        let res = AIInterpreter::process_query(conn, &admin, &provider, "Sold 2 packets of Basmati Rice for cash.", false);
+        assert_eq!(res.mode, AIResponseMode::PreparedAction);
+        assert_eq!(res.intent_type, "CREATE_SALE");
+        assert!(res.prepared_action.is_some());
+        if let Some(StructuredIntent::CreateSale { items, payment_method, settlement_mode, .. }) = res.prepared_action {
+            assert_eq!(items.len(), 1);
+            assert_eq!(items[0].quantity_millie, 2000);
+            assert_eq!(items[0].product_id, Some("prod_rice_1".to_string()));
+            assert_eq!(payment_method, "CASH");
+            assert_eq!(settlement_mode, "PAID");
+        } else {
+            panic!("Expected CreateSale intent");
+        }
+        Ok(())
+    }).unwrap();
+
+    // 7. Ambiguous product: "How much Rice do I have?" (with multiple matching products)
+    let now = format!("{:?}", std::time::SystemTime::now());
+    db.with_connection(|conn| {
+        conn.execute(
+            "INSERT INTO products (id, business_id, name, category_id, unit, product_type, min_stock_level, cost_price_cents, selling_price_cents, is_active, created_at, updated_at)
+             VALUES ('prod_rice_ambig', 'biz_default', 'Brown Rice 5kg', 'cat_1', 'kg', 'PACKAGED', 5000, 20000, 28000, 1, ?1, ?1)",
+            rusqlite::params![now],
+        )?;
+        let res = AIInterpreter::process_query(conn, &admin, &provider, "How much Rice do I have?", false);
+        assert_eq!(res.mode, AIResponseMode::Ambiguous);
+        assert!(res.ambiguity_options.len() >= 2);
+        assert!(res.ambiguity_options.iter().any(|s| s.contains("Basmati Rice")));
+        assert!(res.ambiguity_options.iter().any(|s| s.contains("Brown Rice")));
+        Ok(())
+    }).unwrap();
+
+    // 8. Ambiguous customer: "How much does Ramesh owe?" (with multiple matching customers)
+    db.with_connection(|conn| {
+        conn.execute(
+            "INSERT INTO customers (id, name, phone, address, current_credit_cents, is_active, created_at, updated_at)
+             VALUES ('cust_sharma', 'Ramesh Sharma', '9811100001', 'East Market', 5000, 1, ?1, ?1)",
+            rusqlite::params![now],
+        )?;
+        let res = AIInterpreter::process_query(conn, &admin, &provider, "How much does Ramesh owe?", false);
+        assert_eq!(res.mode, AIResponseMode::Ambiguous);
+        assert!(res.ambiguity_options.len() >= 2);
+        assert!(res.ambiguity_options.iter().any(|s| s.contains("Ramesh Kumar")));
+        assert!(res.ambiguity_options.iter().any(|s| s.contains("Ramesh Sharma")));
+        Ok(())
+    }).unwrap();
+
+    // 9. Unauthorized employee: REPORTS permission but without INVENTORY querying stock
+    db.with_connection(|conn| {
+        AuthService::set_employee_permission(conn, &admin, &emp_id, PermissionKey::Reports.as_str(), true)?;
+        AuthService::set_employee_permission(conn, &admin, &emp_id, PermissionKey::Inventory.as_str(), false)?;
+        let res = AIInterpreter::process_query(conn, &employee, &provider, "How much Basmati Rice 1kg do I have?", false);
+        assert_eq!(res.mode, AIResponseMode::Error);
+        assert_eq!(res.explanation, "Permission denied: requires INVENTORY permission");
+        Ok(())
+    }).unwrap();
+
+    // 10. Unauthorized customer-credit query: Employee without CUSTOMER_CREDITS querying customer credit
+    db.with_connection(|conn| {
+        AuthService::set_employee_permission(conn, &admin, &emp_id, PermissionKey::CustomerCredits.as_str(), false)?;
+        let res = AIInterpreter::process_query(conn, &employee, &provider, "Credit of Ramesh Kumar", false);
+        assert_eq!(res.mode, AIResponseMode::Error);
+        assert_eq!(res.explanation, "Permission denied: requires CUSTOMER_CREDITS permission");
+        Ok(())
+    }).unwrap();
+
+    // 11. Unauthorized sales/history query: Employee without TRANSACTION_HISTORY and REPORTS querying sales history
+    db.with_connection(|conn| {
+        AuthService::set_employee_permission(conn, &admin, &emp_id, PermissionKey::TransactionHistory.as_str(), false)?;
+        AuthService::set_employee_permission(conn, &admin, &emp_id, PermissionKey::Reports.as_str(), false)?;
+        let res = AIInterpreter::process_query(conn, &employee, &provider, "What were today's sales?", false);
+        assert_eq!(res.mode, AIResponseMode::Error);
+        assert_eq!(res.explanation, "Permission denied: requires TRANSACTION_HISTORY or REPORTS permission");
+        Ok(())
+    }).unwrap();
+
+    // 12. Admin: Admin can access the same protected information without restrictions
+    db.with_connection(|conn| {
+        let res_stock = AIInterpreter::process_query(conn, &admin, &provider, "How much Basmati Rice 1kg do I have?", false);
+        assert_eq!(res_stock.mode, AIResponseMode::Informational);
+
+        let res_credit = AIInterpreter::process_query(conn, &admin, &provider, "Credit of Ramesh Kumar", false);
+        assert_eq!(res_credit.mode, AIResponseMode::Informational);
+
+        let res_sales = AIInterpreter::process_query(conn, &admin, &provider, "What were today's sales?", false);
+        assert_eq!(res_sales.mode, AIResponseMode::Informational);
+
+        let res_reorder = AIInterpreter::process_query(conn, &admin, &provider, "Give me reorder recommendations.", false);
+        assert_eq!(res_reorder.mode, AIResponseMode::Recommendation);
+        Ok(())
+    }).unwrap();
+}

@@ -128,6 +128,39 @@ impl AIProvider for DeterministicLocalInterpreter {
             }
         }
 
+        if tokens.iter().any(|t| {
+            let clean = t.trim_matches(|c: char| c.is_ascii_punctuation());
+            clean == "owe" || clean == "owes" || clean == "owed"
+        }) && !lower.contains("sold") && !lower.contains("sell") {
+            let filter_words = [
+                "how", "much", "what", "does", "did", "do", "is", "owed", "by", "to", "me", "i",
+                "owe", "owes", "anything", "customer", "khata", "ka", "ki", "ke",
+            ];
+            let cust_tokens: Vec<&str> = tokens
+                .iter()
+                .filter_map(|t| {
+                    let clean = t.trim_matches(|c: char| c.is_ascii_punctuation());
+                    if clean.is_empty() || filter_words.contains(&clean) {
+                        None
+                    } else {
+                        Some(clean)
+                    }
+                })
+                .collect();
+
+            let cust_ref = cust_tokens.join(" ");
+            if cust_ref.is_empty() {
+                return Err(AIError::AmbiguousIntent(vec![
+                    "Please specify the customer name (e.g. 'How much does Ramesh owe?')".to_string(),
+                ]));
+            }
+
+            return Ok(StructuredIntent::CheckCustomerCredit {
+                customer_reference: cust_ref,
+                customer_id: None,
+            });
+        }
+
         // 4. Check Stock Queries ("how much rice", "check stock of", "stock kitna")
         if lower.contains("check stock") || lower.contains("how much") || lower.contains("stock of") || lower.starts_with("stock ") {
             // Extract product name
@@ -174,10 +207,11 @@ impl AIProvider for DeterministicLocalInterpreter {
                     if i == qty_idx {
                         continue;
                     }
-                    if *t == "order" || *t == "customer" || *t == "for" || *t == "packets" || *t == "packet" || *t == "kg" || *t == "g" || *t == "pcs" || *t == "of" {
+                    let clean = t.trim_matches(|c: char| c.is_ascii_punctuation());
+                    if clean.is_empty() || clean == "order" || clean == "customer" || clean == "for" || clean == "packets" || clean == "packet" || clean == "kg" || clean == "g" || clean == "pcs" || clean == "of" {
                         continue;
                     }
-                    prod_tokens.push(*t);
+                    prod_tokens.push(clean);
                 }
                 let prod_ref = prod_tokens.join(" ");
                 if prod_ref.is_empty() {
@@ -206,13 +240,16 @@ impl AIProvider for DeterministicLocalInterpreter {
                 let (payment_method, settlement_mode) = Self::detect_payment_method(&lower);
 
                 // Check for customer: e.g. "to Ramesh Kumar"
-                let (customer_ref, cust_tokens_to_ignore) = if let Some(to_pos) = tokens.iter().position(|t| *t == "to") {
+                let (customer_ref, cust_tokens_to_ignore) = if let Some(to_pos) = tokens.iter().position(|t| t.trim_matches(|c: char| c.is_ascii_punctuation()) == "to") {
                     let mut cust_name_parts = Vec::new();
                     for t in &tokens[to_pos + 1..] {
-                        if *t == "on" || *t == "credit" || *t == "for" || *t == "cash" || *t == "via" || *t == "upi" || *t == "card" {
+                        let clean = t.trim_matches(|c: char| c.is_ascii_punctuation());
+                        if clean == "on" || clean == "credit" || clean == "for" || clean == "cash" || clean == "via" || clean == "upi" || clean == "card" {
                             break;
                         }
-                        cust_name_parts.push(*t);
+                        if !clean.is_empty() {
+                            cust_name_parts.push(clean);
+                        }
                     }
                     if !cust_name_parts.is_empty() {
                         (Some(cust_name_parts.join(" ")), true)
@@ -229,19 +266,21 @@ impl AIProvider for DeterministicLocalInterpreter {
                     if i == qty_idx {
                         continue;
                     }
-                    if *t == "sell" || *t == "sold" || *t == "for" || *t == "cash" || *t == "upi" || *t == "card" || *t == "credit"
-                        || *t == "packets" || *t == "packet" || *t == "kg" || *t == "g" || *t == "pcs" || *t == "to"
-                        || *t == "of" || *t == "on" || *t == "me" || *t == "pe" {
+                    let clean = t.trim_matches(|c: char| c.is_ascii_punctuation());
+                    if clean.is_empty()
+                        || clean == "sell" || clean == "sold" || clean == "for" || clean == "cash" || clean == "upi" || clean == "card" || clean == "credit"
+                        || clean == "packets" || clean == "packet" || clean == "kg" || clean == "g" || clean == "pcs" || clean == "to"
+                        || clean == "of" || clean == "on" || clean == "me" || clean == "pe" {
                         continue;
                     }
                     if cust_tokens_to_ignore {
                         if let Some(ref c_ref) = customer_ref {
-                            if c_ref.split_whitespace().any(|cp| cp == *t) {
+                            if c_ref.split_whitespace().any(|cp| cp.trim_matches(|c: char| c.is_ascii_punctuation()) == clean) {
                                 continue;
                             }
                         }
                     }
-                    prod_tokens.push(*t);
+                    prod_tokens.push(clean);
                 }
                 let prod_ref = prod_tokens.join(" ");
 
@@ -281,11 +320,13 @@ impl AIProvider for DeterministicLocalInterpreter {
                     if i == qty_idx {
                         continue;
                     }
-                    if *t == "purchase" || *t == "bought" || *t == "buy" || *t == "from" || *t == "packets" || *t == "packet"
-                        || *t == "kg" || *t == "g" || *t == "pcs" || *t == "for" || *t == "cash" || *t == "credit" || *t == "of" {
+                    let clean = t.trim_matches(|c: char| c.is_ascii_punctuation());
+                    if clean.is_empty()
+                        || clean == "purchase" || clean == "bought" || clean == "buy" || clean == "from" || clean == "packets" || clean == "packet"
+                        || clean == "kg" || clean == "g" || clean == "pcs" || clean == "for" || clean == "cash" || clean == "credit" || clean == "of" {
                         continue;
                     }
-                    prod_tokens.push(*t);
+                    prod_tokens.push(clean);
                 }
                 let prod_ref = prod_tokens.join(" ");
                 if prod_ref.is_empty() {
