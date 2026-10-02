@@ -1,4 +1,4 @@
-import { useEffect, useState, useCallback } from "react";
+import { useEffect, useState, useCallback, useMemo } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import {
   SystemStatus,
@@ -95,6 +95,10 @@ import {
   PreparedExpenseQuote,
   ConfirmExpenseIpcInput,
   ExpenseReceipt,
+  UnifiedTransactionItem,
+  UnifiedHistorySummary,
+  SaleDetail,
+  PurchaseDetail,
 } from "@merchant-os/shared";
 
 
@@ -325,6 +329,7 @@ export default function App() {
     | "purchases"
     | "suppliers"
     | "expenses"
+    | "transactions"
     | "credits"
     | "orders"
     | "returns"
@@ -572,6 +577,26 @@ export default function App() {
   const [preparingExpense, setPreparingExpense] = useState(false);
   const [confirmingExpense, setConfirmingExpense] = useState(false);
   const [completedExpenseReceipt, setCompletedExpenseReceipt] = useState<ExpenseReceipt | null>(null);
+
+  // ==============================================================================================
+  // PACKAGE B / FEATURE 3: UNIFIED TRANSACTION HISTORY STATE
+  // ==============================================================================================
+  const [unifiedHistorySummary, setUnifiedHistorySummary] = useState<UnifiedHistorySummary | null>(null);
+  const [loadingHistory, setLoadingHistory] = useState(false);
+  const [historySearchQuery, setHistorySearchQuery] = useState("");
+  const [historyTypeFilter, setHistoryTypeFilter] = useState<"ALL" | "SALES" | "PURCHASES" | "EXPENSES" | "RETURNS">("ALL");
+  const [historyDateFilter, setHistoryDateFilter] = useState<"ALL" | "TODAY" | "YESTERDAY" | "LAST_7_DAYS" | "LAST_30_DAYS" | "CUSTOM">("ALL");
+  const [historyCustomStartDate, setHistoryCustomStartDate] = useState("");
+  const [historyCustomEndDate, setHistoryCustomEndDate] = useState("");
+  const [historyVisibleCount, setHistoryVisibleCount] = useState(50);
+
+  // Detail Modal State
+  const [selectedHistoryItem, setSelectedHistoryItem] = useState<UnifiedTransactionItem | null>(null);
+  const [selectedSaleDetail, setSelectedSaleDetail] = useState<SaleDetail | null>(null);
+  const [selectedPurchaseDetail, setSelectedPurchaseDetail] = useState<PurchaseDetail | null>(null);
+  const [selectedHistoryReturnDetail, setSelectedHistoryReturnDetail] = useState<ReturnDetail | null>(null);
+  const [loadingHistoryDetail, setLoadingHistoryDetail] = useState(false);
+  const [showHistoryDetailModal, setShowHistoryDetailModal] = useState(false);
 
   // ==============================================================================================
   // BUILD 09: CUSTOMER ORDERS STATE
@@ -1323,6 +1348,7 @@ export default function App() {
       purchases: "PURCHASES",
       suppliers: "SUPPLIERS",
       expenses: "EXPENSES",
+      transactions: "TRANSACTION_HISTORY",
       credits: "CUSTOMER_CREDITS",
       orders: "CUSTOMER_ORDERS",
       returns: "RETURNS",
@@ -1334,13 +1360,14 @@ export default function App() {
 
     const requiredPerm = tabPermMap[activeTab];
     if (requiredPerm && !currentUserPermissions.includes(requiredPerm)) {
-      const candidateTabs: Array<"dashboard" | "products" | "pos" | "purchases" | "suppliers" | "expenses" | "credits" | "orders" | "returns" | "corrections" | "backups"> = [
+      const candidateTabs: Array<"dashboard" | "products" | "pos" | "purchases" | "suppliers" | "expenses" | "transactions" | "credits" | "orders" | "returns" | "corrections" | "backups"> = [
         "dashboard",
         "products",
         "pos",
         "purchases",
         "suppliers",
         "expenses",
+        "transactions",
         "credits",
         "orders",
         "returns",
@@ -2436,6 +2463,122 @@ export default function App() {
       setConfirmingExpense(false);
     }
   };
+
+  // ==============================================================================================
+  // PACKAGE B / FEATURE 3: UNIFIED SALES & PURCHASE HISTORY OPERATIONS
+  // ==============================================================================================
+
+  const loadUnifiedHistory = useCallback(async () => {
+    setLoadingHistory(true);
+    try {
+      if (isTauri) {
+        const summary = await invoke<UnifiedHistorySummary>("get_unified_transactions");
+        setUnifiedHistorySummary(summary);
+      } else {
+        setUnifiedHistorySummary({
+          transactions: [],
+          totalSalesCents: 0,
+          totalPurchasesCents: 0,
+          totalExpensesCents: 0,
+          totalReturnsCents: 0,
+          netCashflowCents: 0,
+        });
+      }
+    } catch (err: any) {
+      showNotification(err?.toString() || "Failed to load transaction history", "error");
+    } finally {
+      setLoadingHistory(false);
+    }
+  }, [isTauri]);
+
+  const handleOpenTransactionDetail = async (item: UnifiedTransactionItem) => {
+    setSelectedHistoryItem(item);
+    setSelectedSaleDetail(null);
+    setSelectedPurchaseDetail(null);
+    setSelectedHistoryReturnDetail(null);
+    setShowHistoryDetailModal(true);
+    setLoadingHistoryDetail(true);
+
+    try {
+      if (isTauri) {
+        if (item.transactionType === "SALE") {
+          const detail = await invoke<SaleDetail>("get_sale_detail", { saleId: item.id });
+          setSelectedSaleDetail(detail);
+        } else if (item.transactionType === "PURCHASE") {
+          const detail = await invoke<PurchaseDetail>("get_purchase_detail", { purchaseId: item.id });
+          setSelectedPurchaseDetail(detail);
+        } else if (item.transactionType === "CUSTOMER_RETURN" || item.transactionType === "SUPPLIER_RETURN") {
+          const detail = await invoke<ReturnDetail>("get_return_detail", { returnId: item.id });
+          setSelectedHistoryReturnDetail(detail);
+        }
+      }
+    } catch (err: any) {
+      showNotification(err?.toString() || "Failed to load transaction detail", "error");
+    } finally {
+      setLoadingHistoryDetail(false);
+    }
+  };
+
+  const filteredHistoryTransactions = useMemo(() => {
+    if (!unifiedHistorySummary?.transactions) return [];
+
+    return unifiedHistorySummary.transactions.filter((tx) => {
+      // Type Filter
+      if (historyTypeFilter === "SALES" && tx.transactionType !== "SALE") return false;
+      if (historyTypeFilter === "PURCHASES" && tx.transactionType !== "PURCHASE") return false;
+      if (historyTypeFilter === "EXPENSES" && tx.transactionType !== "EXPENSE") return false;
+      if (historyTypeFilter === "RETURNS" && tx.transactionType !== "CUSTOMER_RETURN" && tx.transactionType !== "SUPPLIER_RETURN") return false;
+
+      // Date Filter
+      if (historyDateFilter !== "ALL") {
+        const txDate = new Date(tx.createdAt);
+        const now = new Date();
+        if (historyDateFilter === "TODAY") {
+          const todayStr = now.toISOString().slice(0, 10);
+          if (!tx.createdAt.startsWith(todayStr)) return false;
+        } else if (historyDateFilter === "YESTERDAY") {
+          const yesterday = new Date(now);
+          yesterday.setDate(yesterday.getDate() - 1);
+          const yestStr = yesterday.toISOString().slice(0, 10);
+          if (!tx.createdAt.startsWith(yestStr)) return false;
+        } else if (historyDateFilter === "LAST_7_DAYS") {
+          const past7 = new Date(now);
+          past7.setDate(past7.getDate() - 7);
+          if (txDate < past7) return false;
+        } else if (historyDateFilter === "LAST_30_DAYS") {
+          const past30 = new Date(now);
+          past30.setDate(past30.getDate() - 30);
+          if (txDate < past30) return false;
+        } else if (historyDateFilter === "CUSTOM") {
+          if (historyCustomStartDate && tx.createdAt < historyCustomStartDate) return false;
+          if (historyCustomEndDate && tx.createdAt > `${historyCustomEndDate}T23:59:59.999Z`) return false;
+        }
+      }
+
+      // Search Query
+      if (historySearchQuery.trim()) {
+        const q = historySearchQuery.toLowerCase().trim();
+        const matchRef = tx.referenceNumber.toLowerCase().includes(q);
+        const matchEntity = tx.entityName?.toLowerCase().includes(q) ?? false;
+        const matchCounterparty = tx.counterpartyName?.toLowerCase().includes(q) ?? false;
+        const matchUser = tx.userName?.toLowerCase().includes(q) ?? false;
+        const matchPaymentMethod = tx.paymentMethod?.toLowerCase().includes(q) ?? false;
+        const matchStatus = tx.paymentStatus?.toLowerCase().includes(q) ?? false;
+        if (!matchRef && !matchEntity && !matchCounterparty && !matchUser && !matchPaymentMethod && !matchStatus) {
+          return false;
+        }
+      }
+
+      return true;
+    });
+  }, [
+    unifiedHistorySummary,
+    historyTypeFilter,
+    historyDateFilter,
+    historyCustomStartDate,
+    historyCustomEndDate,
+    historySearchQuery,
+  ]);
 
   // ==============================================================================================
   // BUILD 09: CUSTOMER ORDERS OPERATIONS
@@ -3632,6 +3775,23 @@ export default function App() {
               {expensesSummary && expensesSummary.expenses.length > 0 && (
                 <span className="tab-badge" style={{ background: "rgba(236, 72, 153, 0.2)", color: "#f472b6" }}>
                   {expensesSummary.expenses.length}
+                </span>
+              )}
+            </button>
+          )}
+
+          {isPermitted("TRANSACTION_HISTORY") && (
+            <button
+              className={`nav-tab-btn ${activeTab === "transactions" ? "active" : ""}`}
+              onClick={() => {
+                setActiveTab("transactions");
+                void loadUnifiedHistory();
+              }}
+            >
+              <span>📜 History</span>
+              {unifiedHistorySummary && unifiedHistorySummary.transactions.length > 0 && (
+                <span className="tab-badge" style={{ background: "rgba(99, 102, 241, 0.2)", color: "#818cf8" }}>
+                  {unifiedHistorySummary.transactions.length}
                 </span>
               )}
             </button>
@@ -5499,6 +5659,384 @@ export default function App() {
                   </tbody>
                 </table>
               </div>
+            </section>
+          </div>
+        </main>
+      )}
+
+      {/* ======================================================================================== */}
+      {/* PACKAGE B / FEATURE 3: UNIFIED SALES & PURCHASE HISTORY WORKSPACE                       */}
+      {/* ======================================================================================== */}
+      {activeTab === "transactions" && (
+        <main className="purchase-workspace">
+          <div style={{ display: "flex", flexDirection: "column", gap: "1.25rem", width: "100%" }}>
+            {/* Header with Title, Description, and Actions */}
+            <div className="panel-card" style={{ marginBottom: 0 }}>
+              <div className="panel-header" style={{ marginBottom: 0, paddingBottom: 0, borderBottom: "none" }}>
+                <div>
+                  <h1 className="panel-title" style={{ fontSize: "1.4rem", display: "flex", alignItems: "center", gap: "0.5rem" }}>
+                    <span>📜</span> Transaction History
+                  </h1>
+                  <p className="panel-desc">
+                    Unified audit trail across sales, purchases, operating expenses, and customer/supplier returns.
+                  </p>
+                </div>
+                <div style={{ display: "flex", gap: "0.6rem" }}>
+                  <button
+                    type="button"
+                    className="btn btn-secondary"
+                    onClick={() => void loadUnifiedHistory()}
+                    disabled={loadingHistory}
+                  >
+                    {loadingHistory ? "Refreshing..." : "↻ Refresh"}
+                  </button>
+                </div>
+              </div>
+            </div>
+
+            {/* Metric KPI Banner */}
+            <div
+              className="khata-summary-banner"
+              style={{
+                display: "grid",
+                gridTemplateColumns: "repeat(auto-fit, minmax(180px, 1fr))",
+                gap: "1rem",
+                background: "linear-gradient(135deg, rgba(99, 102, 241, 0.12) 0%, rgba(13, 20, 36, 0.85) 100%)",
+                borderColor: "rgba(99, 102, 241, 0.3)",
+              }}
+            >
+              <div className="banner-metric">
+                <span className="banner-label" style={{ color: "#34d399" }}>Total Sales</span>
+                <div className="banner-amount" style={{ color: "#10b981", fontSize: "1.25rem" }}>
+                  ₹{((unifiedHistorySummary?.totalSalesCents || 0) / 100).toFixed(2)}
+                </div>
+              </div>
+
+              <div className="banner-metric">
+                <span className="banner-label" style={{ color: "#60a5fa" }}>Total Purchases</span>
+                <div className="banner-amount" style={{ color: "#3b82f6", fontSize: "1.25rem" }}>
+                  ₹{((unifiedHistorySummary?.totalPurchasesCents || 0) / 100).toFixed(2)}
+                </div>
+              </div>
+
+              <div className="banner-metric">
+                <span className="banner-label" style={{ color: "#f472b6" }}>Total Expenses</span>
+                <div className="banner-amount" style={{ color: "#ec4899", fontSize: "1.25rem" }}>
+                  ₹{((unifiedHistorySummary?.totalExpensesCents || 0) / 100).toFixed(2)}
+                </div>
+              </div>
+
+              <div className="banner-metric">
+                <span className="banner-label" style={{ color: "#fbbf24" }}>Total Returns</span>
+                <div className="banner-amount" style={{ color: "#f59e0b", fontSize: "1.25rem" }}>
+                  ₹{((unifiedHistorySummary?.totalReturnsCents || 0) / 100).toFixed(2)}
+                </div>
+              </div>
+
+              <div className="banner-metric">
+                <span className="banner-label" style={{ color: (unifiedHistorySummary?.netCashflowCents || 0) >= 0 ? "#a7f3d0" : "#fca5a5" }}>
+                  Net Cashflow
+                </span>
+                <div
+                  className="banner-amount"
+                  style={{
+                    color: (unifiedHistorySummary?.netCashflowCents || 0) >= 0 ? "#10b981" : "#ef4444",
+                    fontSize: "1.25rem",
+                  }}
+                >
+                  {(unifiedHistorySummary?.netCashflowCents || 0) >= 0 ? "+" : "-"}₹{(Math.abs(unifiedHistorySummary?.netCashflowCents || 0) / 100).toFixed(2)}
+                </div>
+              </div>
+            </div>
+
+            {/* Filter & Search Bar */}
+            <div className="panel-card" style={{ display: "flex", flexDirection: "column", gap: "0.85rem" }}>
+              <div style={{ display: "flex", flexWrap: "wrap", gap: "0.75rem", alignItems: "center", justifyContent: "space-between" }}>
+                {/* Search Input */}
+                <div style={{ flex: "1 1 260px", maxWidth: "420px" }}>
+                  <input
+                    type="text"
+                    className="input-search"
+                    placeholder="Search by ref #, counterparty, description, staff..."
+                    value={historySearchQuery}
+                    onChange={(e) => {
+                      setHistorySearchQuery(e.target.value);
+                      setHistoryVisibleCount(50);
+                    }}
+                    style={{ width: "100%" }}
+                  />
+                </div>
+
+                {/* Type Filter Pills */}
+                <div style={{ display: "flex", gap: "0.4rem", flexWrap: "wrap" }}>
+                  {(["ALL", "SALES", "PURCHASES", "EXPENSES", "RETURNS"] as const).map((t) => (
+                    <button
+                      key={t}
+                      type="button"
+                      className={`filter-pill ${historyTypeFilter === t ? "active" : ""}`}
+                      onClick={() => {
+                        setHistoryTypeFilter(t);
+                        setHistoryVisibleCount(50);
+                      }}
+                      style={{
+                        padding: "0.35rem 0.75rem",
+                        fontSize: "0.8rem",
+                        borderRadius: "9999px",
+                        fontWeight: 600,
+                        cursor: "pointer",
+                      }}
+                    >
+                      {t === "ALL" ? "All Types" : t}
+                    </button>
+                  ))}
+                </div>
+              </div>
+
+              {/* Period / Date Filter */}
+              <div style={{ display: "flex", flexWrap: "wrap", gap: "0.5rem", alignItems: "center" }}>
+                <span style={{ fontSize: "0.75rem", color: "var(--text-tertiary)", fontWeight: 600, textTransform: "uppercase" }}>
+                  Period:
+                </span>
+                {(["ALL", "TODAY", "YESTERDAY", "LAST_7_DAYS", "LAST_30_DAYS", "CUSTOM"] as const).map((d) => (
+                  <button
+                    key={d}
+                    type="button"
+                    className={`filter-pill ${historyDateFilter === d ? "active" : ""}`}
+                    onClick={() => {
+                      setHistoryDateFilter(d);
+                      setHistoryVisibleCount(50);
+                    }}
+                    style={{
+                      padding: "0.25rem 0.65rem",
+                      fontSize: "0.75rem",
+                      borderRadius: "6px",
+                      cursor: "pointer",
+                    }}
+                  >
+                    {d.replace(/_/g, " ")}
+                  </button>
+                ))}
+
+                {historyDateFilter === "CUSTOM" && (
+                  <div style={{ display: "flex", gap: "0.5rem", alignItems: "center", marginLeft: "0.5rem" }}>
+                    <input
+                      type="date"
+                      value={historyCustomStartDate}
+                      onChange={(e) => {
+                        setHistoryCustomStartDate(e.target.value);
+                        setHistoryVisibleCount(50);
+                      }}
+                      style={{
+                        padding: "0.25rem 0.5rem",
+                        fontSize: "0.75rem",
+                        background: "rgba(15, 23, 42, 0.6)",
+                        border: "1px solid var(--border-color)",
+                        borderRadius: "4px",
+                        color: "var(--text-primary)",
+                      }}
+                    />
+                    <span style={{ fontSize: "0.75rem", color: "var(--text-tertiary)" }}>to</span>
+                    <input
+                      type="date"
+                      value={historyCustomEndDate}
+                      onChange={(e) => {
+                        setHistoryCustomEndDate(e.target.value);
+                        setHistoryVisibleCount(50);
+                      }}
+                      style={{
+                        padding: "0.25rem 0.5rem",
+                        fontSize: "0.75rem",
+                        background: "rgba(15, 23, 42, 0.6)",
+                        border: "1px solid var(--border-color)",
+                        borderRadius: "4px",
+                        color: "var(--text-primary)",
+                      }}
+                    />
+                  </div>
+                )}
+              </div>
+            </div>
+
+            {/* Transactions Table Panel */}
+            <section className="panel-card" style={{ display: "flex", flexDirection: "column" }}>
+              <div className="table-responsive">
+                <table className="data-table">
+                  <thead>
+                    <tr>
+                      <th style={{ width: "120px" }}>Date &amp; Time</th>
+                      <th style={{ width: "130px" }}>Type</th>
+                      <th style={{ width: "130px" }}>Reference #</th>
+                      <th>Description</th>
+                      <th>Counterparty</th>
+                      <th style={{ textAlign: "right", width: "110px" }}>Amount</th>
+                      <th style={{ textAlign: "center", width: "130px" }}>Payment</th>
+                      <th style={{ width: "100px" }}>Recorded By</th>
+                      <th style={{ textAlign: "center", width: "80px" }}>Action</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {loadingHistory && (!unifiedHistorySummary || unifiedHistorySummary.transactions.length === 0) ? (
+                      <tr>
+                        <td colSpan={9} style={{ textAlign: "center", padding: "2.5rem", color: "var(--text-secondary)" }}>
+                          Loading transaction history...
+                        </td>
+                      </tr>
+                    ) : filteredHistoryTransactions.length === 0 ? (
+                      <tr>
+                        <td colSpan={9} style={{ textAlign: "center", padding: "2.5rem", color: "var(--text-secondary)" }}>
+                          No transactions found matching your search or filters.
+                        </td>
+                      </tr>
+                    ) : (
+                      filteredHistoryTransactions.slice(0, historyVisibleCount).map((tx) => {
+                        let typeBadgeColor = "#3b82f6";
+                        let typeBadgeBg = "rgba(59, 130, 246, 0.15)";
+                        let typeLabel: string = tx.transactionType;
+
+                        if (tx.transactionType === "SALE") {
+                          typeBadgeColor = "#10b981";
+                          typeBadgeBg = "rgba(16, 185, 129, 0.15)";
+                          typeLabel = "SALE";
+                        } else if (tx.transactionType === "PURCHASE") {
+                          typeBadgeColor = "#3b82f6";
+                          typeBadgeBg = "rgba(59, 130, 246, 0.15)";
+                          typeLabel = "PURCHASE";
+                        } else if (tx.transactionType === "EXPENSE") {
+                          typeBadgeColor = "#ec4899";
+                          typeBadgeBg = "rgba(236, 72, 153, 0.15)";
+                          typeLabel = "EXPENSE";
+                        } else if (tx.transactionType === "CUSTOMER_RETURN") {
+                          typeBadgeColor = "#f59e0b";
+                          typeBadgeBg = "rgba(245, 158, 11, 0.15)";
+                          typeLabel = "CUST RETURN";
+                        } else if (tx.transactionType === "SUPPLIER_RETURN") {
+                          typeBadgeColor = "#8b5cf6";
+                          typeBadgeBg = "rgba(139, 92, 246, 0.15)";
+                          typeLabel = "SUPP RETURN";
+                        }
+
+                        let statusColor = "#10b981";
+                        if (tx.paymentStatus === "UNPAID" || tx.paymentStatus === "PENDING") {
+                          statusColor = "#ef4444";
+                        } else if (tx.paymentStatus === "PARTIAL") {
+                          statusColor = "#f59e0b";
+                        }
+
+                        return (
+                          <tr
+                            key={`${tx.transactionType}_${tx.id}`}
+                            style={{ cursor: "pointer" }}
+                            onClick={() => void handleOpenTransactionDetail(tx)}
+                          >
+                            <td style={{ fontSize: "0.8rem", whiteSpace: "nowrap" }}>
+                              {new Date(tx.createdAt).toLocaleDateString()}
+                              <span style={{ display: "block", fontSize: "0.7rem", color: "var(--text-tertiary)" }}>
+                                {new Date(tx.createdAt).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })}
+                              </span>
+                            </td>
+                            <td>
+                              <span
+                                style={{
+                                  display: "inline-block",
+                                  padding: "0.2rem 0.5rem",
+                                  borderRadius: "4px",
+                                  fontSize: "0.75rem",
+                                  fontWeight: 700,
+                                  color: typeBadgeColor,
+                                  background: typeBadgeBg,
+                                  border: `1px solid ${typeBadgeColor}40`,
+                                }}
+                              >
+                                {typeLabel}
+                              </span>
+                            </td>
+                            <td style={{ fontFamily: "monospace", fontWeight: 600, fontSize: "0.85rem" }}>
+                              {tx.referenceNumber}
+                            </td>
+                            <td style={{ fontWeight: 500 }}>
+                              {tx.entityName || "—"}
+                            </td>
+                            <td>
+                              {tx.counterpartyName ? (
+                                <span style={{ fontWeight: 600 }}>{tx.counterpartyName}</span>
+                              ) : (
+                                <span style={{ color: "var(--text-tertiary)", fontStyle: "italic" }}>—</span>
+                              )}
+                            </td>
+                            <td style={{ textAlign: "right", fontWeight: 700, whiteSpace: "nowrap" }}>
+                              ₹{(tx.totalAmountCents / 100).toFixed(2)}
+                            </td>
+                            <td style={{ textAlign: "center" }}>
+                              <span
+                                style={{
+                                  display: "inline-block",
+                                  padding: "0.15rem 0.45rem",
+                                  borderRadius: "3px",
+                                  fontSize: "0.72rem",
+                                  fontWeight: 700,
+                                  color: statusColor,
+                                }}
+                              >
+                                {tx.paymentStatus}
+                              </span>
+                              {tx.paymentMethod && (
+                                <span style={{ display: "block", fontSize: "0.68rem", color: "var(--text-tertiary)" }}>
+                                  {tx.paymentMethod}
+                                </span>
+                              )}
+                            </td>
+                            <td style={{ fontSize: "0.8rem", color: "var(--text-secondary)" }}>
+                              {tx.userName}
+                            </td>
+                            <td style={{ textAlign: "center" }}>
+                              <button
+                                type="button"
+                                className="btn btn-secondary"
+                                style={{ padding: "0.2rem 0.5rem", fontSize: "0.75rem" }}
+                                onClick={(e) => {
+                                  e.stopPropagation();
+                                  void handleOpenTransactionDetail(tx);
+                                }}
+                              >
+                                View
+                              </button>
+                            </td>
+                          </tr>
+                        );
+                      })
+                    )}
+                  </tbody>
+                </table>
+              </div>
+
+              {/* Pagination Controls */}
+              {filteredHistoryTransactions.length > 0 && (
+                <div
+                  style={{
+                    display: "flex",
+                    justifyContent: "space-between",
+                    alignItems: "center",
+                    padding: "0.85rem 1rem",
+                    borderTop: "1px solid var(--border-color)",
+                    fontSize: "0.85rem",
+                    color: "var(--text-secondary)",
+                  }}
+                >
+                  <div>
+                    Showing {Math.min(historyVisibleCount, filteredHistoryTransactions.length)} of {filteredHistoryTransactions.length} transactions
+                  </div>
+                  {filteredHistoryTransactions.length > historyVisibleCount && (
+                    <button
+                      type="button"
+                      className="btn btn-secondary"
+                      style={{ padding: "0.35rem 0.85rem", fontSize: "0.8rem" }}
+                      onClick={() => setHistoryVisibleCount((prev) => prev + 50)}
+                    >
+                      Load More (+50)
+                    </button>
+                  )}
+                </div>
+              )}
             </section>
           </div>
         </main>
@@ -8878,6 +9416,362 @@ export default function App() {
           </div>
         </div>
       )}
+
+      {/* ======================================================================================== */}
+      {/* PACKAGE B / FEATURE 3: READ-ONLY TRANSACTION DETAIL MODAL                                */}
+      {/* ======================================================================================== */}
+      {showHistoryDetailModal && selectedHistoryItem && (() => {
+        const item = selectedHistoryItem;
+        return (
+          <div className="modal-backdrop">
+            <div className="modal-card" style={{ maxWidth: "680px", maxHeight: "90vh", display: "flex", flexDirection: "column" }}>
+              <div className="modal-header">
+                <div style={{ display: "flex", alignItems: "center", gap: "0.75rem" }}>
+                  <span
+                    style={{
+                      padding: "0.25rem 0.6rem",
+                      borderRadius: "4px",
+                      fontSize: "0.75rem",
+                      fontWeight: 700,
+                      color:
+                        item.transactionType === "SALE"
+                          ? "#10b981"
+                          : item.transactionType === "PURCHASE"
+                          ? "#3b82f6"
+                          : item.transactionType === "EXPENSE"
+                          ? "#ec4899"
+                          : "#f59e0b",
+                      background: "rgba(255, 255, 255, 0.08)",
+                    }}
+                  >
+                    {item.transactionType.replace("_", " ")}
+                  </span>
+                  <div>
+                    <h3 className="modal-title" style={{ fontSize: "1.15rem" }}>
+                      {item.referenceNumber}
+                    </h3>
+                    <div className="header-subtitle" style={{ fontSize: "0.75rem", color: "var(--text-tertiary)" }}>
+                      Authoritative Ledger Record • Read-Only
+                    </div>
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  className="modal-close"
+                  onClick={() => setShowHistoryDetailModal(false)}
+                >
+                  &times;
+                </button>
+              </div>
+
+              <div className="modal-body" style={{ overflowY: "auto", flex: 1, padding: "1.25rem" }}>
+                {loadingHistoryDetail ? (
+                  <div style={{ textAlign: "center", padding: "3rem", color: "var(--text-secondary)" }}>
+                    Loading details...
+                  </div>
+                ) : item.transactionType === "SALE" ? (
+                  <div>
+                    {/* Sale Header Info */}
+                    <div style={{ display: "grid", gridTemplateColumns: "repeat(2, 1fr)", gap: "0.75rem", marginBottom: "1rem", fontSize: "0.85rem" }}>
+                      <div>
+                        <span style={{ color: "var(--text-tertiary)" }}>Sale #: </span>
+                        <strong style={{ fontFamily: "monospace" }}>{selectedSaleDetail?.saleNumber || item.referenceNumber}</strong>
+                      </div>
+                      <div>
+                        <span style={{ color: "var(--text-tertiary)" }}>Date &amp; Time: </span>
+                        <span>{new Date(selectedSaleDetail?.createdAt || item.createdAt).toLocaleString()}</span>
+                      </div>
+                      <div>
+                        <span style={{ color: "var(--text-tertiary)" }}>Customer: </span>
+                        <strong>{selectedSaleDetail?.customerName || item.counterpartyName || "Walk-in / Cash Customer"}</strong>
+                      </div>
+                      <div>
+                        <span style={{ color: "var(--text-tertiary)" }}>Cashier / User: </span>
+                        <strong>{selectedSaleDetail?.userName || item.userName}</strong>
+                      </div>
+                      <div>
+                        <span style={{ color: "var(--text-tertiary)" }}>Payment Method: </span>
+                        <span>{selectedSaleDetail?.paymentMethod || item.paymentMethod || "CASH"}</span>
+                      </div>
+                      <div>
+                        <span style={{ color: "var(--text-tertiary)" }}>Status: </span>
+                        <strong style={{ color: (selectedSaleDetail?.paymentStatus || item.paymentStatus) === "PAID" ? "#10b981" : "#ef4444" }}>
+                          {selectedSaleDetail?.paymentStatus || item.paymentStatus}
+                        </strong>
+                      </div>
+                    </div>
+
+                    {/* Items Table */}
+                    <div style={{ border: "1px solid var(--border-color)", borderRadius: "6px", overflow: "hidden", marginBottom: "1rem" }}>
+                      <table className="data-table" style={{ margin: 0 }}>
+                        <thead>
+                          <tr>
+                            <th>Item</th>
+                            <th style={{ textAlign: "right" }}>Qty</th>
+                            <th style={{ textAlign: "right" }}>Historical Price</th>
+                            <th style={{ textAlign: "right" }}>Total</th>
+                          </tr>
+                        </thead>
+                        <tbody>
+                          {selectedSaleDetail?.items && selectedSaleDetail.items.length > 0 ? (
+                            selectedSaleDetail.items.map((it) => (
+                              <tr key={it.id}>
+                                <td>
+                                  <div style={{ fontWeight: 600 }}>{it.productName}</div>
+                                  <div style={{ fontSize: "0.7rem", color: "var(--text-tertiary)" }}>Unit: {it.unit}</div>
+                                </td>
+                                <td style={{ textAlign: "right" }}>{(it.quantity / 1000).toFixed(it.unit === "kg" || it.unit === "ltr" ? 3 : 0)}</td>
+                                <td style={{ textAlign: "right" }}>₹{(it.unitPriceCents / 100).toFixed(2)}</td>
+                                <td style={{ textAlign: "right", fontWeight: 600 }}>₹{(it.totalCents / 100).toFixed(2)}</td>
+                              </tr>
+                            ))
+                          ) : (
+                            <tr>
+                              <td colSpan={4} style={{ textAlign: "center", color: "var(--text-secondary)", padding: "1rem" }}>
+                                No line item breakdown available
+                              </td>
+                            </tr>
+                          )}
+                        </tbody>
+                      </table>
+                    </div>
+
+                    {/* Financial Breakdown */}
+                    <div className="receipt-voucher-card" style={{ background: "rgba(15, 23, 42, 0.4)" }}>
+                      <div className="receipt-row">
+                        <span>Total Amount:</span>
+                        <strong style={{ fontSize: "1rem" }}>₹{(((selectedSaleDetail?.totalAmountCents ?? item.totalAmountCents)) / 100).toFixed(2)}</strong>
+                      </div>
+                      <div className="receipt-row">
+                        <span>Amount Paid:</span>
+                        <span style={{ color: "#10b981" }}>₹{(((selectedSaleDetail?.paidAmountCents ?? item.paidAmountCents ?? 0)) / 100).toFixed(2)}</span>
+                      </div>
+                      {(((selectedSaleDetail?.creditAmountCents ?? item.creditAmountCents ?? 0)) > 0) && (
+                        <div className="receipt-row">
+                          <span style={{ color: "#f87171" }}>Customer Credit / Due:</span>
+                          <strong style={{ color: "#ef4444" }}>₹{(((selectedSaleDetail?.creditAmountCents ?? item.creditAmountCents ?? 0)) / 100).toFixed(2)}</strong>
+                        </div>
+                      )}
+                    </div>
+                  </div>
+                ) : item.transactionType === "PURCHASE" ? (
+                  <div>
+                    {/* Purchase Header Info */}
+                    <div style={{ display: "grid", gridTemplateColumns: "repeat(2, 1fr)", gap: "0.75rem", marginBottom: "1rem", fontSize: "0.85rem" }}>
+                      <div>
+                        <span style={{ color: "var(--text-tertiary)" }}>Purchase #: </span>
+                        <strong style={{ fontFamily: "monospace" }}>{selectedPurchaseDetail?.purchaseNumber || item.referenceNumber}</strong>
+                      </div>
+                      <div>
+                        <span style={{ color: "var(--text-tertiary)" }}>Date &amp; Time: </span>
+                        <span>{new Date(selectedPurchaseDetail?.createdAt || item.createdAt).toLocaleString()}</span>
+                      </div>
+                      <div>
+                        <span style={{ color: "var(--text-tertiary)" }}>Supplier: </span>
+                        <strong>{selectedPurchaseDetail?.supplierName || item.counterpartyName || "Direct / Cash Purchase"}</strong>
+                      </div>
+                      <div>
+                        <span style={{ color: "var(--text-tertiary)" }}>Recorded By: </span>
+                        <strong>{selectedPurchaseDetail?.userName || item.userName}</strong>
+                      </div>
+                      <div>
+                        <span style={{ color: "var(--text-tertiary)" }}>Payment Method: </span>
+                        <span>{selectedPurchaseDetail?.paymentMethod || item.paymentMethod || "CASH"}</span>
+                      </div>
+                      <div>
+                        <span style={{ color: "var(--text-tertiary)" }}>Status: </span>
+                        <strong style={{ color: item.paymentStatus === "PAID" ? "#10b981" : "#ef4444" }}>
+                          {item.paymentStatus}
+                        </strong>
+                      </div>
+                    </div>
+
+                    {/* Items Table */}
+                    <div style={{ border: "1px solid var(--border-color)", borderRadius: "6px", overflow: "hidden", marginBottom: "1rem" }}>
+                      <table className="data-table" style={{ margin: 0 }}>
+                        <thead>
+                          <tr>
+                            <th>Item</th>
+                            <th style={{ textAlign: "right" }}>Qty</th>
+                            <th style={{ textAlign: "right" }}>Historical Cost</th>
+                            <th style={{ textAlign: "right" }}>Total</th>
+                          </tr>
+                        </thead>
+                        <tbody>
+                          {selectedPurchaseDetail?.items && selectedPurchaseDetail.items.length > 0 ? (
+                            selectedPurchaseDetail.items.map((it) => (
+                              <tr key={it.id}>
+                                <td>
+                                  <div style={{ fontWeight: 600 }}>{it.productName}</div>
+                                  <div style={{ fontSize: "0.7rem", color: "var(--text-tertiary)" }}>Unit: {it.unit}</div>
+                                </td>
+                                <td style={{ textAlign: "right" }}>{(it.quantity / 1000).toFixed(it.unit === "kg" || it.unit === "ltr" ? 3 : 0)}</td>
+                                <td style={{ textAlign: "right" }}>₹{(it.unitCostCents / 100).toFixed(2)}</td>
+                                <td style={{ textAlign: "right", fontWeight: 600 }}>₹{(it.totalCents / 100).toFixed(2)}</td>
+                              </tr>
+                            ))
+                          ) : (
+                            <tr>
+                              <td colSpan={4} style={{ textAlign: "center", color: "var(--text-secondary)", padding: "1rem" }}>
+                                No line item breakdown available
+                              </td>
+                            </tr>
+                          )}
+                        </tbody>
+                      </table>
+                    </div>
+
+                    {/* Financial Breakdown */}
+                    <div className="receipt-voucher-card" style={{ background: "rgba(15, 23, 42, 0.4)" }}>
+                      <div className="receipt-row">
+                        <span>Total Invoice:</span>
+                        <strong style={{ fontSize: "1rem" }}>₹{(((selectedPurchaseDetail?.totalAmountCents ?? item.totalAmountCents)) / 100).toFixed(2)}</strong>
+                      </div>
+                      <div className="receipt-row">
+                        <span>Amount Paid:</span>
+                        <span style={{ color: "#10b981" }}>₹{(((selectedPurchaseDetail?.paidAmountCents ?? item.paidAmountCents ?? 0)) / 100).toFixed(2)}</span>
+                      </div>
+                      {(((selectedPurchaseDetail?.creditAmountCents ?? item.creditAmountCents ?? 0)) > 0) && (
+                        <div className="receipt-row">
+                          <span style={{ color: "#f87171" }}>Supplier Balance / Due:</span>
+                          <strong style={{ color: "#ef4444" }}>₹{(((selectedPurchaseDetail?.creditAmountCents ?? item.creditAmountCents ?? 0)) / 100).toFixed(2)}</strong>
+                        </div>
+                      )}
+                    </div>
+                  </div>
+                ) : item.transactionType === "EXPENSE" ? (
+                  <div className="receipt-voucher-card" style={{ background: "rgba(15, 23, 42, 0.5)", border: "1px solid rgba(236, 72, 153, 0.3)" }}>
+                    <div className="receipt-title" style={{ color: "#f472b6" }}>EXPENSE VOUCHER</div>
+                    <div className="receipt-sub">Authoritative Store Operating Overhead</div>
+                    <div className="divider-dashed" />
+
+                    <div className="receipt-row">
+                      <span>Expense Title:</span>
+                      <strong style={{ color: "#f1f5f9" }}>{item.entityName}</strong>
+                    </div>
+                    <div className="receipt-row">
+                      <span>Reference / ID:</span>
+                      <span style={{ fontFamily: "monospace" }}>#{item.id}</span>
+                    </div>
+                    <div className="receipt-row">
+                      <span>Date &amp; Time:</span>
+                      <span>{new Date(item.createdAt).toLocaleString()}</span>
+                    </div>
+                    <div className="receipt-row">
+                      <span>Recorded By:</span>
+                      <span>{item.userName}</span>
+                    </div>
+
+                    <div className="divider-dashed" />
+
+                    <div className="receipt-row receipt-total-row">
+                      <span>AMOUNT DISBURSED:</span>
+                      <span style={{ color: "#ec4899", fontSize: "1.2rem" }}>₹{(item.totalAmountCents / 100).toFixed(2)}</span>
+                    </div>
+                  </div>
+                ) : (
+                  /* CUSTOMER_RETURN or SUPPLIER_RETURN */
+                  <div>
+                    <div style={{ display: "grid", gridTemplateColumns: "repeat(2, 1fr)", gap: "0.75rem", marginBottom: "1rem", fontSize: "0.85rem" }}>
+                      <div>
+                        <span style={{ color: "var(--text-tertiary)" }}>Return #: </span>
+                        <strong style={{ fontFamily: "monospace" }}>{selectedHistoryReturnDetail?.returnNumber || item.referenceNumber}</strong>
+                      </div>
+                      <div>
+                        <span style={{ color: "var(--text-tertiary)" }}>Date &amp; Time: </span>
+                        <span>{new Date(selectedHistoryReturnDetail?.createdAt || item.createdAt).toLocaleString()}</span>
+                      </div>
+                      <div>
+                        <span style={{ color: "var(--text-tertiary)" }}>Counterparty: </span>
+                        <strong>
+                          {selectedHistoryReturnDetail?.customerName ||
+                            selectedHistoryReturnDetail?.supplierName ||
+                            item.counterpartyName ||
+                            "—"}
+                        </strong>
+                      </div>
+                      <div>
+                        <span style={{ color: "var(--text-tertiary)" }}>Authorized By: </span>
+                        <strong>{selectedHistoryReturnDetail?.adminUserName || item.userName}</strong>
+                      </div>
+                      <div style={{ gridColumn: "span 2" }}>
+                        <span style={{ color: "var(--text-tertiary)" }}>Reason: </span>
+                        <em>{selectedHistoryReturnDetail?.reason || "Stock Reversal / Return"}</em>
+                      </div>
+                    </div>
+
+                    {/* Return Items Table */}
+                    <div style={{ border: "1px solid var(--border-color)", borderRadius: "6px", overflow: "hidden", marginBottom: "1rem" }}>
+                      <table className="data-table" style={{ margin: 0 }}>
+                        <thead>
+                          <tr>
+                            <th>Item</th>
+                            <th style={{ textAlign: "right" }}>Qty</th>
+                            <th style={{ textAlign: "right" }}>Price / Unit</th>
+                            <th style={{ textAlign: "right" }}>Total</th>
+                          </tr>
+                        </thead>
+                        <tbody>
+                          {selectedHistoryReturnDetail?.items && selectedHistoryReturnDetail.items.length > 0 ? (
+                            selectedHistoryReturnDetail.items.map((it, idx) => (
+                              <tr key={idx}>
+                                <td>
+                                  <div style={{ fontWeight: 600 }}>{it.productName}</div>
+                                  <div style={{ fontSize: "0.7rem", color: "var(--text-tertiary)" }}>Unit: {it.unit}</div>
+                                </td>
+                                <td style={{ textAlign: "right" }}>{(it.quantity / 1000).toFixed(it.unit === "kg" || it.unit === "ltr" ? 3 : 0)}</td>
+                                <td style={{ textAlign: "right" }}>₹{(it.unitPriceCents / 100).toFixed(2)}</td>
+                                <td style={{ textAlign: "right", fontWeight: 600 }}>₹{(it.totalCents / 100).toFixed(2)}</td>
+                              </tr>
+                            ))
+                          ) : (
+                            <tr>
+                              <td colSpan={4} style={{ textAlign: "center", color: "var(--text-secondary)", padding: "1rem" }}>
+                                No item details available
+                              </td>
+                            </tr>
+                          )}
+                        </tbody>
+                      </table>
+                    </div>
+
+                    <div className="receipt-voucher-card" style={{ background: "rgba(15, 23, 42, 0.4)" }}>
+                      <div className="receipt-row receipt-total-row">
+                        <span>TOTAL RETURN AMOUNT:</span>
+                        <strong style={{ color: "#f59e0b", fontSize: "1.1rem" }}>
+                          ₹{(((selectedHistoryReturnDetail?.totalAmountCents ?? item.totalAmountCents)) / 100).toFixed(2)}
+                        </strong>
+                      </div>
+                    </div>
+                  </div>
+                )}
+              </div>
+
+              <div className="modal-footer" style={{ borderTop: "1px solid var(--border-color)", padding: "1rem 1.25rem", display: "flex", justifyContent: "space-between", alignItems: "center" }}>
+                <div style={{ fontSize: "0.72rem", color: "var(--text-tertiary)" }}>
+                  Read-Only Audit Record • No modifications permitted
+                </div>
+                <div style={{ display: "flex", gap: "0.6rem" }}>
+                  <button
+                    type="button"
+                    className="btn btn-secondary"
+                    onClick={() => window.print()}
+                  >
+                    Print
+                  </button>
+                  <button
+                    type="button"
+                    className="btn btn-primary"
+                    onClick={() => setShowHistoryDetailModal(false)}
+                  >
+                    Close
+                  </button>
+                </div>
+              </div>
+            </div>
+          </div>
+        );
+      })()}
 
       {/* ======================================================================================== */}
       {/* 9. MODALS: CREATE / EDIT CUSTOMER ORDER */}

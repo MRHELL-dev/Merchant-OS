@@ -1068,6 +1068,104 @@ pub struct ExpenseReceipt {
     pub created_at: String,
 }
 
+// --- PACKAGE B / FEATURE 3: Unified Sales & Purchase History Contracts ---
+
+#[derive(Serialize, Deserialize, Clone, Debug)]
+#[serde(rename_all = "camelCase")]
+pub struct UnifiedTransactionItem {
+    pub id: String,
+    pub transaction_type: String,
+    pub reference_number: String,
+    pub entity_name: String,
+    pub counterparty_name: Option<String>,
+    pub total_amount_cents: i64,
+    pub paid_amount_cents: Option<i64>,
+    pub credit_amount_cents: Option<i64>,
+    pub payment_status: Option<String>,
+    pub payment_method: Option<String>,
+    pub user_id: String,
+    pub user_name: Option<String>,
+    pub transaction_date: String,
+    pub created_at: String,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug)]
+#[serde(rename_all = "camelCase")]
+pub struct UnifiedHistorySummary {
+    pub transactions: Vec<UnifiedTransactionItem>,
+    pub total_sales_cents: i64,
+    pub total_purchases_cents: i64,
+    pub total_expenses_cents: i64,
+    pub total_returns_cents: i64,
+    pub net_cashflow_cents: i64,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug)]
+#[serde(rename_all = "camelCase")]
+pub struct SaleItemDetail {
+    pub id: String,
+    pub product_id: String,
+    pub product_name: String,
+    pub product_type: String,
+    pub unit: String,
+    pub quantity: i64,
+    pub unit_price_cents: i64,
+    pub cost_price_cents: i64,
+    pub total_cents: i64,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug)]
+#[serde(rename_all = "camelCase")]
+pub struct SaleDetail {
+    pub id: String,
+    pub sale_number: String,
+    pub customer_id: Option<String>,
+    pub customer_name: Option<String>,
+    pub customer_phone: Option<String>,
+    pub total_amount_cents: i64,
+    pub paid_amount_cents: i64,
+    pub credit_amount_cents: i64,
+    pub payment_status: String,
+    pub payment_method: Option<String>,
+    pub user_id: String,
+    pub user_name: Option<String>,
+    pub sale_date: String,
+    pub created_at: String,
+    pub items: Vec<SaleItemDetail>,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug)]
+#[serde(rename_all = "camelCase")]
+pub struct PurchaseItemDetail {
+    pub id: String,
+    pub product_id: String,
+    pub product_name: String,
+    pub product_type: String,
+    pub unit: String,
+    pub quantity: i64,
+    pub unit_cost_cents: i64,
+    pub total_cents: i64,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug)]
+#[serde(rename_all = "camelCase")]
+pub struct PurchaseDetail {
+    pub id: String,
+    pub purchase_number: String,
+    pub supplier_id: String,
+    pub supplier_name: String,
+    pub supplier_phone: Option<String>,
+    pub total_amount_cents: i64,
+    pub paid_amount_cents: i64,
+    pub credit_amount_cents: i64,
+    pub payment_method: Option<String>,
+    pub user_id: String,
+    pub user_name: Option<String>,
+    pub purchase_date: String,
+    pub created_at: String,
+    pub items: Vec<PurchaseItemDetail>,
+}
+
 // --- BUILD 09: Customer Orders Contracts ---
 
 #[derive(Serialize, Deserialize, Clone, Debug)]
@@ -3713,6 +3811,406 @@ pub fn confirm_expense(
 }
 
 // ================================================================================================
+// PACKAGE B / FEATURE 3: UNIFIED SALES & PURCHASE HISTORY COMMANDS
+// ================================================================================================
+
+pub fn get_unified_transactions_inner(
+    db: &DatabaseManager,
+    session: &AuthSession,
+) -> Result<UnifiedHistorySummary, String> {
+    let identity = session.get_identity()?;
+
+    db.with_connection(|conn| {
+        AuthorizationService::authorize(conn, &identity, PermissionKey::TransactionHistory.as_str())?;
+
+        // 1. Calculate authoritative totals
+        let total_sales_cents: i64 = conn
+            .query_row("SELECT COALESCE(SUM(total_amount_cents), 0) FROM sales", [], |r| r.get(0))
+            .unwrap_or(0);
+
+        let total_purchases_cents: i64 = conn
+            .query_row("SELECT COALESCE(SUM(total_amount_cents), 0) FROM purchases", [], |r| r.get(0))
+            .unwrap_or(0);
+
+        let total_expenses_cents: i64 = conn
+            .query_row("SELECT COALESCE(SUM(amount_cents), 0) FROM expenses", [], |r| r.get(0))
+            .unwrap_or(0);
+
+        let total_returns_cents: i64 = conn
+            .query_row("SELECT COALESCE(SUM(total_amount_cents), 0) FROM returns", [], |r| r.get(0))
+            .unwrap_or(0);
+
+        let paid_sales_cents: i64 = conn
+            .query_row("SELECT COALESCE(SUM(paid_amount_cents), 0) FROM sales", [], |r| r.get(0))
+            .unwrap_or(0);
+
+        let paid_purchases_cents: i64 = conn
+            .query_row("SELECT COALESCE(SUM(paid_amount_cents), 0) FROM purchases", [], |r| r.get(0))
+            .unwrap_or(0);
+
+        let customer_refunds_cents: i64 = conn
+            .query_row(
+                "SELECT COALESCE(SUM(amount_cents), 0) FROM payments WHERE payment_type = 'CUSTOMER_RETURN_REFUND'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap_or(0);
+
+        let net_cashflow_cents = paid_sales_cents - paid_purchases_cents - total_expenses_cents - customer_refunds_cents;
+
+        // 2. Query combined chronological transactions
+        let mut stmt = conn.prepare(
+            "SELECT id, txn_type, ref_no, entity_name, counterparty_name,
+                    total_amount_cents, paid_amount_cents, credit_amount_cents,
+                    payment_status, payment_method, user_id, user_name,
+                    transaction_date, created_at
+             FROM (
+                 SELECT s.id, 'SALE' AS txn_type, s.sale_number AS ref_no, 'Sale #' || s.sale_number AS entity_name,
+                        c.name AS counterparty_name, s.total_amount_cents, s.paid_amount_cents, s.credit_amount_cents,
+                        s.payment_status,
+                        (SELECT p.payment_method FROM payments p WHERE p.related_entity_type = 'SALE' AND p.related_entity_id = s.id LIMIT 1) AS payment_method,
+                        s.user_id, u.username AS user_name, s.sale_date AS transaction_date, s.created_at
+                 FROM sales s
+                 LEFT JOIN customers c ON s.customer_id = c.id
+                 LEFT JOIN users u ON s.user_id = u.id
+
+                 UNION ALL
+
+                 SELECT p.id, 'PURCHASE' AS txn_type, p.purchase_number AS ref_no, 'Purchase #' || p.purchase_number AS entity_name,
+                         s.name AS counterparty_name, p.total_amount_cents, p.paid_amount_cents, p.credit_amount_cents,
+                         CASE
+                            WHEN p.credit_amount_cents = 0 THEN 'PAID'
+                            WHEN p.paid_amount_cents = 0 THEN 'UNPAID'
+                            ELSE 'PARTIAL'
+                        END AS payment_status,
+                        p.payment_method,
+                        p.user_id, u.username AS user_name, p.purchase_date AS transaction_date, p.created_at
+                 FROM purchases p
+                 LEFT JOIN suppliers s ON p.supplier_id = s.id
+                 LEFT JOIN users u ON p.user_id = u.id
+
+                 UNION ALL
+
+                 SELECT e.id, 'EXPENSE' AS txn_type, e.id AS ref_no, e.expense_name AS entity_name,
+                        e.category AS counterparty_name, e.amount_cents AS total_amount_cents, e.amount_cents AS paid_amount_cents, 0 AS credit_amount_cents,
+                        'PAID' AS payment_status,
+                        'CASH' AS payment_method,
+                        e.user_id, u.username AS user_name, e.expense_date AS transaction_date, e.created_at
+                 FROM expenses e
+                 LEFT JOIN users u ON e.user_id = u.id
+
+                 UNION ALL
+
+                 SELECT r.id, r.return_type AS txn_type, r.return_number AS ref_no,
+                        CASE
+                            WHEN r.return_type = 'CUSTOMER_RETURN' THEN 'Customer Return #' || r.return_number
+                            ELSE 'Supplier Return #' || r.return_number
+                        END AS entity_name,
+                        COALESCE(c.name, s.name) AS counterparty_name,
+                        r.total_amount_cents, r.total_amount_cents AS paid_amount_cents, 0 AS credit_amount_cents,
+                        'COMPLETED' AS payment_status,
+                        NULL AS payment_method,
+                        r.admin_user_id AS user_id, u.username AS user_name, r.created_at AS transaction_date, r.created_at
+                 FROM returns r
+                 LEFT JOIN customers c ON r.customer_id = c.id
+                 LEFT JOIN suppliers s ON r.supplier_id = s.id
+                 LEFT JOIN users u ON r.admin_user_id = u.id
+             )
+             ORDER BY created_at DESC, id DESC",
+        )?;
+
+        let transactions = stmt
+            .query_map([], |row| {
+                Ok(UnifiedTransactionItem {
+                    id: row.get(0)?,
+                    transaction_type: row.get(1)?,
+                    reference_number: row.get(2)?,
+                    entity_name: row.get(3)?,
+                    counterparty_name: row.get(4)?,
+                    total_amount_cents: row.get(5)?,
+                    paid_amount_cents: row.get(6)?,
+                    credit_amount_cents: row.get(7)?,
+                    payment_status: row.get(8)?,
+                    payment_method: row.get(9)?,
+                    user_id: row.get(10)?,
+                    user_name: row.get(11)?,
+                    transaction_date: row.get(12)?,
+                    created_at: row.get(13)?,
+                })
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+
+        Ok(UnifiedHistorySummary {
+            transactions,
+            total_sales_cents,
+            total_purchases_cents,
+            total_expenses_cents,
+            total_returns_cents,
+            net_cashflow_cents,
+        })
+    })
+    .map_err(|e| e.to_string())
+}
+
+pub fn get_sale_detail_inner(
+    db: &DatabaseManager,
+    session: &AuthSession,
+    sale_id: String,
+) -> Result<SaleDetail, String> {
+    let identity = session.get_identity()?;
+    db.with_connection(|conn| {
+        AuthorizationService::authorize(conn, &identity, PermissionKey::TransactionHistory.as_str())?;
+
+        let (
+            id,
+            sale_number,
+            customer_id,
+            customer_name,
+            customer_phone,
+            total_amount_cents,
+            paid_amount_cents,
+            credit_amount_cents,
+            payment_status,
+            user_id,
+            user_name,
+            sale_date,
+            created_at,
+        ): (
+            String,
+            String,
+            Option<String>,
+            Option<String>,
+            Option<String>,
+            i64,
+            i64,
+            i64,
+            String,
+            String,
+            Option<String>,
+            String,
+            String,
+        ) = conn
+            .query_row(
+                "SELECT s.id, s.sale_number, s.customer_id, c.name, c.phone,
+                        s.total_amount_cents, s.paid_amount_cents, s.credit_amount_cents,
+                        s.payment_status, s.user_id, u.username, s.sale_date, s.created_at
+                 FROM sales s
+                 LEFT JOIN customers c ON s.customer_id = c.id
+                 LEFT JOIN users u ON s.user_id = u.id
+                 WHERE s.id = ?1",
+                params![sale_id],
+                |r| {
+                    Ok((
+                        r.get(0)?,
+                        r.get(1)?,
+                        r.get(2)?,
+                        r.get(3)?,
+                        r.get(4)?,
+                        r.get(5)?,
+                        r.get(6)?,
+                        r.get(7)?,
+                        r.get(8)?,
+                        r.get(9)?,
+                        r.get(10)?,
+                        r.get(11)?,
+                        r.get(12)?,
+                    ))
+                },
+            )
+            .map_err(|_| EngineError::EntityNotFound(format!("Sale {}", sale_id)))?;
+
+        let payment_method: Option<String> = conn
+            .query_row(
+                "SELECT payment_method FROM payments WHERE related_entity_type = 'SALE' AND related_entity_id = ?1 LIMIT 1",
+                params![sale_id],
+                |r| r.get(0),
+            )
+            .ok();
+
+        let mut item_stmt = conn.prepare(
+            "SELECT si.id, si.product_id, p.name, p.product_type, p.unit,
+                    si.quantity, si.unit_price_cents, si.cost_price_cents, si.total_cents
+             FROM sale_items si
+             JOIN products p ON si.product_id = p.id
+             WHERE si.sale_id = ?1
+             ORDER BY si.id ASC",
+        )?;
+
+        let items = item_stmt
+            .query_map(params![sale_id], |r| {
+                Ok(SaleItemDetail {
+                    id: r.get(0)?,
+                    product_id: r.get(1)?,
+                    product_name: r.get(2)?,
+                    product_type: r.get(3)?,
+                    unit: r.get(4)?,
+                    quantity: r.get(5)?,
+                    unit_price_cents: r.get(6)?,
+                    cost_price_cents: r.get(7)?,
+                    total_cents: r.get(8)?,
+                })
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+
+        Ok(SaleDetail {
+            id,
+            sale_number,
+            customer_id,
+            customer_name,
+            customer_phone,
+            total_amount_cents,
+            paid_amount_cents,
+            credit_amount_cents,
+            payment_status,
+            payment_method,
+            user_id,
+            user_name,
+            sale_date,
+            created_at,
+            items,
+        })
+    })
+    .map_err(|e| e.to_string())
+}
+
+pub fn get_purchase_detail_inner(
+    db: &DatabaseManager,
+    session: &AuthSession,
+    purchase_id: String,
+) -> Result<PurchaseDetail, String> {
+    let identity = session.get_identity()?;
+    db.with_connection(|conn| {
+        AuthorizationService::authorize(conn, &identity, PermissionKey::TransactionHistory.as_str())?;
+
+        let (
+            id,
+            purchase_number,
+            supplier_id,
+            supplier_name,
+            supplier_phone,
+            total_amount_cents,
+            paid_amount_cents,
+            credit_amount_cents,
+            payment_method,
+            user_id,
+            user_name,
+            purchase_date,
+            created_at,
+        ): (
+            String,
+            String,
+            String,
+            String,
+            Option<String>,
+            i64,
+            i64,
+            i64,
+            Option<String>,
+            String,
+            Option<String>,
+            String,
+            String,
+        ) = conn
+            .query_row(
+                "SELECT p.id, p.purchase_number, p.supplier_id, s.name, s.phone,
+                        p.total_amount_cents, p.paid_amount_cents, p.credit_amount_cents,
+                        p.payment_method, p.user_id, u.username, p.purchase_date, p.created_at
+                 FROM purchases p
+                 JOIN suppliers s ON p.supplier_id = s.id
+                 LEFT JOIN users u ON p.user_id = u.id
+                 WHERE p.id = ?1",
+                params![purchase_id],
+                |r| {
+                    Ok((
+                        r.get(0)?,
+                        r.get(1)?,
+                        r.get(2)?,
+                        r.get(3)?,
+                        r.get(4)?,
+                        r.get(5)?,
+                        r.get(6)?,
+                        r.get(7)?,
+                        r.get(8)?,
+                        r.get(9)?,
+                        r.get(10)?,
+                        r.get(11)?,
+                        r.get(12)?,
+                    ))
+                },
+            )
+            .map_err(|_| EngineError::EntityNotFound(format!("Purchase {}", purchase_id)))?;
+
+        let mut item_stmt = conn.prepare(
+            "SELECT pi.id, pi.product_id, p.name, p.product_type, p.unit,
+                    pi.quantity, pi.unit_cost_cents, pi.total_cents
+             FROM purchase_items pi
+             JOIN products p ON pi.product_id = p.id
+             WHERE pi.purchase_id = ?1
+             ORDER BY pi.id ASC",
+        )?;
+
+        let items = item_stmt
+            .query_map(params![purchase_id], |r| {
+                Ok(PurchaseItemDetail {
+                    id: r.get(0)?,
+                    product_id: r.get(1)?,
+                    product_name: r.get(2)?,
+                    product_type: r.get(3)?,
+                    unit: r.get(4)?,
+                    quantity: r.get(5)?,
+                    unit_cost_cents: r.get(6)?,
+                    total_cents: r.get(7)?,
+                })
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+
+        Ok(PurchaseDetail {
+            id,
+            purchase_number,
+            supplier_id,
+            supplier_name,
+            supplier_phone,
+            total_amount_cents,
+            paid_amount_cents,
+            credit_amount_cents,
+            payment_method,
+            user_id,
+            user_name,
+            purchase_date,
+            created_at,
+            items,
+        })
+    })
+    .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub fn get_unified_transactions(
+    db: tauri::State<DatabaseManager>,
+    session: tauri::State<AuthSession>,
+) -> Result<UnifiedHistorySummary, String> {
+    get_unified_transactions_inner(&db, &session)
+}
+
+#[tauri::command]
+pub fn get_sale_detail(
+    db: tauri::State<DatabaseManager>,
+    session: tauri::State<AuthSession>,
+    sale_id: String,
+) -> Result<SaleDetail, String> {
+    get_sale_detail_inner(&db, &session, sale_id)
+}
+
+#[tauri::command]
+pub fn get_purchase_detail(
+    db: tauri::State<DatabaseManager>,
+    session: tauri::State<AuthSession>,
+    purchase_id: String,
+) -> Result<PurchaseDetail, String> {
+    get_purchase_detail_inner(&db, &session, purchase_id)
+}
+
+// ================================================================================================
 // BUILD 09: CUSTOMER ORDERS COMMANDS
 // ================================================================================================
 
@@ -4873,7 +5371,10 @@ pub fn get_return_detail_inner(
 ) -> Result<ReturnDetail, String> {
     let identity = session.get_identity()?;
     db.with_connection(|conn| {
-        AuthorizationService::authorize(conn, &identity, PermissionKey::Returns.as_str())?;
+        let auth_res = AuthorizationService::authorize(conn, &identity, PermissionKey::Returns.as_str());
+        if auth_res.is_err() {
+            AuthorizationService::authorize(conn, &identity, PermissionKey::TransactionHistory.as_str())?;
+        }
 
         let (
             id,

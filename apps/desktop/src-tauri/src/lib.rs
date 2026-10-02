@@ -177,6 +177,10 @@ pub fn run() {
             commands::get_expenses_summary,
             commands::prepare_expense,
             commands::confirm_expense,
+            // PACKAGE B / FEATURE 3 Unified Sales & Purchase History Commands
+            commands::get_unified_transactions,
+            commands::get_sale_detail,
+            commands::get_purchase_detail,
             // BUILD 09 Customer Orders Commands
             commands::get_customer_orders_form_data,
             commands::get_customer_orders_summary,

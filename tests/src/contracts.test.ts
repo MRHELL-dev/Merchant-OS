@@ -60,6 +60,13 @@ import type {
   PreparedExpenseQuote,
   ConfirmExpenseIpcInput,
   ExpenseReceipt,
+  UnifiedTransactionType,
+  UnifiedTransactionItem,
+  UnifiedHistorySummary,
+  SaleDetail,
+  SaleItemDetail,
+  PurchaseDetail,
+  PurchaseItemDetail,
 } from "@merchant-os/shared";
 import {
   systemMetadata,
@@ -1174,6 +1181,99 @@ test("Contract Verification: PACKAGE B / Feature 2 Expenses IPC contracts and in
   };
   assert.equal(receipt.expenseId, "exp_test_001");
   assert.equal(receipt.amountCents, 450000);
+});
+
+test("Contract Verification: PACKAGE B / Feature 3 Unified Sales & Purchase History IPC contracts", () => {
+  const sampleTxnType: UnifiedTransactionType = "SALE";
+  const sampleItem: UnifiedTransactionItem = {
+    id: "sal_001",
+    transactionType: sampleTxnType,
+    referenceNumber: "SO-1001",
+    entityName: "Sale #SO-1001",
+    counterpartyName: "Walk-in Customer",
+    totalAmountCents: 125000,
+    paidAmountCents: 125000,
+    creditAmountCents: 0,
+    paymentStatus: "PAID",
+    paymentMethod: "CASH",
+    userId: "usr_admin",
+    userName: "admin",
+    transactionDate: "2026-10-01",
+    createdAt: "2026-10-01T12:00:00Z",
+  };
+  assert.equal(sampleItem.transactionType, "SALE");
+  assert.equal(sampleItem.totalAmountCents, 125000);
+
+  const summary: UnifiedHistorySummary = {
+    transactions: [sampleItem],
+    totalSalesCents: 125000,
+    totalPurchasesCents: 80000,
+    totalExpensesCents: 15000,
+    totalReturnsCents: 0,
+    netCashflowCents: 30000,
+  };
+  assert.equal(summary.transactions.length, 1);
+  assert.equal(summary.netCashflowCents, 30000);
+
+  const saleItem: SaleItemDetail = {
+    id: "si_001",
+    productId: "prod_001",
+    productName: "Basmati Rice 1kg",
+    productType: "PACKAGED",
+    unit: "PIECE",
+    quantity: 1000,
+    unitPriceCents: 125000,
+    costPriceCents: 90000,
+    totalCents: 125000,
+  };
+  const saleDetail: SaleDetail = {
+    id: "sal_001",
+    saleNumber: "SO-1001",
+    customerId: null,
+    customerName: "Walk-in Customer",
+    customerPhone: null,
+    totalAmountCents: 125000,
+    paidAmountCents: 125000,
+    creditAmountCents: 0,
+    paymentStatus: "PAID",
+    paymentMethod: "CASH",
+    userId: "usr_admin",
+    userName: "admin",
+    saleDate: "2026-10-01",
+    createdAt: "2026-10-01T12:00:00Z",
+    items: [saleItem],
+  };
+  assert.equal(saleDetail.items.length, 1);
+  assert.equal(saleDetail.items[0]?.unitPriceCents, 125000);
+
+  const purchaseItem: PurchaseItemDetail = {
+    id: "pi_001",
+    productId: "prod_001",
+    productName: "Basmati Rice 1kg",
+    productType: "PACKAGED",
+    unit: "PIECE",
+    quantity: 10000,
+    unitCostCents: 90000,
+    totalCents: 900000,
+  };
+  const purchaseDetail: PurchaseDetail = {
+    id: "pur_001",
+    purchaseNumber: "PO-1001",
+    supplierId: "supp_001",
+    supplierName: "Wholesale Mart",
+    supplierPhone: "9876543210",
+    totalAmountCents: 900000,
+    paidAmountCents: 900000,
+    creditAmountCents: 0,
+    paymentMethod: "BANK_TRANSFER",
+    userId: "usr_admin",
+    userName: "admin",
+    purchaseDate: "2026-10-01",
+    createdAt: "2026-10-01T10:00:00Z",
+    items: [purchaseItem],
+  };
+  assert.equal(purchaseDetail.items.length, 1);
+  assert.equal(purchaseDetail.items[0]?.unitCostCents, 90000);
 });
 
 
