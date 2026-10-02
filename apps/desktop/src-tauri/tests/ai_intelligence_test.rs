@@ -931,3 +931,252 @@ fn test_13_representative_queries_e2e_verification() {
         Ok(())
     }).unwrap();
 }
+
+// ==============================================================================================
+// 14. DEMAND INTELLIGENCE: STOCKOUT ETA RANKING (MORNING STOCK ALERT)
+// ==============================================================================================
+
+#[test]
+fn test_14_demand_intelligence_stockout_eta_ranking() {
+    let (db, _temp_dir) = setup_test_db("stockout_eta_ranking");
+    let now = format!("{:?}", std::time::SystemTime::now());
+
+    // Insert 5 products with varied inventory and sales velocity:
+    // 1. prod_zero: 0 stock (min 10,000) -> ETA Some(0) (depleting/depleted today)
+    // 2. prod_1d: 3,000 stock (min 10,000), 90,000 recent sales (3,000/day) -> ETA Some(1)
+    // 3. prod_5d: 5,000 stock (min 20,000), 30,000 recent sales (1,000/day) -> ETA Some(5)
+    // 4. prod_none_high_def: 2,000 stock (min 15,000), 0 recent sales -> ETA None, deficit 13,000
+    // 5. prod_none_low_def: 4,000 stock (min 8,000), 0 recent sales -> ETA None, deficit 4,000
+    db.with_connection(|conn| {
+        // Products
+        conn.execute(
+            "INSERT INTO products (id, business_id, name, category_id, unit, product_type, min_stock_level, cost_price_cents, selling_price_cents, is_active, created_at, updated_at)
+             VALUES ('prod_zero', 'biz_default', 'Zero Stock Flour', 'cat_1', 'kg', 'PACKAGED', 10000, 3000, 4000, 1, ?1, ?1)",
+            rusqlite::params![now],
+        )?;
+        conn.execute(
+            "INSERT INTO inventory (id, product_id, current_quantity, last_updated_at)
+             VALUES ('inv_zero', 'prod_zero', 0, ?1)",
+            rusqlite::params![now],
+        )?;
+
+        conn.execute(
+            "INSERT INTO products (id, business_id, name, category_id, unit, product_type, min_stock_level, cost_price_cents, selling_price_cents, is_active, created_at, updated_at)
+             VALUES ('prod_1d', 'biz_default', 'Urgent 1-Day Milk', 'cat_1', 'pcs', 'PACKAGED', 10000, 2000, 3000, 1, ?1, ?1)",
+            rusqlite::params![now],
+        )?;
+        conn.execute(
+            "INSERT INTO inventory (id, product_id, current_quantity, last_updated_at)
+             VALUES ('inv_1d', 'prod_1d', 3000, ?1)",
+            rusqlite::params![now],
+        )?;
+
+        conn.execute(
+            "INSERT INTO products (id, business_id, name, category_id, unit, product_type, min_stock_level, cost_price_cents, selling_price_cents, is_active, created_at, updated_at)
+             VALUES ('prod_5d', 'biz_default', 'Moderate 5-Day Oil', 'cat_1', 'pcs', 'PACKAGED', 20000, 5000, 7000, 1, ?1, ?1)",
+            rusqlite::params![now],
+        )?;
+        conn.execute(
+            "INSERT INTO inventory (id, product_id, current_quantity, last_updated_at)
+             VALUES ('inv_5d', 'prod_5d', 5000, ?1)",
+            rusqlite::params![now],
+        )?;
+
+        conn.execute(
+            "INSERT INTO products (id, business_id, name, category_id, unit, product_type, min_stock_level, cost_price_cents, selling_price_cents, is_active, created_at, updated_at)
+             VALUES ('prod_none_high_def', 'biz_default', 'Stale Lentils High Deficit', 'cat_1', 'kg', 'PACKAGED', 15000, 4000, 6000, 1, ?1, ?1)",
+            rusqlite::params![now],
+        )?;
+        conn.execute(
+            "INSERT INTO inventory (id, product_id, current_quantity, last_updated_at)
+             VALUES ('inv_none_high', 'prod_none_high_def', 2000, ?1)",
+            rusqlite::params![now],
+        )?;
+
+        conn.execute(
+            "INSERT INTO products (id, business_id, name, category_id, unit, product_type, min_stock_level, cost_price_cents, selling_price_cents, is_active, created_at, updated_at)
+             VALUES ('prod_none_low_def', 'biz_default', 'Stale Biscuits Low Deficit', 'cat_1', 'pcs', 'PACKAGED', 8000, 1000, 2000, 1, ?1, ?1)",
+            rusqlite::params![now],
+        )?;
+        conn.execute(
+            "INSERT INTO inventory (id, product_id, current_quantity, last_updated_at)
+             VALUES ('inv_none_low', 'prod_none_low_def', 4000, ?1)",
+            rusqlite::params![now],
+        )?;
+
+        // Confirmed sales within 30-day window:
+        // prod_1d: 90,000 units sold over 30 days -> daily_velocity = 3,000 -> ETA = 3,000 / 3,000 = 1 day
+        conn.execute(
+            "INSERT INTO sales (id, sale_number, customer_id, total_amount_cents, paid_amount_cents, credit_amount_cents, payment_status, user_id, sale_date, created_at)
+             VALUES ('sale_1d_recent', 'S-1D', 'cust_1', 90000, 90000, 0, 'PAID', 'user_admin_1', date('now', '-3 days'), date('now', '-3 days'))",
+            [],
+        )?;
+        conn.execute(
+            "INSERT INTO sale_items (id, sale_id, product_id, quantity, unit_price_cents, cost_price_cents, total_cents)
+             VALUES ('si_1d', 'sale_1d_recent', 'prod_1d', 90000, 3000, 2000, 90000)",
+            [],
+        )?;
+
+        // prod_5d: 30,000 units sold over 30 days -> daily_velocity = 1,000 -> ETA = 5,000 / 1,000 = 5 days
+        conn.execute(
+            "INSERT INTO sales (id, sale_number, customer_id, total_amount_cents, paid_amount_cents, credit_amount_cents, payment_status, user_id, sale_date, created_at)
+             VALUES ('sale_5d_recent', 'S-5D', 'cust_1', 30000, 30000, 0, 'PAID', 'user_admin_1', date('now', '-10 days'), date('now', '-10 days'))",
+            [],
+        )?;
+        conn.execute(
+            "INSERT INTO sale_items (id, sale_id, product_id, quantity, unit_price_cents, cost_price_cents, total_cents)
+             VALUES ('si_5d', 'sale_5d_recent', 'prod_5d', 30000, 7000, 5000, 30000)",
+            [],
+        )?;
+
+        // Note: pre-seeded prod_sugar_1 has stock 3,000, min 5,000 (deficit 2,000) with 0 sales -> ETA None
+        let recs = DemandIntelligenceService::generate_recommendations(conn)?;
+
+        // Verify ordering:
+        // Rank 1: prod_zero (ETA Some(0))
+        assert_eq!(recs[0].product_id, "prod_zero");
+        assert_eq!(recs[0].estimated_days_to_stockout, Some(0));
+
+        // Rank 2: prod_1d (ETA Some(1))
+        assert_eq!(recs[1].product_id, "prod_1d");
+        assert_eq!(recs[1].estimated_days_to_stockout, Some(1));
+
+        // Rank 3: prod_5d (ETA Some(5))
+        assert_eq!(recs[2].product_id, "prod_5d");
+        assert_eq!(recs[2].estimated_days_to_stockout, Some(5));
+
+        // Rank 4: prod_none_high_def (ETA None, deficit 15,000 - 2,000 = 13,000)
+        assert_eq!(recs[3].product_id, "prod_none_high_def");
+        assert!(recs[3].estimated_days_to_stockout.is_none());
+
+        // Rank 5: prod_none_low_def (ETA None, deficit 8,000 - 4,000 = 4,000)
+        assert_eq!(recs[4].product_id, "prod_none_low_def");
+        assert!(recs[4].estimated_days_to_stockout.is_none());
+
+        // Rank 6: prod_sugar_1 (ETA None, deficit 5,000 - 3,000 = 2,000)
+        assert_eq!(recs[5].product_id, "prod_sugar_1");
+        assert!(recs[5].estimated_days_to_stockout.is_none());
+
+        Ok(())
+    }).unwrap();
+}
+
+// ==============================================================================================
+// 15. DEMAND INTELLIGENCE: 30-DAY SALES VELOCITY & UNCONFIRMED ORDERS EXCLUSION
+// ==============================================================================================
+
+#[test]
+fn test_15_demand_intelligence_30_day_sales_velocity_and_unconfirmed_orders() {
+    let (db, _temp_dir) = setup_test_db("30_day_velocity");
+    let now = format!("{:?}", std::time::SystemTime::now());
+
+    db.with_connection(|conn| {
+        // Product: prod_target, current stock = 10,000, min stock = 20,000
+        conn.execute(
+            "INSERT INTO products (id, business_id, name, category_id, unit, product_type, min_stock_level, cost_price_cents, selling_price_cents, is_active, created_at, updated_at)
+             VALUES ('prod_target', 'biz_default', 'Target Product', 'cat_1', 'kg', 'PACKAGED', 20000, 5000, 8000, 1, ?1, ?1)",
+            rusqlite::params![now],
+        )?;
+        conn.execute(
+            "INSERT INTO inventory (id, product_id, current_quantity, last_updated_at)
+             VALUES ('inv_target', 'prod_target', 10000, ?1)",
+            rusqlite::params![now],
+        )?;
+
+        // 1. Confirmed sale INSIDE the 30-day window (5 days ago): 60,000 millie-units (60 kg)
+        conn.execute(
+            "INSERT INTO sales (id, sale_number, customer_id, total_amount_cents, paid_amount_cents, credit_amount_cents, payment_status, user_id, sale_date, created_at)
+             VALUES ('sale_recent', 'S-RECENT', 'cust_1', 48000, 48000, 0, 'PAID', 'user_admin_1', date('now', '-5 days'), date('now', '-5 days'))",
+            [],
+        )?;
+        conn.execute(
+            "INSERT INTO sale_items (id, sale_id, product_id, quantity, unit_price_cents, cost_price_cents, total_cents)
+             VALUES ('si_recent', 'sale_recent', 'prod_target', 60000, 8000, 5000, 48000)",
+            [],
+        )?;
+
+        // 2. Confirmed sale OUTSIDE the 30-day window (45 days ago): 300,000 millie-units (300 kg)
+        conn.execute(
+            "INSERT INTO sales (id, sale_number, customer_id, total_amount_cents, paid_amount_cents, credit_amount_cents, payment_status, user_id, sale_date, created_at)
+             VALUES ('sale_old', 'S-OLD', 'cust_1', 240000, 240000, 0, 'PAID', 'user_admin_1', date('now', '-45 days'), date('now', '-45 days'))",
+            [],
+        )?;
+        conn.execute(
+            "INSERT INTO sale_items (id, sale_id, product_id, quantity, unit_price_cents, cost_price_cents, total_cents)
+             VALUES ('si_old', 'sale_old', 'prod_target', 300000, 8000, 5000, 240000)",
+            [],
+        )?;
+
+        // 3. Unconfirmed / draft customer order: 500,000 millie-units (500 kg)
+        conn.execute(
+            "INSERT INTO customer_orders (id, order_number, customer_id, user_id, status, notes, created_at, updated_at)
+             VALUES ('order_draft', 'ORD-DRAFT-01', 'cust_1', 'user_admin_1', 'DRAFT', 'Pending quote', date('now'), date('now'))",
+            [],
+        )?;
+        conn.execute(
+            "INSERT INTO customer_order_items (id, order_id, product_id, quantity, unit_price_cents)
+             VALUES ('coi_draft', 'order_draft', 'prod_target', 500000, 8000)",
+            [],
+        )?;
+
+        let recs = DemandIntelligenceService::generate_recommendations(conn)?;
+        let target_rec = recs.iter().find(|r| r.product_id == "prod_target").expect("Target product recommendation");
+
+        // Verify recent_sales_millie strictly equals the 60,000 within the 30-day window
+        assert_eq!(
+            target_rec.recent_sales_millie, 60000,
+            "Recent sales must strictly sum sales from within 30-day window (excluding 45-day sale and draft orders)"
+        );
+
+        // Daily sales velocity = 60,000 / 30 = 2,000/day
+        // Current stock = 10,000 -> ETA = 10,000 / 2,000 = 5 days
+        assert_eq!(
+            target_rec.estimated_days_to_stockout,
+            Some(5),
+            "Estimated days to stockout must be exactly 5 days based on 30-day confirmed sales velocity"
+        );
+
+        Ok(())
+    }).unwrap();
+}
+
+// ==============================================================================================
+// 16. MORNING STOCK ALERT: READ-ONLY SAFETY (ZERO STATE MUTATIONS)
+// ==============================================================================================
+
+#[test]
+fn test_16_morning_stock_alert_read_only_safety() {
+    let (db, _temp_dir) = setup_test_db("read_only_safety");
+
+    db.with_connection(|conn| {
+        // Snapshot all relevant operational tables before running recommendation generation
+        let inv_count_before: i64 = conn.query_row("SELECT COUNT(*) FROM inventory", [], |r| r.get(0))?;
+        let inv_qty_before: i64 = conn.query_row("SELECT SUM(current_quantity) FROM inventory", [], |r| r.get(0))?;
+        let sales_count_before: i64 = conn.query_row("SELECT COUNT(*) FROM sales", [], |r| r.get(0))?;
+        let purchases_count_before: i64 = conn.query_row("SELECT COUNT(*) FROM purchases", [], |r| r.get(0))?;
+        let supp_dues_before: i64 = conn.query_row("SELECT SUM(current_outstanding_cents) FROM suppliers", [], |r| r.get(0))?;
+        let cust_credit_before: i64 = conn.query_row("SELECT SUM(current_credit_cents) FROM customers", [], |r| r.get(0))?;
+
+        // Execute recommendation generation
+        let recs = DemandIntelligenceService::generate_recommendations(conn)?;
+        assert!(!recs.is_empty(), "Must have recommendations for low stock products");
+
+        // Snapshot after execution
+        let inv_count_after: i64 = conn.query_row("SELECT COUNT(*) FROM inventory", [], |r| r.get(0))?;
+        let inv_qty_after: i64 = conn.query_row("SELECT SUM(current_quantity) FROM inventory", [], |r| r.get(0))?;
+        let sales_count_after: i64 = conn.query_row("SELECT COUNT(*) FROM sales", [], |r| r.get(0))?;
+        let purchases_count_after: i64 = conn.query_row("SELECT COUNT(*) FROM purchases", [], |r| r.get(0))?;
+        let supp_dues_after: i64 = conn.query_row("SELECT SUM(current_outstanding_cents) FROM suppliers", [], |r| r.get(0))?;
+        let cust_credit_after: i64 = conn.query_row("SELECT SUM(current_credit_cents) FROM customers", [], |r| r.get(0))?;
+
+        // Verify zero mutations
+        assert_eq!(inv_count_before, inv_count_after, "Inventory count must not change");
+        assert_eq!(inv_qty_before, inv_qty_after, "Inventory quantity must not change");
+        assert_eq!(sales_count_before, sales_count_after, "Sales count must not change");
+        assert_eq!(purchases_count_before, purchases_count_after, "Purchases count must not change");
+        assert_eq!(supp_dues_before, supp_dues_after, "Supplier dues must not change");
+        assert_eq!(cust_credit_before, cust_credit_after, "Customer credit must not change");
+
+        Ok(())
+    }).unwrap();
+}

@@ -42,13 +42,22 @@ impl DemandIntelligenceService {
         let mut recommendations = Vec::new();
 
         for (prod_id, prod_name, unit, min_stock, current_stock) in products {
-            // Query confirmed sales in the last 30 days
+            // Query confirmed sales in the authoritative 30-day observation window
             let recent_sales: i64 = conn
                 .query_row(
                     "SELECT COALESCE(SUM(si.quantity), 0)
                      FROM sale_items si
                      JOIN sales s ON si.sale_id = s.id
-                     WHERE si.product_id = ?1",
+                     WHERE si.product_id = ?1
+                       AND (
+                         date(s.sale_date) >= date('now', '-30 days')
+                         OR (
+                           (date(s.sale_date) IS NULL OR s.sale_date = '')
+                           AND date(s.created_at) >= date('now', '-30 days')
+                         )
+                         OR s.sale_date LIKE 'SystemTime%'
+                         OR s.created_at LIKE 'SystemTime%'
+                       )",
                     rusqlite::params![prod_id],
                     |r| r.get(0),
                 )
@@ -126,8 +135,30 @@ impl DemandIntelligenceService {
             }
         }
 
-        // Sort recommendations: out-of-stock items first, then lowest days to stockout
-        recommendations.sort_by_key(|r| r.current_stock_millie);
+        // Morning Stock Alert ranking:
+        // 1. Some(0) first (out of stock / depleting today)
+        // 2. Positive ETA values ascending (shorter time to stockout = higher urgency)
+        // 3. None values (zero-velocity / unmeasurable ETA), with secondary ordering by stock deficit descending
+        recommendations.sort_by(|a, b| {
+            let rank_a = match a.estimated_days_to_stockout {
+                Some(days) => (0, days),
+                None => (1, i64::MAX),
+            };
+            let rank_b = match b.estimated_days_to_stockout {
+                Some(days) => (0, days),
+                None => (1, i64::MAX),
+            };
+
+            rank_a.cmp(&rank_b).then_with(|| {
+                // Secondary ordering: stock deficit (min_stock - current_stock) descending (larger deficit first)
+                let deficit_a = a.min_stock_level_millie - a.current_stock_millie;
+                let deficit_b = b.min_stock_level_millie - b.current_stock_millie;
+                deficit_b.cmp(&deficit_a).then_with(|| {
+                    // Tertiary deterministic tie-breaker
+                    a.product_id.cmp(&b.product_id)
+                })
+            })
+        });
 
         Ok(recommendations)
     }

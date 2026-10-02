@@ -735,3 +735,133 @@ fn test_12_dashboard_activity_timestamps_are_valid_iso8601_and_parseable() {
         );
     }
 }
+
+// ================================================================================================
+// FEATURE 2 TESTS: MORNING STOCK ALERT (TOP 5 CLAMPED & RANKED BY ETA)
+// ================================================================================================
+
+#[test]
+fn test_14_morning_stock_alert_top_5_clamped_and_ranked_by_eta() {
+    let (db, _dir) = setup_test_db();
+    let session = AuthSession::default();
+
+    create_initial_admin_inner(
+        &db,
+        &session,
+        CreateInitialAdminInput {
+            username: "stock_admin".to_string(),
+            password: "Password123!".to_string(),
+            confirm_password: "Password123!".to_string(),
+        },
+    )
+    .expect("Create admin");
+
+    let now = format!("{:?}", std::time::SystemTime::now());
+
+    db.with_connection(|conn| {
+        conn.execute(
+            "INSERT INTO businesses (id, name, phone, address, created_at, updated_at)
+             VALUES ('biz_default', 'Alert Store', '+919876543210', 'Market St', ?1, ?1)
+             ON CONFLICT(id) DO NOTHING",
+            rusqlite::params![now],
+        )?;
+
+        conn.execute(
+            "INSERT INTO categories (id, name, slug, created_at)
+             VALUES ('cat_1', 'Groceries', 'groceries', ?1)
+             ON CONFLICT(id) DO NOTHING",
+            rusqlite::params![now],
+        )?;
+
+        // Customer for sales
+        conn.execute(
+            "INSERT INTO customers (id, name, phone, address, current_credit_cents, is_active, created_at, updated_at)
+             VALUES ('cust_alert', 'Customer A', '+919811100001', 'Delhi', 0, 1, ?1, ?1)",
+            rusqlite::params![now],
+        )?;
+
+        // 7 Qualifying Urgent Products (more than 5):
+        // 1. prod_p0: stock 0, min 10000 -> ETA Some(0)
+        // 2. prod_p1: stock 1000, min 10000, 30-day sales 30000 (1000/d) -> ETA Some(1)
+        // 3. prod_p2: stock 2000, min 10000, 30-day sales 30000 (1000/d) -> ETA Some(2)
+        // 4. prod_p3: stock 3000, min 10000, 30-day sales 30000 (1000/d) -> ETA Some(3)
+        // 5. prod_p4: stock 4000, min 10000, 30-day sales 30000 (1000/d) -> ETA Some(4)
+        // 6. prod_p5: stock 5000, min 10000, 30-day sales 30000 (1000/d) -> ETA Some(5) (must be clamped out)
+        // 7. prod_p6: stock 6000, min 10000, 0 sales -> ETA None (must be clamped out)
+        let product_defs = [
+            ("prod_p0", "Product P0 Out of Stock", 0i64, 0i64),
+            ("prod_p1", "Product P1 Urgent 1d", 1000, 30000),
+            ("prod_p2", "Product P2 Urgent 2d", 2000, 30000),
+            ("prod_p3", "Product P3 Urgent 3d", 3000, 30000),
+            ("prod_p4", "Product P4 Urgent 4d", 4000, 30000),
+            ("prod_p5", "Product P5 Urgent 5d", 5000, 30000),
+            ("prod_p6", "Product P6 Zero Velocity", 6000, 0),
+        ];
+
+        for (id, name, stock, sales) in product_defs {
+            conn.execute(
+                "INSERT INTO products (id, business_id, name, category_id, unit, product_type, cost_price_cents, selling_price_cents, min_stock_level, is_active, created_at, updated_at)
+                 VALUES (?1, 'biz_default', ?2, 'cat_1', 'pcs', 'PACKAGED', 1000, 1500, 10000, 1, ?3, ?3)",
+                rusqlite::params![id, name, now],
+            )?;
+            conn.execute(
+                "INSERT INTO inventory (id, product_id, current_quantity, last_updated_at)
+                 VALUES (?1, ?2, ?3, ?4)",
+                rusqlite::params![format!("inv_{}", id), id, stock, now],
+            )?;
+
+            if sales > 0 {
+                let sale_id = format!("sale_{}", id);
+                conn.execute(
+                    "INSERT INTO sales (id, sale_number, customer_id, total_amount_cents, paid_amount_cents, credit_amount_cents, payment_status, user_id, sale_date, created_at)
+                     VALUES (?1, ?2, 'cust_alert', 45000, 45000, 0, 'PAID', 'usr_admin_stock_admin', date('now', '-2 days'), date('now', '-2 days'))",
+                    rusqlite::params![sale_id, format!("SN-{}", id)],
+                )?;
+                conn.execute(
+                    "INSERT INTO sale_items (id, sale_id, product_id, quantity, unit_price_cents, cost_price_cents, total_cents)
+                     VALUES (?1, ?2, ?3, ?4, 1500, 1000, 45000)",
+                    rusqlite::params![format!("si_{}", id), sale_id, id, sales],
+                )?;
+            }
+        }
+
+        Ok(())
+    })
+    .expect("Seed 7 urgent products");
+
+    let summary = get_dashboard_summary_inner(&db, &session).expect("Dashboard summary query");
+
+    // 1. Verify exactly 5 products returned in urgent_stock (clamped)
+    assert_eq!(
+        summary.urgent_stock.len(),
+        5,
+        "Morning Stock Alert must contain exactly TOP 5 products, even when 7 products qualify"
+    );
+
+    // 2. Verify ranking follows ETA urgency
+    assert_eq!(summary.urgent_stock[0].product_id, "prod_p0", "Rank 1 must be 0-day / out of stock");
+    assert_eq!(summary.urgent_stock[0].estimated_days_to_stockout, Some(0));
+
+    assert_eq!(summary.urgent_stock[1].product_id, "prod_p1", "Rank 2 must be 1-day ETA");
+    assert_eq!(summary.urgent_stock[1].estimated_days_to_stockout, Some(1));
+
+    assert_eq!(summary.urgent_stock[2].product_id, "prod_p2", "Rank 3 must be 2-day ETA");
+    assert_eq!(summary.urgent_stock[2].estimated_days_to_stockout, Some(2));
+
+    assert_eq!(summary.urgent_stock[3].product_id, "prod_p3", "Rank 4 must be 3-day ETA");
+    assert_eq!(summary.urgent_stock[3].estimated_days_to_stockout, Some(3));
+
+    // 3. Verify the fifth item is correct
+    assert_eq!(summary.urgent_stock[4].product_id, "prod_p4", "Rank 5 must be 4-day ETA");
+    assert_eq!(summary.urgent_stock[4].estimated_days_to_stockout, Some(4));
+
+    // 4. Verify no sixth item appears (prod_p5 and prod_p6 are clamped out)
+    assert!(
+        !summary.urgent_stock.iter().any(|r| r.product_id == "prod_p5"),
+        "prod_p5 must not appear in the top 5"
+    );
+    assert!(
+        !summary.urgent_stock.iter().any(|r| r.product_id == "prod_p6"),
+        "prod_p6 must not appear in the top 5"
+    );
+}

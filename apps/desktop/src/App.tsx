@@ -4208,8 +4208,8 @@ export default function App() {
                 <div className="panel-card dashboard-section-card">
                   <div className="panel-header" style={{ marginBottom: "0.75rem" }}>
                     <div>
-                      <h2 className="panel-title">Urgent Stock &amp; Reorder Recommendations</h2>
-                      <p className="panel-desc">Top 5 critical products requiring replenishment based on velocity</p>
+                      <h2 className="panel-title">Morning Stock Alert</h2>
+                      <p className="panel-desc">Top 5 urgent products ranked by time until stockout</p>
                     </div>
                     <span className="tab-badge" style={{ background: "rgba(245, 158, 11, 0.15)", color: "#fbbf24" }}>
                       Top {dashboardSummary.urgentStock.length}
