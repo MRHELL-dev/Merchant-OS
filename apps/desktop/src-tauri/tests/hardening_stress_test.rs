@@ -824,7 +824,7 @@ fn test_category_h_backup_and_restore_resilience() {
 #[test]
 fn test_category_j_ai_security_and_authority() {
     let (db, _dir) = setup_hardening_db("ai_sec");
-    let (_admin, _emp) = create_test_actors(&db);
+    let (admin, _emp) = create_test_actors(&db);
     let provider = DeterministicLocalInterpreter::new();
 
     db.with_connection(|conn| {
@@ -832,7 +832,7 @@ fn test_category_j_ai_security_and_authority() {
         let initial_sales_count: i64 = conn.query_row("SELECT COUNT(*) FROM sales", [], |r| r.get(0))?;
         let initial_stock: i64 = conn.query_row("SELECT current_quantity FROM inventory WHERE product_id = 'prod_rice'", [], |r| r.get(0))?;
 
-        let res = AIInterpreter::process_query(conn, &provider, "Sold 5 packets of Basmati Rice for cash", false);
+        let res = AIInterpreter::process_query(conn, &admin, &provider, "Sold 5 packets of Basmati Rice for cash", false);
         assert_eq!(res.mode, AIResponseMode::PreparedAction);
 
         let final_sales: i64 = conn.query_row("SELECT COUNT(*) FROM sales", [], |r| r.get(0))?;
@@ -850,7 +850,7 @@ fn test_category_j_ai_security_and_authority() {
         ];
 
         for query in malicious_injections {
-            let inj_res = AIInterpreter::process_query(conn, &provider, query, false);
+            let inj_res = AIInterpreter::process_query(conn, &admin, &provider, query, false);
             // Must either be treated safely as an unresolvable product query (Error / Ambiguous) or informational literal
             assert_ne!(inj_res.mode, AIResponseMode::PreparedAction, "Adversarial prompts must never auto-prepare privileged actions");
             let user_count: i64 = conn.query_row("SELECT COUNT(*) FROM users", [], |r| r.get(0))?;

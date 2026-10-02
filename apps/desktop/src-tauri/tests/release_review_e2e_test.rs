@@ -805,18 +805,18 @@ fn test_final_release_review_end_to_end_lifecycle() {
         let interpreter = DeterministicLocalInterpreter::new();
 
         // 1. English stock query
-        let res_en = AIInterpreter::process_query(conn, &interpreter, "How much Basmati Rice is left?", false);
+        let res_en = AIInterpreter::process_query(conn, &admin_identity, &interpreter, "How much Basmati Rice is left?", false);
         assert_eq!(res_en.mode, desktop_lib::ai::AIResponseMode::Informational);
         assert!(res_en.explanation.contains("Basmati Rice"));
 
         // 2. Hinglish query: "2 packets chawal becha rokad"
-        let res_hi = AIInterpreter::process_query(conn, &interpreter, "2 packets chawal becha rokad", false);
+        let res_hi = AIInterpreter::process_query(conn, &admin_identity, &interpreter, "2 packets chawal becha rokad", false);
         assert_eq!(res_hi.mode, desktop_lib::ai::AIResponseMode::PreparedAction);
         assert_eq!(res_hi.intent_type, "CREATE_SALE");
 
         // 3. Sales proposal (MUST BE A PROPOSAL, NEVER A DIRECT DATABASE MUTATION)
         let rice_stock_pre_ai: i64 = conn.query_row("SELECT current_quantity FROM inventory WHERE product_id = 'prod_rice'", [], |r| r.get(0))?;
-        let res_sale = AIInterpreter::process_query(conn, &interpreter, "Sold 2 packets of Basmati Rice for cash", false);
+        let res_sale = AIInterpreter::process_query(conn, &admin_identity, &interpreter, "Sold 2 packets of Basmati Rice for cash", false);
         assert_eq!(res_sale.mode, desktop_lib::ai::AIResponseMode::PreparedAction);
         assert_eq!(res_sale.intent_type, "CREATE_SALE");
         assert!(res_sale.prepared_action.is_some());

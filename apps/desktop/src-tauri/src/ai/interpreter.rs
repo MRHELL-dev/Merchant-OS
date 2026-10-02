@@ -4,6 +4,7 @@ use crate::ai::provider::AIProvider;
 use crate::ai::recommendations::{DemandIntelligenceService, DemandRecommendationDto};
 use crate::ai::validation::DeterministicIntentValidator;
 use crate::ai::voice::VoiceTranscriptHandler;
+use crate::auth::{AuthenticatedIdentity, AuthorizationService, PermissionKey};
 use rusqlite::Connection;
 use serde::{Deserialize, Serialize};
 
@@ -37,6 +38,7 @@ impl AIInterpreter {
     /// Invariant: Never executes transactions or modifies database state.
     pub fn process_query(
         conn: &Connection,
+        identity: &AuthenticatedIdentity,
         provider: &dyn AIProvider,
         query: &str,
         is_voice: bool,
@@ -119,11 +121,12 @@ impl AIInterpreter {
         };
 
         // 3. Assemble response based on intent classification
-        Self::build_response(conn, provider, validated_intent)
+        Self::build_response(conn, identity, provider, validated_intent)
     }
 
     fn build_response(
         conn: &Connection,
+        identity: &AuthenticatedIdentity,
         provider: &dyn AIProvider,
         intent: StructuredIntent,
     ) -> AIResponseDto {
@@ -214,6 +217,19 @@ impl AIInterpreter {
 
             // --- READ-ONLY QUERIES (Verified business data lookups) ---
             StructuredIntent::CheckStock { ref product_reference, ref product_id } => {
+                if let Err(_) = AuthorizationService::authorize(conn, identity, PermissionKey::Inventory.as_str()) {
+                    return AIResponseDto {
+                        mode: AIResponseMode::Error,
+                        intent_type: intent_type_str,
+                        explanation: "Permission denied: requires INVENTORY permission".to_string(),
+                        prepared_action: None,
+                        recommendations: vec![],
+                        ambiguity_options: vec![],
+                        offline_mode: provider.is_offline_capable(),
+                        provider_name: provider.name().to_string(),
+                    };
+                }
+
                 if let Some(ref p_id) = product_id {
                     let stock_info: Result<(String, String, i64, i64), _> = conn.query_row(
                         "SELECT p.name, p.unit, p.selling_price_cents, COALESCE(i.current_quantity, 0)
@@ -269,6 +285,19 @@ impl AIInterpreter {
             }
 
             StructuredIntent::CheckCustomerCredit { ref customer_reference, ref customer_id } => {
+                if let Err(_) = AuthorizationService::authorize(conn, identity, PermissionKey::CustomerCredits.as_str()) {
+                    return AIResponseDto {
+                        mode: AIResponseMode::Error,
+                        intent_type: intent_type_str,
+                        explanation: "Permission denied: requires CUSTOMER_CREDITS permission".to_string(),
+                        prepared_action: None,
+                        recommendations: vec![],
+                        ambiguity_options: vec![],
+                        offline_mode: provider.is_offline_capable(),
+                        provider_name: provider.name().to_string(),
+                    };
+                }
+
                 if customer_reference == "ALL" {
                     let total_credit: i64 = conn
                         .query_row(
@@ -338,6 +367,21 @@ impl AIInterpreter {
             }
 
             StructuredIntent::CheckSales { ref period } => {
+                let has_trans_history = AuthorizationService::authorize(conn, identity, PermissionKey::TransactionHistory.as_str()).is_ok();
+                let has_reports = AuthorizationService::authorize(conn, identity, PermissionKey::Reports.as_str()).is_ok();
+                if !has_trans_history && !has_reports {
+                    return AIResponseDto {
+                        mode: AIResponseMode::Error,
+                        intent_type: intent_type_str,
+                        explanation: "Permission denied: requires TRANSACTION_HISTORY or REPORTS permission".to_string(),
+                        prepared_action: None,
+                        recommendations: vec![],
+                        ambiguity_options: vec![],
+                        offline_mode: provider.is_offline_capable(),
+                        provider_name: provider.name().to_string(),
+                    };
+                }
+
                 let total_sales_cents: i64 = conn
                     .query_row(
                         "SELECT COALESCE(SUM(total_amount_cents), 0) FROM sales",
@@ -370,6 +414,19 @@ impl AIInterpreter {
 
             // --- RECOMMENDATION INTENTS (Demand & Reorder Intelligence) ---
             StructuredIntent::CheckLowStock | StructuredIntent::CheckDemand { .. } | StructuredIntent::PrepareReorder { .. } => {
+                if let Err(_) = AuthorizationService::authorize(conn, identity, PermissionKey::Inventory.as_str()) {
+                    return AIResponseDto {
+                        mode: AIResponseMode::Error,
+                        intent_type: intent_type_str,
+                        explanation: "Permission denied: requires INVENTORY permission".to_string(),
+                        prepared_action: None,
+                        recommendations: vec![],
+                        ambiguity_options: vec![],
+                        offline_mode: provider.is_offline_capable(),
+                        provider_name: provider.name().to_string(),
+                    };
+                }
+
                 let recs = DemandIntelligenceService::generate_recommendations(conn).unwrap_or_default();
                 let explanation = if recs.is_empty() {
                     "All inventory items are currently above their minimum stock thresholds. No immediate reorders required.".to_string()

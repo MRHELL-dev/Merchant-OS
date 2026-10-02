@@ -6976,6 +6976,7 @@ pub fn query_ai(
         .with_connection(|conn| {
             Ok(crate::ai::AIInterpreter::process_query(
                 conn,
+                &identity,
                 &provider,
                 &input.query,
                 is_voice,
@@ -7024,6 +7025,7 @@ pub fn get_demand_recommendations(
     let identity = session.get_identity()?;
     let recs = db
         .with_connection(|conn| {
+            AuthorizationService::authorize(conn, &identity, PermissionKey::Inventory.as_str())?;
             crate::ai::DemandIntelligenceService::generate_recommendations(conn)
                 .map_err(|e| crate::db::operations::BusinessError::DatabaseError(e.to_string()))
         })
