@@ -8538,3 +8538,227 @@ pub fn get_current_user_permissions(
     get_current_user_permissions_inner(&db, &session)
 }
 
+// ================================================================================================
+// PACKAGE C / FEATURE 3: 11 PM DAILY REPORT
+// ================================================================================================
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DailyTopSoldItemDto {
+    pub product_id: String,
+    pub product_name: String,
+    pub unit: String,
+    pub quantity_sold_millie: i64,
+    pub total_selling_cents: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DailyCreditDetailDto {
+    pub sale_id: String,
+    pub sale_number: String,
+    pub customer_id: Option<String>,
+    pub customer_name: String,
+    pub credit_amount_cents: i64,
+    pub total_amount_cents: i64,
+    pub timestamp: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DailyReportDto {
+    pub report_date: String,
+    pub total_selling_cents: i64,
+    pub total_cost_cents: i64,
+    pub markup_percentage: f64,
+    pub paid_amount_cents: i64,
+    pub credit_amount_cents: i64,
+    pub credit_transaction_count: i64,
+    pub top_sold_products: Vec<DailyTopSoldItemDto>,
+    pub credit_transactions: Vec<DailyCreditDetailDto>,
+}
+
+fn sale_matches_target_date(sale_date: &str, created_at: &str, target: &str) -> bool {
+    let s_iso = format_timestamp_to_iso(sale_date);
+    if s_iso.len() >= 10 {
+        return &s_iso[0..10] == target;
+    }
+    if sale_date.len() >= 10 && sale_date.chars().take(10).all(|c| c.is_ascii_digit() || c == '-') {
+        return &sale_date[0..10] == target;
+    }
+    let c_iso = format_timestamp_to_iso(created_at);
+    if c_iso.len() >= 10 {
+        return &c_iso[0..10] == target;
+    }
+    if created_at.len() >= 10 && created_at.chars().take(10).all(|c| c.is_ascii_digit() || c == '-') {
+        return &created_at[0..10] == target;
+    }
+    false
+}
+
+pub fn get_daily_report_inner(
+    db: &DatabaseManager,
+    session: &AuthSession,
+    target_date: String,
+) -> Result<DailyReportDto, String> {
+    let trimmed = target_date.trim();
+    if trimmed.len() != 10
+        || trimmed.as_bytes()[4] != b'-'
+        || trimmed.as_bytes()[7] != b'-'
+        || !trimmed.chars().all(|c| c.is_ascii_digit() || c == '-')
+    {
+        return Err("Invalid target date format: expected YYYY-MM-DD".to_string());
+    }
+    let year: i32 = trimmed[0..4].parse().map_err(|_| "Invalid year in target date".to_string())?;
+    let month: u32 = trimmed[5..7].parse().map_err(|_| "Invalid month in target date".to_string())?;
+    let day: u32 = trimmed[8..10].parse().map_err(|_| "Invalid day in target date".to_string())?;
+    if month < 1 || month > 12 || day < 1 || day > 31 || year < 2000 || year > 2100 {
+        return Err("Invalid date calendar bounds in target date".to_string());
+    }
+
+    let identity = session.get_identity()?;
+
+    db.with_connection(|conn| {
+        // Enforce employee permission (Admin automatically passes unrestricted)
+        crate::auth::AuthorizationService::authorize(
+            conn,
+            &identity,
+            crate::auth::PermissionKey::Reports.as_str(),
+        )?;
+
+        // 1. Fetch confirmed sales and customer details
+        let mut sales_stmt = conn.prepare(
+            "SELECT s.id, s.sale_number, s.customer_id, c.name, s.total_amount_cents, s.paid_amount_cents, s.credit_amount_cents, s.sale_date, s.created_at
+             FROM sales s
+             LEFT JOIN customers c ON s.customer_id = c.id
+             ORDER BY s.created_at DESC",
+        )?;
+
+        let mut target_sale_ids = std::collections::HashSet::new();
+        let mut total_selling_cents: i64 = 0;
+        let mut paid_amount_cents: i64 = 0;
+        let mut credit_amount_cents: i64 = 0;
+        let mut credit_transactions = Vec::new();
+
+        let mut rows = sales_stmt.query([])?;
+        while let Some(row) = rows.next()? {
+            let s_id: String = row.get(0)?;
+            let s_num: String = row.get(1)?;
+            let c_id: Option<String> = row.get(2)?;
+            let c_name: Option<String> = row.get(3)?;
+            let total: i64 = row.get(4)?;
+            let paid: i64 = row.get(5)?;
+            let credit: i64 = row.get(6)?;
+            let s_date: String = row.get(7)?;
+            let c_at: String = row.get(8)?;
+
+            if sale_matches_target_date(&s_date, &c_at, trimmed) {
+                target_sale_ids.insert(s_id.clone());
+                total_selling_cents += total;
+                paid_amount_cents += paid;
+                credit_amount_cents += credit;
+
+                let customer_display = c_name.unwrap_or_else(|| "Walk-in Customer".to_string());
+
+                if credit > 0 {
+                    let formatted_ts = format_timestamp_to_iso(&s_date);
+                    credit_transactions.push(DailyCreditDetailDto {
+                        sale_id: s_id.clone(),
+                        sale_number: s_num.clone(),
+                        customer_id: c_id.clone(),
+                        customer_name: customer_display,
+                        credit_amount_cents: credit,
+                        total_amount_cents: total,
+                        timestamp: if !formatted_ts.is_empty() { formatted_ts } else { s_date },
+                    });
+                }
+            }
+        }
+
+        let credit_transaction_count = credit_transactions.len() as i64;
+
+        // 2. Fetch sale items to calculate cost value and top 5 sold items by quantity
+        let mut total_cost_cents: i64 = 0;
+        let mut product_aggregates: std::collections::HashMap<String, (String, String, i64, i64)> =
+            std::collections::HashMap::new();
+
+        if !target_sale_ids.is_empty() {
+            let mut items_stmt = conn.prepare(
+                "SELECT si.sale_id, si.product_id, p.name, p.unit, si.quantity, si.cost_price_cents, si.total_cents
+                 FROM sale_items si
+                 JOIN products p ON si.product_id = p.id",
+            )?;
+
+            let mut item_rows = items_stmt.query([])?;
+            while let Some(row) = item_rows.next()? {
+                let sale_id: String = row.get(0)?;
+                if target_sale_ids.contains(&sale_id) {
+                    let prod_id: String = row.get(1)?;
+                    let prod_name: String = row.get(2)?;
+                    let unit: String = row.get(3)?;
+                    let quantity: i64 = row.get(4)?;
+                    let cost_price_cents: i64 = row.get(5)?;
+                    let total_cents: i64 = row.get(6)?;
+
+                    // Historical cost for this line: quantity (millie) * cost_price_cents / 1000
+                    let line_cost = (quantity as i128 * cost_price_cents as i128 / 1000) as i64;
+                    total_cost_cents += line_cost;
+
+                    let entry = product_aggregates
+                        .entry(prod_id)
+                        .or_insert_with(|| (prod_name, unit, 0i64, 0i64));
+                    entry.2 += quantity;
+                    entry.3 += total_cents;
+                }
+            }
+        }
+
+        // 3. Top 5 sold products strictly by QUANTITY SOLD descending
+        let mut top_products_vec: Vec<DailyTopSoldItemDto> = product_aggregates
+            .into_iter()
+            .map(|(prod_id, (name, unit, qty, rev))| DailyTopSoldItemDto {
+                product_id: prod_id,
+                product_name: name,
+                unit,
+                quantity_sold_millie: qty,
+                total_selling_cents: rev,
+            })
+            .collect();
+
+        top_products_vec.sort_by(|a, b| {
+            b.quantity_sold_millie
+                .cmp(&a.quantity_sold_millie)
+                .then_with(|| a.product_id.cmp(&b.product_id))
+        });
+        top_products_vec.truncate(5);
+
+        // 4. Markup % = (Selling Value - Cost Value) / Cost Value * 100
+        let markup_percentage = if total_cost_cents > 0 {
+            ((total_selling_cents - total_cost_cents) as f64 / total_cost_cents as f64) * 100.0
+        } else {
+            0.0
+        };
+
+        Ok(DailyReportDto {
+            report_date: trimmed.to_string(),
+            total_selling_cents,
+            total_cost_cents,
+            markup_percentage,
+            paid_amount_cents,
+            credit_amount_cents,
+            credit_transaction_count,
+            top_sold_products: top_products_vec,
+            credit_transactions,
+        })
+    })
+    .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub fn get_daily_report(
+    db: tauri::State<DatabaseManager>,
+    session: tauri::State<AuthSession>,
+    target_date: String,
+) -> Result<DailyReportDto, String> {
+    get_daily_report_inner(&db, &session, target_date)
+}

@@ -100,6 +100,7 @@ import {
   UnifiedHistorySummary,
   SaleDetail,
   PurchaseDetail,
+  DailyReportDto,
 } from "@merchant-os/shared";
 
 
@@ -732,6 +733,82 @@ export default function App() {
       setLoadingDashboard(false);
     }
   }, []);
+
+  // --- PACKAGE C - FEATURE 3: 11 PM DAILY REPORT STATE & ACTIONS ---
+  const [showDailyReportModal, setShowDailyReportModal] = useState(false);
+  const [dailyReportDate, setDailyReportDate] = useState(() => {
+    const now = new Date();
+    const yyyy = now.getFullYear();
+    const mm = String(now.getMonth() + 1).padStart(2, "0");
+    const dd = String(now.getDate()).padStart(2, "0");
+    return `${yyyy}-${mm}-${dd}`;
+  });
+  const [dailyReportData, setDailyReportData] = useState<DailyReportDto | null>(null);
+  const [loadingDailyReport, setLoadingDailyReport] = useState(false);
+  const [dailyReportError, setDailyReportError] = useState<string | null>(null);
+  const [showCreditDetailsView, setShowCreditDetailsView] = useState(false);
+
+  const fetchDailyReport = useCallback(
+    async (targetDate: string) => {
+      setLoadingDailyReport(true);
+      setDailyReportError(null);
+      try {
+        if (isTauri) {
+          const data = await invoke<DailyReportDto>("get_daily_report", { targetDate });
+          setDailyReportData(data);
+        } else {
+          setDailyReportData({
+            reportDate: targetDate,
+            totalSellingCents: 54000,
+            totalCostCents: 35000,
+            markupPercentage: 54.29,
+            paidAmountCents: 40000,
+            creditAmountCents: 14000,
+            creditTransactionCount: 1,
+            topSoldProducts: [
+              {
+                productId: "mock_prod_1",
+                productName: "Basmati Rice 1kg",
+                unit: "kg",
+                quantitySoldMillie: 2000,
+                totalSellingCents: 30000,
+              },
+              {
+                productId: "mock_prod_2",
+                productName: "Refined Sugar 1kg",
+                unit: "kg",
+                quantitySoldMillie: 3000,
+                totalSellingCents: 24000,
+              },
+            ],
+            creditTransactions: [
+              {
+                saleId: "mock_sale_2",
+                saleNumber: "SALE-002",
+                customerId: "cust_1",
+                customerName: "Amit Sharma",
+                creditAmountCents: 14000,
+                totalAmountCents: 24000,
+                timestamp: `${targetDate}T14:15:00Z`,
+              },
+            ],
+          });
+        }
+      } catch (err: any) {
+        const msg = typeof err === "string" ? err : err?.message || "Failed to load daily report";
+        setDailyReportError(msg);
+      } finally {
+        setLoadingDailyReport(false);
+      }
+    },
+    [isTauri]
+  );
+
+  const handleOpenDailyReport = () => {
+    setShowDailyReportModal(true);
+    setShowCreditDetailsView(false);
+    void fetchDailyReport(dailyReportDate);
+  };
 
   // --- FEATURE 2: PRODUCT CATALOG LOADER & ACTIONS ---
   const loadCatalogProducts = useCallback(async () => {
@@ -4004,6 +4081,18 @@ export default function App() {
               <p className="dashboard-subtitle">Authoritative SQLite telemetry • Real-time sales, inventory safety &amp; debt balances</p>
             </div>
             <div className="dashboard-header-actions">
+              {isPermitted("REPORTS") && (
+                <button
+                  id="open-daily-report-btn"
+                  type="button"
+                  className="btn btn-primary"
+                  onClick={handleOpenDailyReport}
+                  style={{ display: "inline-flex", alignItems: "center", gap: "0.5rem" }}
+                  title="Generate authoritative 11 PM daily sales report"
+                >
+                  <span>📊 11 PM Daily Report</span>
+                </button>
+              )}
               <button
                 type="button"
                 className="btn btn-secondary dashboard-refresh-btn"
@@ -4050,6 +4139,20 @@ export default function App() {
           {/* Quick Actions Bar */}
           <div className="dashboard-actions-bar">
             <span className="actions-bar-label">⚡ Quick Actions:</span>
+            {isPermitted("REPORTS") && (
+              <button
+                type="button"
+                className="quick-action-btn"
+                onClick={handleOpenDailyReport}
+                style={{ borderColor: "rgba(56, 189, 248, 0.4)", color: "var(--accent-cyan)" }}
+                title="View 11 PM Daily Report"
+              >
+                <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" strokeWidth="2">
+                  <path strokeLinecap="round" strokeLinejoin="round" d="M9 19v-6a2 2 0 00-2-2H5a2 2 0 00-2 2v6a2 2 0 002 2h2a2 2 0 002-2zm0 0V9a2 2 0 012-2h2a2 2 0 012 2v10m-6 0a2 2 0 002 2h2a2 2 0 002-2m0 0V5a2 2 0 012-2h2a2 2 0 012 2v14a2 2 0 01-2 2h-2a2 2 0 01-2-2z" />
+                </svg>
+                <span>Daily Report</span>
+              </button>
+            )}
             <button
               type="button"
               className="quick-action-btn action-scan"
@@ -12393,6 +12496,489 @@ export default function App() {
                 onClick={() => void handleConfirmDeactivate()}
               >
                 {deactivateLoading ? "Suspending..." : "Yes, Disable Account"}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* ======================================================================================== */}
+      {/* PACKAGE C / FEATURE 3: 11 PM DAILY REPORT MODAL */}
+      {/* ======================================================================================== */}
+      {showDailyReportModal && (
+        <div className="modal-backdrop" id="daily-report-modal-backdrop">
+          <div
+            className="modal-card"
+            id="daily-report-modal"
+            style={{ maxWidth: "880px", width: "95%", maxHeight: "90vh", display: "flex", flexDirection: "column" }}
+          >
+            {/* Modal Header */}
+            <div className="modal-header" style={{ borderBottom: "1px solid var(--border-color)", paddingBottom: "0.75rem" }}>
+              <div style={{ display: "flex", alignItems: "center", gap: "0.75rem" }}>
+                <div style={{ fontSize: "1.5rem" }}>📊</div>
+                <div>
+                  <h3 className="modal-title" style={{ margin: 0, fontSize: "1.2rem", fontWeight: 700 }}>
+                    11 PM Daily Business Report
+                  </h3>
+                  <p style={{ margin: "0.2rem 0 0", fontSize: "0.78rem", color: "var(--text-tertiary)" }}>
+                    Authoritative Confirmed Sales • Historical Cost • Read-Only
+                  </p>
+                </div>
+              </div>
+              <button
+                id="close-daily-report-btn"
+                type="button"
+                className="modal-close"
+                onClick={() => setShowDailyReportModal(false)}
+              >
+                &times;
+              </button>
+            </div>
+
+            {/* Date Selection Bar */}
+            <div
+              style={{
+                display: "flex",
+                justifyContent: "space-between",
+                alignItems: "center",
+                flexWrap: "wrap",
+                gap: "0.75rem",
+                padding: "0.75rem 1rem",
+                background: "rgba(15, 23, 42, 0.6)",
+                borderBottom: "1px solid var(--border-subtle)",
+              }}
+            >
+              <div style={{ display: "flex", alignItems: "center", gap: "0.5rem" }}>
+                <label
+                  htmlFor="daily-report-date-input"
+                  style={{ fontSize: "0.82rem", fontWeight: 600, color: "var(--text-secondary)" }}
+                >
+                  Target Business Date:
+                </label>
+                <input
+                  id="daily-report-date-input"
+                  type="date"
+                  value={dailyReportDate}
+                  onChange={(e) => {
+                    const newDate = e.target.value;
+                    setDailyReportDate(newDate);
+                    if (newDate) {
+                      void fetchDailyReport(newDate);
+                    }
+                  }}
+                  style={{
+                    padding: "0.35rem 0.65rem",
+                    fontSize: "0.85rem",
+                    background: "rgba(15, 23, 42, 0.9)",
+                    border: "1px solid var(--border-color)",
+                    borderRadius: "6px",
+                    color: "var(--text-primary)",
+                  }}
+                />
+                <button
+                  type="button"
+                  className="btn btn-secondary"
+                  style={{ padding: "0.35rem 0.75rem", fontSize: "0.8rem" }}
+                  disabled={loadingDailyReport}
+                  onClick={() => void fetchDailyReport(dailyReportDate)}
+                >
+                  <span className={loadingDailyReport ? "spinner-inline" : ""}>↻</span> Refresh
+                </button>
+              </div>
+              <div style={{ display: "flex", alignItems: "center", gap: "0.5rem" }}>
+                <span className="build-badge" style={{ fontSize: "0.72rem", padding: "0.2rem 0.5rem" }}>
+                  OFFLINE LOCAL SQLITE
+                </span>
+                <span className="status-pill status-pill-sqlite" style={{ fontSize: "0.72rem", padding: "0.2rem 0.5rem" }}>
+                  CONFIRMED ONLY
+                </span>
+              </div>
+            </div>
+
+            {/* Modal Body */}
+            <div
+              className="modal-body"
+              style={{
+                flex: 1,
+                overflowY: "auto",
+                padding: "1rem",
+                display: "flex",
+                flexDirection: "column",
+                gap: "1.25rem",
+              }}
+            >
+              {dailyReportError && (
+                <div
+                  className="onboarding-error-alert"
+                  id="daily-report-error"
+                  style={{ margin: 0, padding: "0.85rem 1rem", fontSize: "0.85rem" }}
+                >
+                  <span>⚠️</span>
+                  <span>{dailyReportError}</span>
+                </div>
+              )}
+
+              {loadingDailyReport && !dailyReportData && (
+                <div style={{ textAlign: "center", padding: "3rem", color: "var(--text-secondary)" }}>
+                  <div className="spinner-inline" style={{ width: "24px", height: "24px", margin: "0 auto 1rem" }} />
+                  Generating daily business report...
+                </div>
+              )}
+
+              {dailyReportData && (
+                <>
+                  {/* KPI Cards Grid */}
+                  <div
+                    style={{
+                      display: "grid",
+                      gridTemplateColumns: "repeat(auto-fit, minmax(180px, 1fr))",
+                      gap: "0.75rem",
+                    }}
+                  >
+                    {/* Card 1: Total Selling Value */}
+                    <div className="panel-card dashboard-kpi-card" id="metric-selling-value" style={{ padding: "0.85rem" }}>
+                      <div className="kpi-card-header">
+                        <span className="kpi-title" style={{ fontSize: "0.72rem" }}>TOTAL SELLING VALUE</span>
+                        <div className="kpi-icon-pill icon-emerald" style={{ fontSize: "0.85rem" }}>💰</div>
+                      </div>
+                      <div className="kpi-primary-val text-emerald" style={{ fontSize: "1.35rem", marginTop: "0.3rem" }}>
+                        ₹{(dailyReportData.totalSellingCents / 100).toLocaleString("en-IN", {
+                          minimumFractionDigits: 2,
+                          maximumFractionDigits: 2,
+                        })}
+                      </div>
+                      <div style={{ fontSize: "0.72rem", color: "var(--text-tertiary)", marginTop: "0.25rem" }}>
+                        Cost: ₹{(dailyReportData.totalCostCents / 100).toFixed(2)}
+                      </div>
+                    </div>
+
+                    {/* Card 2: Paid Amount */}
+                    <div className="panel-card dashboard-kpi-card" id="metric-paid-amount" style={{ padding: "0.85rem" }}>
+                      <div className="kpi-card-header">
+                        <span className="kpi-title" style={{ fontSize: "0.72rem" }}>PAID AMOUNT</span>
+                        <div className="kpi-icon-pill icon-emerald" style={{ fontSize: "0.85rem" }}>💵</div>
+                      </div>
+                      <div className="kpi-primary-val" style={{ fontSize: "1.35rem", marginTop: "0.3rem" }}>
+                        ₹{(dailyReportData.paidAmountCents / 100).toLocaleString("en-IN", {
+                          minimumFractionDigits: 2,
+                          maximumFractionDigits: 2,
+                        })}
+                      </div>
+                      <div style={{ fontSize: "0.72rem", color: "var(--text-emerald)", marginTop: "0.25rem" }}>
+                        Cash / Online Collected
+                      </div>
+                    </div>
+
+                    {/* Card 3: Credit Amount */}
+                    <div className="panel-card dashboard-kpi-card" id="metric-credit-amount" style={{ padding: "0.85rem" }}>
+                      <div className="kpi-card-header">
+                        <span className="kpi-title" style={{ fontSize: "0.72rem" }}>CREDIT AMOUNT</span>
+                        <div className="kpi-icon-pill icon-amber" style={{ fontSize: "0.85rem" }}>💳</div>
+                      </div>
+                      <div className="kpi-primary-val text-amber" style={{ fontSize: "1.35rem", marginTop: "0.3rem" }}>
+                        ₹{(dailyReportData.creditAmountCents / 100).toLocaleString("en-IN", {
+                          minimumFractionDigits: 2,
+                          maximumFractionDigits: 2,
+                        })}
+                      </div>
+                      <div style={{ fontSize: "0.72rem", color: "var(--text-amber)", marginTop: "0.25rem" }}>
+                        {dailyReportData.creditTransactionCount} credit transaction{dailyReportData.creditTransactionCount === 1 ? "" : "s"}
+                      </div>
+                    </div>
+
+                    {/* Card 4: Markup % */}
+                    <div className="panel-card dashboard-kpi-card" id="metric-markup" style={{ padding: "0.85rem" }}>
+                      <div className="kpi-card-header">
+                        <span className="kpi-title" style={{ fontSize: "0.72rem" }}>MARKUP %</span>
+                        <div className="kpi-icon-pill icon-blue" style={{ fontSize: "0.85rem" }}>📈</div>
+                      </div>
+                      <div className="kpi-primary-val text-blue" style={{ fontSize: "1.35rem", marginTop: "0.3rem" }}>
+                        {dailyReportData.markupPercentage.toFixed(2)}%
+                      </div>
+                      <div style={{ fontSize: "0.72rem", color: "var(--text-tertiary)", marginTop: "0.25rem" }}>
+                        (Selling - Cost) / Cost
+                      </div>
+                    </div>
+                  </div>
+
+                  {/* Accounting Invariant Validation Alert */}
+                  <div
+                    id="daily-report-invariant-badge"
+                    style={{
+                      padding: "0.6rem 0.9rem",
+                      borderRadius: "6px",
+                      fontSize: "0.8rem",
+                      display: "flex",
+                      alignItems: "center",
+                      justifyContent: "space-between",
+                      gap: "0.5rem",
+                      background:
+                        dailyReportData.paidAmountCents + dailyReportData.creditAmountCents ===
+                        dailyReportData.totalSellingCents
+                          ? "rgba(16, 185, 129, 0.1)"
+                          : "rgba(239, 68, 68, 0.15)",
+                      border:
+                        dailyReportData.paidAmountCents + dailyReportData.creditAmountCents ===
+                        dailyReportData.totalSellingCents
+                          ? "1px solid rgba(16, 185, 129, 0.3)"
+                          : "1px solid rgba(239, 68, 68, 0.4)",
+                      color:
+                        dailyReportData.paidAmountCents + dailyReportData.creditAmountCents ===
+                        dailyReportData.totalSellingCents
+                          ? "var(--accent-emerald)"
+                          : "var(--accent-rose)",
+                    }}
+                  >
+                    <div style={{ display: "flex", alignItems: "center", gap: "0.5rem" }}>
+                      <span>
+                        {dailyReportData.paidAmountCents + dailyReportData.creditAmountCents ===
+                        dailyReportData.totalSellingCents
+                          ? "✓"
+                          : "⚠️"}
+                      </span>
+                      <span style={{ fontWeight: 600 }}>
+                        {dailyReportData.paidAmountCents + dailyReportData.creditAmountCents ===
+                        dailyReportData.totalSellingCents
+                          ? "Accounting Invariant Verified"
+                          : "Accounting Invariant Discrepancy Detected"}
+                      </span>
+                    </div>
+                    <div style={{ fontFamily: "var(--font-mono)", fontSize: "0.78rem" }}>
+                      ₹{(dailyReportData.paidAmountCents / 100).toFixed(2)} + ₹
+                      {(dailyReportData.creditAmountCents / 100).toFixed(2)} == ₹
+                      {(dailyReportData.totalSellingCents / 100).toFixed(2)}
+                    </div>
+                  </div>
+
+                  {/* Section A: Top 5 Sold Products */}
+                  <div className="panel-card" style={{ padding: "0.9rem" }}>
+                    <div
+                      style={{
+                        display: "flex",
+                        justifyContent: "space-between",
+                        alignItems: "center",
+                        marginBottom: "0.6rem",
+                      }}
+                    >
+                      <div>
+                        <h4
+                          style={{
+                            margin: 0,
+                            fontSize: "0.95rem",
+                            fontWeight: 700,
+                            color: "var(--text-primary)",
+                          }}
+                        >
+                          Top 5 Sold Products (Ranked by Quantity)
+                        </h4>
+                        <p style={{ margin: "0.15rem 0 0", fontSize: "0.74rem", color: "var(--text-tertiary)" }}>
+                          Confirmed sales only • Sorted by SUM(sale_items.quantity) descending
+                        </p>
+                      </div>
+                      <span
+                        className="tab-badge"
+                        style={{ background: "rgba(56, 189, 248, 0.15)", color: "#38bdf8" }}
+                      >
+                        {dailyReportData.topSoldProducts.length} product
+                        {dailyReportData.topSoldProducts.length === 1 ? "" : "s"}
+                      </span>
+                    </div>
+
+                    {dailyReportData.topSoldProducts.length === 0 ? (
+                      <div
+                        style={{
+                          textAlign: "center",
+                          padding: "1.5rem",
+                          color: "var(--text-secondary)",
+                          fontSize: "0.85rem",
+                        }}
+                      >
+                        No products were sold on {dailyReportData.reportDate}.
+                      </div>
+                    ) : (
+                      <div className="table-responsive">
+                        <table className="data-table" id="daily-top-products-table">
+                          <thead>
+                            <tr>
+                              <th style={{ width: "60px", textAlign: "center" }}>Rank</th>
+                              <th>Product</th>
+                              <th style={{ textAlign: "right", width: "160px" }}>Quantity Sold</th>
+                              <th style={{ textAlign: "right", width: "160px" }}>Selling Value</th>
+                            </tr>
+                          </thead>
+                          <tbody>
+                            {dailyReportData.topSoldProducts.map((p, idx) => (
+                              <tr key={p.productId}>
+                                <td
+                                  style={{
+                                    textAlign: "center",
+                                    fontWeight: 700,
+                                    color: idx === 0 ? "#fbbf24" : "var(--text-secondary)",
+                                  }}
+                                >
+                                  #{idx + 1}
+                                </td>
+                                <td style={{ fontWeight: 600, color: "var(--text-primary)" }}>
+                                  {p.productName}
+                                </td>
+                                <td
+                                  style={{
+                                    textAlign: "right",
+                                    fontFamily: "var(--font-mono)",
+                                    fontWeight: 700,
+                                    color: "var(--accent-cyan)",
+                                  }}
+                                >
+                                  {(p.quantitySoldMillie / 1000).toFixed(p.unit === "pcs" ? 0 : 3)} {p.unit}
+                                </td>
+                                <td
+                                  style={{
+                                    textAlign: "right",
+                                    fontFamily: "var(--font-mono)",
+                                    fontWeight: 600,
+                                  }}
+                                >
+                                  ₹{(p.totalSellingCents / 100).toFixed(2)}
+                                </td>
+                              </tr>
+                            ))}
+                          </tbody>
+                        </table>
+                      </div>
+                    )}
+                  </div>
+
+                  {/* Section B: Credit Transactions Summary & Detail Inspection */}
+                  <div className="panel-card" style={{ padding: "0.9rem" }}>
+                    <div
+                      style={{
+                        display: "flex",
+                        justifyContent: "space-between",
+                        alignItems: "center",
+                        marginBottom: "0.6rem",
+                      }}
+                    >
+                      <div>
+                        <h4
+                          style={{
+                            margin: 0,
+                            fontSize: "0.95rem",
+                            fontWeight: 700,
+                            color: "var(--text-primary)",
+                          }}
+                        >
+                          Credit Transactions ({dailyReportData.creditTransactionCount})
+                        </h4>
+                        <p style={{ margin: "0.15rem 0 0", fontSize: "0.74rem", color: "var(--text-tertiary)" }}>
+                          Confirmed sales with credit balance • Total ₹
+                          {(dailyReportData.creditAmountCents / 100).toFixed(2)}
+                        </p>
+                      </div>
+                      <button
+                        id="toggle-credit-details-btn"
+                        type="button"
+                        className="btn btn-secondary"
+                        style={{ fontSize: "0.8rem", padding: "0.3rem 0.75rem" }}
+                        onClick={() => setShowCreditDetailsView(!showCreditDetailsView)}
+                      >
+                        {showCreditDetailsView ? "Hide Details" : "View Details"}
+                      </button>
+                    </div>
+
+                    {showCreditDetailsView && (
+                      <div
+                        style={{
+                          marginTop: "0.75rem",
+                          borderTop: "1px solid var(--border-subtle)",
+                          paddingTop: "0.75rem",
+                        }}
+                      >
+                        {dailyReportData.creditTransactions.length === 0 ? (
+                          <div
+                            style={{
+                              textAlign: "center",
+                              padding: "1.5rem",
+                              color: "var(--text-secondary)",
+                              fontSize: "0.85rem",
+                            }}
+                          >
+                            No credit transactions recorded on {dailyReportData.reportDate}.
+                          </div>
+                        ) : (
+                          <div className="table-responsive">
+                            <table className="data-table" id="daily-credit-details-table">
+                              <thead>
+                                <tr>
+                                  <th style={{ width: "130px" }}>Sale #</th>
+                                  <th>Customer</th>
+                                  <th style={{ width: "170px" }}>Time</th>
+                                  <th style={{ textAlign: "right", width: "140px" }}>Credit Amount</th>
+                                  <th style={{ textAlign: "right", width: "140px" }}>Total Amount</th>
+                                </tr>
+                              </thead>
+                              <tbody>
+                                {dailyReportData.creditTransactions.map((tx) => (
+                                  <tr key={tx.saleId}>
+                                    <td style={{ fontFamily: "var(--font-mono)", fontWeight: 600 }}>
+                                      {tx.saleNumber}
+                                    </td>
+                                    <td style={{ fontWeight: 600, color: "var(--text-primary)" }}>
+                                      {tx.customerName}
+                                    </td>
+                                    <td style={{ fontSize: "0.78rem", color: "var(--text-secondary)" }}>
+                                      {tx.timestamp}
+                                    </td>
+                                    <td
+                                      style={{
+                                        textAlign: "right",
+                                        fontFamily: "var(--font-mono)",
+                                        fontWeight: 700,
+                                        color: "var(--accent-amber)",
+                                      }}
+                                    >
+                                      ₹{(tx.creditAmountCents / 100).toFixed(2)}
+                                    </td>
+                                    <td
+                                      style={{
+                                        textAlign: "right",
+                                        fontFamily: "var(--font-mono)",
+                                        fontWeight: 600,
+                                      }}
+                                    >
+                                      ₹{(tx.totalAmountCents / 100).toFixed(2)}
+                                    </td>
+                                  </tr>
+                                ))}
+                              </tbody>
+                            </table>
+                          </div>
+                        )}
+                      </div>
+                    )}
+                  </div>
+                </>
+              )}
+            </div>
+
+            {/* Modal Footer */}
+            <div
+              className="modal-footer"
+              style={{
+                borderTop: "1px solid var(--border-color)",
+                display: "flex",
+                justifyContent: "space-between",
+                alignItems: "center",
+              }}
+            >
+              <div style={{ fontSize: "0.75rem", color: "var(--text-tertiary)" }}>
+                Report calculated on-demand from confirmed sales ledger.
+              </div>
+              <button
+                type="button"
+                className="btn btn-secondary"
+                onClick={() => setShowDailyReportModal(false)}
+              >
+                Close
               </button>
             </div>
           </div>

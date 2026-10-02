@@ -1436,3 +1436,47 @@ test("UI Architecture Verification: PACKAGE C / Feature 1 AI Assistant Workspace
   assert.ok(appContent.includes('ai: "REPORTS"'), "App.tsx tabPermMap must map 'ai' to 'REPORTS' permission");
   assert.ok(appContent.includes('activeTab === "ai"'), "App.tsx must render AiAssistantWorkspace when activeTab is 'ai'");
 });
+
+test("Contract Verification: PACKAGE C / Feature 3 Daily Report IPC contracts & schema", () => {
+  const topSoldItem: import("@merchant-os/shared").DailyTopSoldItemDto = {
+    productId: "prod_sugar_1",
+    productName: "Refined Sugar 1kg",
+    unit: "kg",
+    quantitySoldMillie: 50000,
+    totalSellingCents: 250000,
+  };
+  assert.equal(topSoldItem.productId, "prod_sugar_1");
+  assert.equal(topSoldItem.quantitySoldMillie, 50000);
+  assert.equal(topSoldItem.totalSellingCents, 250000);
+
+  const creditDetail: import("@merchant-os/shared").DailyCreditDetailDto = {
+    saleId: "sale_001",
+    saleNumber: "INV-001",
+    customerId: "cust_1",
+    customerName: "Ramesh Sharma",
+    creditAmountCents: 15000,
+    totalAmountCents: 50000,
+    timestamp: "2026-10-02T18:30:00.000Z",
+  };
+  assert.equal(creditDetail.creditAmountCents, 15000);
+  assert.equal(creditDetail.customerName, "Ramesh Sharma");
+
+  const dailyReport: import("@merchant-os/shared").DailyReportDto = {
+    reportDate: "2026-10-02",
+    totalSellingCents: 500000,
+    totalCostCents: 350000,
+    markupPercentage: 42.857,
+    paidAmountCents: 350000,
+    creditAmountCents: 150000,
+    creditTransactionCount: 3,
+    topSoldProducts: [topSoldItem],
+    creditTransactions: [creditDetail],
+  };
+
+  assert.equal(dailyReport.reportDate, "2026-10-02");
+  assert.equal(dailyReport.totalSellingCents, 500000);
+  assert.equal(dailyReport.paidAmountCents + dailyReport.creditAmountCents, dailyReport.totalSellingCents, "Paid + Credit must equal Total Selling");
+  assert.equal(dailyReport.topSoldProducts.length, 1);
+  assert.equal(dailyReport.creditTransactions.length, 1);
+  assert.equal(dailyReport.creditTransactionCount, 3);
+});

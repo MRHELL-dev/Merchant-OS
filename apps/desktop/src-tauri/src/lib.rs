@@ -214,6 +214,8 @@ pub fn run() {
             commands::query_ai,
             commands::get_ai_status,
             commands::get_demand_recommendations,
+            // PACKAGE C / FEATURE 3 Daily Report Commands
+            commands::get_daily_report,
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");
@@ -222,9 +224,12 @@ pub fn run() {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::Mutex;
+    static ENV_LOCK: Mutex<()> = Mutex::new(());
 
     #[test]
     fn test_resolve_db_path_with_env_override() {
+        let _guard = ENV_LOCK.lock().unwrap();
         let override_path = "C:\\MerchantOS_Validation\\test_merchant_os.db";
         std::env::set_var("MERCHANT_OS_DB_PATH", override_path);
         let resolved = resolve_db_path(Some(PathBuf::from("C:\\AppData\\Roaming\\com.merchantos.desktop")));
@@ -234,6 +239,7 @@ mod tests {
 
     #[test]
     fn test_resolve_db_path_ignores_empty_env_override() {
+        let _guard = ENV_LOCK.lock().unwrap();
         std::env::set_var("MERCHANT_OS_DB_PATH", "   ");
         let base = PathBuf::from("C:\\AppData\\Roaming\\com.merchantos.desktop");
         let resolved = resolve_db_path(Some(base.clone()));
@@ -246,6 +252,7 @@ mod tests {
 
     #[test]
     fn test_resolve_db_path_default_without_env() {
+        let _guard = ENV_LOCK.lock().unwrap();
         std::env::remove_var("MERCHANT_OS_DB_PATH");
         let base = PathBuf::from("C:\\AppData\\Roaming\\com.merchantos.desktop");
         let resolved = resolve_db_path(Some(base.clone()));

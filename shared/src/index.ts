@@ -151,6 +151,37 @@ export interface DashboardSummaryDto {
   recentActivity: DashboardRecentActivityItemDto[];
 }
 
+export interface DailyTopSoldItemDto {
+  productId: string;
+  productName: string;
+  unit: string;
+  quantitySoldMillie: number;
+  totalSellingCents: number;
+}
+
+export interface DailyCreditDetailDto {
+  saleId: string;
+  saleNumber: string;
+  customerId: string | null;
+  customerName: string;
+  creditAmountCents: number;
+  totalAmountCents: number;
+  timestamp: string;
+}
+
+export interface DailyReportDto {
+  reportDate: string;
+  totalSellingCents: number;
+  totalCostCents: number;
+  markupPercentage: number;
+  paidAmountCents: number;
+  creditAmountCents: number;
+  creditTransactionCount: number;
+  topSoldProducts: DailyTopSoldItemDto[];
+  creditTransactions: DailyCreditDetailDto[];
+}
+
+
 export type ProductType = "PACKAGED" | "LOOSE";
 export type StockStatus = "LOW_STOCK" | "NORMAL";
 export type BarcodeType = "MANUFACTURER" | "WEIGHING_SCALE" | "INTERNAL";
