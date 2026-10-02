@@ -1,5 +1,6 @@
 import { useEffect, useState, useCallback, useMemo } from "react";
 import { invoke } from "@tauri-apps/api/core";
+import AiAssistantWorkspace from "./AiAssistantWorkspace";
 import {
   SystemStatus,
   SYSTEM_DEFAULTS,
@@ -337,6 +338,7 @@ export default function App() {
     | "backups"
     | "employees"
     | "permissions"
+    | "ai"
   >("dashboard");
 
 
@@ -1356,11 +1358,26 @@ export default function App() {
       backups: "BACKUP_RESTORE",
       employees: "EMPLOYEES",
       permissions: "PERMISSIONS",
+      ai: "REPORTS",
     };
 
     const requiredPerm = tabPermMap[activeTab];
     if (requiredPerm && !currentUserPermissions.includes(requiredPerm)) {
-      const candidateTabs: Array<"dashboard" | "products" | "pos" | "purchases" | "suppliers" | "expenses" | "transactions" | "credits" | "orders" | "returns" | "corrections" | "backups"> = [
+      const candidateTabs: Array<
+        | "dashboard"
+        | "products"
+        | "pos"
+        | "purchases"
+        | "suppliers"
+        | "expenses"
+        | "transactions"
+        | "credits"
+        | "orders"
+        | "returns"
+        | "corrections"
+        | "backups"
+        | "ai"
+      > = [
         "dashboard",
         "products",
         "pos",
@@ -1373,6 +1390,7 @@ export default function App() {
         "returns",
         "corrections",
         "backups",
+        "ai",
       ];
       const nextTab = candidateTabs.find((t) => {
         const perm = tabPermMap[t];
@@ -3879,6 +3897,19 @@ export default function App() {
                   {backupsList.length}
                 </span>
               )}
+            </button>
+          )}
+
+          {isPermitted("REPORTS") && (
+            <button
+              id="nav-tab-ai"
+              className={`nav-tab-btn ${activeTab === "ai" ? "active" : ""}`}
+              onClick={() => setActiveTab("ai")}
+            >
+              <span>🤖 AI Assistant</span>
+              <span className="tab-badge" style={{ background: "rgba(56, 189, 248, 0.2)", color: "#38bdf8" }}>
+                AI
+              </span>
             </button>
           )}
 
@@ -7856,6 +7887,32 @@ export default function App() {
           </main>
         );
       })()}
+
+      {activeTab === "ai" && (
+        <AiAssistantWorkspace
+          currentUser={currentUser}
+          onNavigateTab={(tab) => {
+            if (
+              [
+                "dashboard",
+                "products",
+                "pos",
+                "purchases",
+                "suppliers",
+                "expenses",
+                "transactions",
+                "credits",
+                "orders",
+                "returns",
+                "corrections",
+                "backups",
+              ].includes(tab)
+            ) {
+              setActiveTab(tab as any);
+            }
+          }}
+        />
+      )}
 
 
       {/* ======================================================================================== */}

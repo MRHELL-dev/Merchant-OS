@@ -1276,6 +1276,163 @@ test("Contract Verification: PACKAGE B / Feature 3 Unified Sales & Purchase Hist
   assert.equal(purchaseDetail.items[0]?.unitCostCents, 90000);
 });
 
+test("Contract Verification: PACKAGE C / Feature 1 AI Assistant IPC contracts & response processing", () => {
+  const queryInput: import("@merchant-os/shared").AIQueryInput = {
+    query: "How much Basmati Rice do I have?",
+    language: null,
+    isVoiceTranscript: false,
+  };
+  assert.equal(queryInput.query, "How much Basmati Rice do I have?");
+  assert.equal(queryInput.isVoiceTranscript, false);
 
+  // 1. Informational response
+  const infoResponse: import("@merchant-os/shared").AIResponseDto = {
+    mode: "INFORMATIONAL",
+    intentType: "CHECK_STOCK",
+    explanation: "Basmati Rice 1kg: 25.000 kg available across active inventory.",
+    preparedAction: null,
+    recommendations: [],
+    ambiguityOptions: [],
+    offlineMode: true,
+    providerName: "DeterministicLocalInterpreter",
+  };
+  assert.equal(infoResponse.mode, "INFORMATIONAL");
+  assert.equal(infoResponse.intentType, "CHECK_STOCK");
+  assert.ok(infoResponse.explanation.includes("25.000 kg"));
 
+  // 2. Recommendation response
+  const recItem: import("@merchant-os/shared").DemandRecommendationDto = {
+    productId: "prod_sugar_1",
+    productName: "Refined Sugar 1kg",
+    unit: "kg",
+    currentStockMillie: 3000,
+    minStockLevelMillie: 5000,
+    recentSalesMillie: 0,
+    estimatedDaysToStockout: 0,
+    recommendedReorderMillie: 7000,
+    suggestedSupplierId: null,
+    suggestedSupplierName: null,
+    reason: "Stock level (3.000 kg) is below minimum threshold (5.000 kg)",
+    confidence: 0.9,
+  };
+  const recResponse: import("@merchant-os/shared").AIResponseDto = {
+    mode: "RECOMMENDATION",
+    intentType: "CHECK_LOW_STOCK",
+    explanation: "Identified 1 item(s) below or approaching minimum stock thresholds.",
+    preparedAction: null,
+    recommendations: [recItem],
+    ambiguityOptions: [],
+    offlineMode: true,
+    providerName: "DeterministicLocalInterpreter",
+  };
+  assert.equal(recResponse.mode, "RECOMMENDATION");
+  assert.equal(recResponse.recommendations.length, 1);
+  assert.equal(recResponse.recommendations[0]?.productName, "Refined Sugar 1kg");
 
+  // 3. PreparedAction response (Review-Only)
+  const preparedSaleIntent: import("@merchant-os/shared").CreateSaleIntent = {
+    intentType: "CREATE_SALE",
+    items: [
+      {
+        productReference: "Basmati Rice",
+        productId: "prod_rice_1",
+        productName: "Basmati Rice 1kg",
+        quantityDisplay: "2",
+        quantityMillie: 2000,
+        unitPriceCents: 15000,
+      },
+    ],
+    customerReference: "Walk-in Customer",
+    customerId: null,
+    paymentMethod: "CASH",
+    settlementMode: "PAID",
+  };
+  const preparedResponse: import("@merchant-os/shared").AIResponseDto = {
+    mode: "PREPARED_ACTION",
+    intentType: "CREATE_SALE",
+    explanation: "Prepared sale of 2 Basmati Rice 1kg for cash.",
+    preparedAction: preparedSaleIntent,
+    recommendations: [],
+    ambiguityOptions: [],
+    offlineMode: true,
+    providerName: "DeterministicLocalInterpreter",
+  };
+  assert.equal(preparedResponse.mode, "PREPARED_ACTION");
+  assert.ok(preparedResponse.preparedAction);
+  assert.equal(preparedResponse.preparedAction?.intentType, "CREATE_SALE");
+  // Review-only invariant: StructuredIntent proposal has no preparationToken or executionToken
+  assert.equal((preparedResponse.preparedAction as any).preparationToken, undefined);
+
+  // 4. Ambiguous response
+  const ambiguousResponse: import("@merchant-os/shared").AIResponseDto = {
+    mode: "AMBIGUOUS",
+    intentType: "GENERAL_QUERY",
+    explanation: "Multiple matching options found. Please select or clarify:",
+    preparedAction: null,
+    recommendations: [],
+    ambiguityOptions: ["Basmati Rice 1kg", "Brown Rice 5kg"],
+    offlineMode: true,
+    providerName: "DeterministicLocalInterpreter",
+  };
+  assert.equal(ambiguousResponse.mode, "AMBIGUOUS");
+  assert.equal(ambiguousResponse.ambiguityOptions.length, 2);
+
+  // 5. Error response
+  const errorResponse: import("@merchant-os/shared").AIResponseDto = {
+    mode: "ERROR",
+    intentType: "CHECK_STOCK",
+    explanation: "Permission denied: requires INVENTORY permission",
+    preparedAction: null,
+    recommendations: [],
+    ambiguityOptions: [],
+    offlineMode: true,
+    providerName: "DeterministicLocalInterpreter",
+  };
+  assert.equal(errorResponse.mode, "ERROR");
+  assert.ok(errorResponse.explanation.includes("Permission denied"));
+});
+
+test("UI Architecture Verification: PACKAGE C / Feature 1 AI Assistant Workspace", () => {
+  const rootDir = fs.existsSync(path.resolve(process.cwd(), "apps"))
+    ? process.cwd()
+    : path.resolve(process.cwd(), "..");
+  const workspacePath = path.resolve(rootDir, "apps/desktop/src/AiAssistantWorkspace.tsx");
+  assert.ok(fs.existsSync(workspacePath), "AiAssistantWorkspace.tsx must exist");
+
+  const workspaceContent = fs.readFileSync(workspacePath, "utf-8");
+
+  // 1. Verifies connection to existing query_ai command
+  assert.ok(workspaceContent.includes('"query_ai"'), "Must invoke existing 'query_ai' command");
+  assert.ok(!workspaceContent.includes('"query_ai_v2"'), "Must NOT invent alternate AI commands");
+
+  // 2. Verifies review-only prepared action safety (NO direct transaction execution)
+  assert.ok(workspaceContent.includes("PREPARED ACTION (REVIEW-ONLY)"), "Must display review-only header");
+  assert.ok(!workspaceContent.includes("confirm_sale"), "AI workspace must NEVER directly execute confirm_sale");
+  assert.ok(!workspaceContent.includes("confirm_purchase"), "AI workspace must NEVER directly execute confirm_purchase");
+  assert.ok(!workspaceContent.includes("confirm_customer_payment"), "AI workspace must NEVER directly execute confirm_customer_payment");
+
+  // 3. Verifies all 5 modes are rendered
+  assert.ok(workspaceContent.includes("INFORMATIONAL") || workspaceContent.includes("ai-explanation-text"));
+  assert.ok(workspaceContent.includes("RECOMMENDATION"));
+  assert.ok(workspaceContent.includes("PREPARED_ACTION"));
+  assert.ok(workspaceContent.includes("AMBIGUOUS"));
+  assert.ok(workspaceContent.includes("ai-error-box") || workspaceContent.includes("isError"));
+
+  // 4. Verifies required UI elements
+  assert.ok(workspaceContent.includes('id="ai-assistant-workspace"'));
+  assert.ok(workspaceContent.includes('id="ai-assistant-header"'));
+  assert.ok(workspaceContent.includes('id="ai-conversation-area"'));
+  assert.ok(workspaceContent.includes('id="ai-clear-btn"'));
+  assert.ok(workspaceContent.includes('id="ai-query-input"'));
+  assert.ok(workspaceContent.includes('id="ai-send-btn"'));
+  assert.ok(workspaceContent.includes('id="ai-empty-state"'));
+
+  // 5. Verifies App.tsx integration
+  const appTsxPath = path.resolve(rootDir, "apps/desktop/src/App.tsx");
+  const appContent = fs.readFileSync(appTsxPath, "utf-8");
+  assert.ok(appContent.includes('AiAssistantWorkspace'), "App.tsx must import and use AiAssistantWorkspace");
+  assert.ok(appContent.includes('"ai"'), "App.tsx activeTab union must include 'ai'");
+  assert.ok(appContent.includes('isPermitted("REPORTS")'), "App.tsx must check isPermitted('REPORTS') for AI Assistant access");
+  assert.ok(appContent.includes('ai: "REPORTS"'), "App.tsx tabPermMap must map 'ai' to 'REPORTS' permission");
+  assert.ok(appContent.includes('activeTab === "ai"'), "App.tsx must render AiAssistantWorkspace when activeTab is 'ai'");
+});
