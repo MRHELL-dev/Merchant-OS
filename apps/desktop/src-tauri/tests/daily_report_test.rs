@@ -1,7 +1,12 @@
 use desktop_lib::auth::{AuthService, PermissionKey, Role};
 use desktop_lib::commands::{
-    create_initial_admin_inner, get_daily_report_inner, AuthSession, CreateInitialAdminInput,
+    confirm_customer_return_inner, confirm_sale_inner, create_initial_admin_inner,
+    get_daily_report_inner, get_daily_report_with_tz_inner, get_dashboard_summary_with_tz_inner,
+    prepare_customer_return_inner, prepare_sale_inner, AuthSession, ConfirmCustomerReturnIpcInput,
+    ConfirmSaleIpcInput, CreateInitialAdminInput, PrepareCustomerReturnIpcInput,
+    PrepareSaleIpcInput, PreparedReturnCache, PreparedSaleCache, ReturnItemInput, SaleItemIpcInput,
 };
+use desktop_lib::db::time::current_local_date_for_offset;
 use desktop_lib::db::DatabaseManager;
 
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -761,4 +766,531 @@ fn test_09_read_only_safety_and_offline_operation() {
         Ok(())
     })
     .expect("Verify zero mutations");
+}
+
+// ================================================================================================
+// 10. DAILY SALES SUMMARY: SALES OVERVIEW, PAYMENT METHODS & SETTLEMENT SEPARATION
+// ================================================================================================
+
+#[test]
+fn test_10_daily_summary_sales_overview_and_payment_breakdown() {
+    let (db, _dir) = setup_test_db("summary_payments");
+    let session = AuthSession::default();
+    create_initial_admin_inner(
+        &db,
+        &session,
+        CreateInitialAdminInput {
+            username: "admin_pay".to_string(),
+            password: "AdminPassword123!".to_string(),
+            confirm_password: "AdminPassword123!".to_string(),
+        },
+    )
+    .expect("Create admin");
+    let admin_id = session.get_identity().unwrap().user_id().to_string();
+
+    db.with_connection(|conn| {
+        conn.execute(
+            "INSERT INTO customers (id, name, phone, current_credit_cents, created_at, updated_at)
+             VALUES ('cust_pay_1', 'Ramesh Store', '9990001111', 2000, '2026-11-29T00:00:00Z', '2026-11-29T00:00:00Z')",
+            [],
+        )?;
+        conn.execute(
+            "INSERT INTO products (id, name, unit, cost_price_cents, selling_price_cents, created_at, updated_at)
+             VALUES ('prod_pay_1', 'Cooking Oil 1L', 'L', 12000, 15000, '2026-11-29T00:00:00Z', '2026-11-29T00:00:00Z')",
+            [],
+        )?;
+
+        // Sale 1: Cash 150.00 (1 qty)
+        conn.execute(
+            "INSERT INTO sales (id, sale_number, customer_id, total_amount_cents, paid_amount_cents, credit_amount_cents, payment_status, user_id, sale_date, created_at)
+             VALUES ('sale_pay_1', 'S-PAY-1', NULL, 15000, 15000, 0, 'PAID', ?1, '2026-11-29T06:00:00Z', '2026-11-29T06:00:00Z')",
+            [&admin_id],
+        )?;
+        conn.execute(
+            "INSERT INTO sale_items (id, sale_id, product_id, quantity, unit_price_cents, cost_price_cents, total_cents)
+             VALUES ('si_pay_1', 'sale_pay_1', 'prod_pay_1', 1000, 15000, 12000, 15000)",
+            [],
+        )?;
+        conn.execute(
+            "INSERT INTO payments (id, payment_type, related_entity_type, related_entity_id, amount_cents, payment_method, user_id, notes, created_at)
+             VALUES ('pmt_pay_1', 'CUSTOMER_SALE', 'SALE', 'sale_pay_1', 15000, 'CASH', ?1, NULL, '2026-11-29T06:00:00Z')",
+            [&admin_id],
+        )?;
+
+        // Sale 2: UPI 100.00 partial + 50.00 Credit (1 qty)
+        conn.execute(
+            "INSERT INTO sales (id, sale_number, customer_id, total_amount_cents, paid_amount_cents, credit_amount_cents, payment_status, user_id, sale_date, created_at)
+             VALUES ('sale_pay_2', 'S-PAY-2', 'cust_pay_1', 15000, 10000, 5000, 'PARTIAL', ?1, '2026-11-29T08:00:00Z', '2026-11-29T08:00:00Z')",
+            [&admin_id],
+        )?;
+        conn.execute(
+            "INSERT INTO sale_items (id, sale_id, product_id, quantity, unit_price_cents, cost_price_cents, total_cents)
+             VALUES ('si_pay_2', 'sale_pay_2', 'prod_pay_1', 1000, 15000, 12000, 15000)",
+            [],
+        )?;
+        conn.execute(
+            "INSERT INTO payments (id, payment_type, related_entity_type, related_entity_id, amount_cents, payment_method, user_id, notes, created_at)
+             VALUES ('pmt_pay_2', 'CUSTOMER_SALE', 'SALE', 'sale_pay_2', 10000, 'UPI', ?1, NULL, '2026-11-29T08:00:00Z')",
+            [&admin_id],
+        )?;
+
+        // Sale 3: Bank Transfer 300.00 (2 qty)
+        conn.execute(
+            "INSERT INTO sales (id, sale_number, customer_id, total_amount_cents, paid_amount_cents, credit_amount_cents, payment_status, user_id, sale_date, created_at)
+             VALUES ('sale_pay_3', 'S-PAY-3', NULL, 30000, 30000, 0, 'PAID', ?1, '2026-11-29T10:00:00Z', '2026-11-29T10:00:00Z')",
+            [&admin_id],
+        )?;
+        conn.execute(
+            "INSERT INTO sale_items (id, sale_id, product_id, quantity, unit_price_cents, cost_price_cents, total_cents)
+             VALUES ('si_pay_3', 'sale_pay_3', 'prod_pay_1', 2000, 15000, 12000, 30000)",
+            [],
+        )?;
+        conn.execute(
+            "INSERT INTO payments (id, payment_type, related_entity_type, related_entity_id, amount_cents, payment_method, user_id, notes, created_at)
+             VALUES ('pmt_pay_3', 'CUSTOMER_SALE', 'SALE', 'sale_pay_3', 30000, 'BANK_TRANSFER', ?1, NULL, '2026-11-29T10:00:00Z')",
+            [&admin_id],
+        )?;
+
+        // Separate Khata credit settlement on same day (must NOT inflate day's gross/collected sales)
+        conn.execute(
+            "INSERT INTO payments (id, payment_type, related_entity_type, related_entity_id, amount_cents, payment_method, user_id, notes, created_at)
+             VALUES ('pmt_settle_1', 'CUSTOMER_CREDIT_SETTLEMENT', 'CUSTOMER', 'cust_pay_1', 2000, 'CASH', ?1, 'Khata settlement', '2026-11-29T11:00:00Z')",
+            [&admin_id],
+        )?;
+
+        Ok(())
+    })
+    .expect("Insert payment breakdown fixture");
+
+    let report = get_daily_report_with_tz_inner(
+        &db,
+        &session,
+        "2026-11-29".to_string(),
+        Some(330),
+    )
+    .expect("Get daily summary");
+
+    assert_eq!(report.completed_sales_count, 3);
+    assert_eq!(report.total_selling_cents, 60000);
+    assert_eq!(report.total_items_sold_millie, 4000);
+    assert_eq!(report.average_transaction_value_cents, 20000);
+
+    // No double counting across sales.paid_amount_cents vs payments rows
+    assert_eq!(report.cash_received_cents, 15000);
+    assert_eq!(report.upi_received_cents, 10000);
+    assert_eq!(report.bank_card_received_cents, 30000);
+    assert_eq!(report.other_payments_cents, 0);
+    assert_eq!(report.total_collected_cents, 55000);
+    assert_eq!(report.paid_amount_cents, 55000);
+    assert_eq!(report.credit_amount_cents, 5000);
+    assert_eq!(report.credit_settlements_collected_cents, 2000);
+    assert_eq!(
+        report.paid_amount_cents + report.credit_amount_cents,
+        report.total_selling_cents
+    );
+}
+
+// ================================================================================================
+// 11. DAILY SALES SUMMARY: CUSTOMER RETURNS, REFUNDS & SUPPLIER RETURN EXCLUSION
+// ================================================================================================
+
+#[test]
+fn test_11_daily_summary_returns_refunds_and_supplier_return_exclusion() {
+    let (db, _dir) = setup_test_db("summary_returns");
+    let session = AuthSession::default();
+    create_initial_admin_inner(
+        &db,
+        &session,
+        CreateInitialAdminInput {
+            username: "admin_ret".to_string(),
+            password: "AdminPassword123!".to_string(),
+            confirm_password: "AdminPassword123!".to_string(),
+        },
+    )
+    .expect("Create admin");
+    let admin_id = session.get_identity().unwrap().user_id().to_string();
+
+    db.with_connection(|conn| {
+        conn.execute(
+            "INSERT INTO suppliers (id, name, phone, current_outstanding_cents, created_at, updated_at)
+             VALUES ('sup_ret_1', 'Metro Wholesale', '8887776666', 0, '2026-11-28T00:00:00Z', '2026-11-28T00:00:00Z')",
+            [],
+        )?;
+        conn.execute(
+            "INSERT INTO products (id, name, unit, cost_price_cents, selling_price_cents, created_at, updated_at)
+             VALUES ('prod_ret_1', 'Tea Powder 500g', 'pack', 10000, 14000, '2026-11-28T00:00:00Z', '2026-11-28T00:00:00Z')",
+            [],
+        )?;
+
+        // Confirmed sale for 420.00 (42000 cents)
+        conn.execute(
+            "INSERT INTO sales (id, sale_number, customer_id, total_amount_cents, paid_amount_cents, credit_amount_cents, payment_status, user_id, sale_date, created_at)
+             VALUES ('sale_ret_1', 'S-RET-1', NULL, 42000, 42000, 0, 'PAID', ?1, '2026-11-29T05:00:00Z', '2026-11-29T05:00:00Z')",
+            [&admin_id],
+        )?;
+        conn.execute(
+            "INSERT INTO sale_items (id, sale_id, product_id, quantity, unit_price_cents, cost_price_cents, total_cents)
+             VALUES ('si_ret_1', 'sale_ret_1', 'prod_ret_1', 3000, 14000, 10000, 42000)",
+            [],
+        )?;
+        conn.execute(
+            "INSERT INTO payments (id, payment_type, related_entity_type, related_entity_id, amount_cents, payment_method, user_id, notes, created_at)
+             VALUES ('pmt_ret_sale_1', 'CUSTOMER_SALE', 'SALE', 'sale_ret_1', 42000, 'CASH', ?1, NULL, '2026-11-29T05:00:00Z')",
+            [&admin_id],
+        )?;
+
+        // Customer return of 1 pack (140.00) with 140.00 cash refund payout
+        conn.execute(
+            "INSERT INTO returns (id, return_number, return_type, reference_id, customer_id, supplier_id, total_amount_cents, reason, admin_user_id, created_at)
+             VALUES ('cret_1', 'RET-C-1', 'CUSTOMER_RETURN', 'sale_ret_1', NULL, NULL, 14000, 'Opened seal', ?1, '2026-11-29T07:00:00Z')",
+            [&admin_id],
+        )?;
+        conn.execute(
+            "INSERT INTO payments (id, payment_type, related_entity_type, related_entity_id, amount_cents, payment_method, user_id, notes, created_at)
+             VALUES ('pmt_cret_1', 'CUSTOMER_RETURN_REFUND', 'RETURN', 'cret_1', 14000, 'CASH', ?1, 'Cash refund', '2026-11-29T07:00:00Z')",
+            [&admin_id],
+        )?;
+
+        // Supplier return on the SAME day (999.00) -> MUST BE EXCLUDED from customer returns and net sales
+        conn.execute(
+            "INSERT INTO returns (id, return_number, return_type, reference_id, customer_id, supplier_id, total_amount_cents, reason, admin_user_id, created_at)
+             VALUES ('sret_1', 'RET-S-1', 'SUPPLIER_RETURN', NULL, NULL, 'sup_ret_1', 99900, 'Expired batch', ?1, '2026-11-29T09:00:00Z')",
+            [&admin_id],
+        )?;
+
+        Ok(())
+    })
+    .expect("Insert returns fixture");
+
+    let report = get_daily_report_with_tz_inner(
+        &db,
+        &session,
+        "2026-11-29".to_string(),
+        Some(330),
+    )
+    .expect("Get daily summary with returns");
+
+    assert_eq!(report.total_selling_cents, 42000);
+    assert_eq!(report.customer_returns_count, 1);
+    assert_eq!(report.customer_returns_cents, 14000);
+    assert_eq!(report.customer_refunds_cents, 14000);
+    assert_eq!(report.net_sales_cents, 28000);
+}
+
+// ================================================================================================
+// 12. DAILY SALES SUMMARY: GROSS MARGIN VS MARKUP & MISSING HISTORICAL COST HANDLING
+// ================================================================================================
+
+#[test]
+fn test_12_daily_summary_gross_margin_vs_markup_and_missing_cost() {
+    let (db, _dir) = setup_test_db("summary_margin");
+    let session = AuthSession::default();
+    create_initial_admin_inner(
+        &db,
+        &session,
+        CreateInitialAdminInput {
+            username: "admin_margin".to_string(),
+            password: "AdminPassword123!".to_string(),
+            confirm_password: "AdminPassword123!".to_string(),
+        },
+    )
+    .expect("Create admin");
+    let admin_id = session.get_identity().unwrap().user_id().to_string();
+
+    db.with_connection(|conn| {
+        conn.execute(
+            "INSERT INTO products (id, name, unit, cost_price_cents, selling_price_cents, created_at, updated_at)
+             VALUES ('prod_m_ok', 'Ghee 1L', 'L', 7500, 10000, '2026-11-28T00:00:00Z', '2026-11-28T00:00:00Z')",
+            [],
+        )?;
+        conn.execute(
+            "INSERT INTO products (id, name, unit, cost_price_cents, selling_price_cents, created_at, updated_at)
+             VALUES ('prod_m_missing', 'Loose Pulse', 'kg', 0, 12000, '2026-11-28T00:00:00Z', '2026-11-28T00:00:00Z')",
+            [],
+        )?;
+
+        // Day A: reliable historical costs (Selling 10000, Cost 7500 -> Margin = 25.0%, Markup = 33.33%)
+        conn.execute(
+            "INSERT INTO sales (id, sale_number, customer_id, total_amount_cents, paid_amount_cents, credit_amount_cents, payment_status, user_id, sale_date, created_at)
+             VALUES ('sale_m_a', 'S-MA', NULL, 10000, 10000, 0, 'PAID', ?1, '2026-11-28T10:00:00Z', '2026-11-28T10:00:00Z')",
+            [&admin_id],
+        )?;
+        conn.execute(
+            "INSERT INTO sale_items (id, sale_id, product_id, quantity, unit_price_cents, cost_price_cents, total_cents)
+             VALUES ('si_m_a', 'sale_m_a', 'prod_m_ok', 1000, 10000, 7500, 10000)",
+            [],
+        )?;
+
+        // Day B: includes an item with missing historical cost (cost_price_cents = 0)
+        conn.execute(
+            "INSERT INTO sales (id, sale_number, customer_id, total_amount_cents, paid_amount_cents, credit_amount_cents, payment_status, user_id, sale_date, created_at)
+             VALUES ('sale_m_b', 'S-MB', NULL, 22000, 22000, 0, 'PAID', ?1, '2026-11-29T10:00:00Z', '2026-11-29T10:00:00Z')",
+            [&admin_id],
+        )?;
+        conn.execute(
+            "INSERT INTO sale_items (id, sale_id, product_id, quantity, unit_price_cents, cost_price_cents, total_cents)
+             VALUES ('si_m_b1', 'sale_m_b', 'prod_m_ok', 1000, 10000, 7500, 10000)",
+            [],
+        )?;
+        conn.execute(
+            "INSERT INTO sale_items (id, sale_id, product_id, quantity, unit_price_cents, cost_price_cents, total_cents)
+             VALUES ('si_m_b2', 'sale_m_b', 'prod_m_missing', 1000, 12000, 0, 12000)",
+            [],
+        )?;
+
+        Ok(())
+    })
+    .expect("Insert margin fixture");
+
+    let rep_a = get_daily_report_with_tz_inner(&db, &session, "2026-11-28".to_string(), Some(330))
+        .expect("Report Day A");
+    assert!(rep_a.has_reliable_cost);
+    let gm_a = rep_a.gross_margin_percentage.expect("Reliable gross margin");
+    assert!((gm_a - 25.0).abs() < 0.01, "Expected 25.0% margin, got {}", gm_a);
+    assert!((rep_a.markup_percentage - 33.3333).abs() < 0.05);
+    assert_eq!(rep_a.top_sold_products[0].unit_selling_price_cents, 10000);
+    assert!(rep_a.top_sold_products[0].has_reliable_cost);
+    assert!((rep_a.top_sold_products[0].margin_percentage.unwrap() - 25.0).abs() < 0.01);
+
+    let rep_b = get_daily_report_with_tz_inner(&db, &session, "2026-11-29".to_string(), Some(330))
+        .expect("Report Day B");
+    assert!(!rep_b.has_reliable_cost, "Overall margin unreliable when any item lacks historical cost");
+    assert_eq!(rep_b.gross_margin_percentage, None);
+
+    let item_ok = rep_b
+        .top_sold_products
+        .iter()
+        .find(|p| p.product_id == "prod_m_ok")
+        .unwrap();
+    let item_missing = rep_b
+        .top_sold_products
+        .iter()
+        .find(|p| p.product_id == "prod_m_missing")
+        .unwrap();
+    assert!(item_ok.has_reliable_cost);
+    assert!((item_ok.margin_percentage.unwrap() - 25.0).abs() < 0.01);
+    assert!(!item_missing.has_reliable_cost);
+    assert_eq!(item_missing.margin_percentage, None);
+    assert_eq!(item_missing.unit_selling_price_cents, 12000);
+}
+
+// ================================================================================================
+// 13. DAILY SALES SUMMARY: IST MIDNIGHT BOUNDARIES & LEGACY TIMESTAMPS
+// ================================================================================================
+
+#[test]
+fn test_13_daily_summary_ist_timezone_and_legacy_timestamps() {
+    let (db, _dir) = setup_test_db("summary_ist_tz");
+    let session = AuthSession::default();
+    create_initial_admin_inner(
+        &db,
+        &session,
+        CreateInitialAdminInput {
+            username: "admin_ist".to_string(),
+            password: "AdminPassword123!".to_string(),
+            confirm_password: "AdminPassword123!".to_string(),
+        },
+    )
+    .expect("Create admin");
+    let admin_id = session.get_identity().unwrap().user_id().to_string();
+
+    db.with_connection(|conn| {
+        conn.execute(
+            "INSERT INTO products (id, name, unit, cost_price_cents, selling_price_cents, created_at, updated_at)
+             VALUES ('prod_ist_1', 'Atta 5kg', 'bag', 20000, 25000, '2026-11-28T00:00:00Z', '2026-11-28T00:00:00Z')",
+            [],
+        )?;
+
+        // 2026-11-29T18:29:59Z == 2026-11-29 23:59:59 IST -> belongs to 2026-11-29 IST
+        conn.execute(
+            "INSERT INTO sales (id, sale_number, customer_id, total_amount_cents, paid_amount_cents, credit_amount_cents, payment_status, user_id, sale_date, created_at)
+             VALUES ('sale_ist_29', 'S-IST-29', NULL, 25000, 25000, 0, 'PAID', ?1, '2026-11-29T18:29:59Z', '2026-11-29T18:29:59Z')",
+            [&admin_id],
+        )?;
+        conn.execute(
+            "INSERT INTO sale_items (id, sale_id, product_id, quantity, unit_price_cents, cost_price_cents, total_cents)
+             VALUES ('si_ist_29', 'sale_ist_29', 'prod_ist_1', 1000, 25000, 20000, 25000)",
+            [],
+        )?;
+
+        // 2026-11-29T18:30:01Z == 2026-11-30 00:00:01 IST -> belongs to 2026-11-30 IST!
+        conn.execute(
+            "INSERT INTO sales (id, sale_number, customer_id, total_amount_cents, paid_amount_cents, credit_amount_cents, payment_status, user_id, sale_date, created_at)
+             VALUES ('sale_ist_30', 'S-IST-30', NULL, 50000, 50000, 0, 'PAID', ?1, '2026-11-29T18:30:01Z', '2026-11-29T18:30:01Z')",
+            [&admin_id],
+        )?;
+        conn.execute(
+            "INSERT INTO sale_items (id, sale_id, product_id, quantity, unit_price_cents, cost_price_cents, total_cents)
+             VALUES ('si_ist_30', 'sale_ist_30', 'prod_ist_1', 2000, 25000, 20000, 50000)",
+            [],
+        )?;
+
+        // Legacy SystemTime { tv_sec: 1796013000 } == 2026-11-30T04:30:00Z == 2026-11-30 10:00:00 IST
+        conn.execute(
+            "INSERT INTO sales (id, sale_number, customer_id, total_amount_cents, paid_amount_cents, credit_amount_cents, payment_status, user_id, sale_date, created_at)
+             VALUES ('sale_ist_sys', 'S-IST-SYS', NULL, 25000, 25000, 0, 'PAID', ?1, 'SystemTime { tv_sec: 1796013000, tv_nsec: 0 }', 'SystemTime { tv_sec: 1796013000, tv_nsec: 0 }')",
+            [&admin_id],
+        )?;
+        conn.execute(
+            "INSERT INTO sale_items (id, sale_id, product_id, quantity, unit_price_cents, cost_price_cents, total_cents)
+             VALUES ('si_ist_sys', 'sale_ist_sys', 'prod_ist_1', 1000, 25000, 20000, 25000)",
+            [],
+        )?;
+
+        Ok(())
+    })
+    .expect("Insert IST timezone fixture");
+
+    let rep_29_ist = get_daily_report_with_tz_inner(&db, &session, "2026-11-29".to_string(), Some(330))
+        .expect("Report 2026-11-29 IST");
+    assert_eq!(rep_29_ist.completed_sales_count, 1);
+    assert_eq!(rep_29_ist.total_selling_cents, 25000);
+
+    let rep_30_ist = get_daily_report_with_tz_inner(&db, &session, "2026-11-30".to_string(), Some(330))
+        .expect("Report 2026-11-30 IST");
+    assert_eq!(rep_30_ist.completed_sales_count, 2);
+    assert_eq!(rep_30_ist.total_selling_cents, 75000);
+    assert_eq!(rep_30_ist.total_items_sold_millie, 3000);
+}
+
+// ================================================================================================
+// 14. END-TO-END OFFLINE POS SALE + CUSTOMER RETURN -> DAILY SALES SUMMARY
+// ================================================================================================
+
+#[test]
+fn test_14_offline_pos_sale_and_return_flow_reflects_in_daily_summary() {
+    let (db, _dir) = setup_test_db("summary_e2e");
+    let session = AuthSession::default();
+    create_initial_admin_inner(
+        &db,
+        &session,
+        CreateInitialAdminInput {
+            username: "admin_e2e".to_string(),
+            password: "AdminPassword123!".to_string(),
+            confirm_password: "AdminPassword123!".to_string(),
+        },
+    )
+    .expect("Create admin");
+
+    db.with_connection(|conn| {
+        conn.execute(
+            "INSERT INTO products (id, name, unit, cost_price_cents, selling_price_cents, created_at, updated_at)
+             VALUES ('prod_e2e_1', 'Dairy Milk Pack', 'pcs', 3000, 5000, '2026-11-01T00:00:00Z', '2026-11-01T00:00:00Z')",
+            [],
+        )?;
+        conn.execute(
+            "INSERT INTO inventory (id, product_id, current_quantity, last_updated_at)
+             VALUES ('inv_e2e_1', 'prod_e2e_1', 20000, '2026-11-01T00:00:00Z')",
+            [],
+        )?;
+        Ok(())
+    })
+    .expect("Seed inventory");
+
+    let sale_cache = PreparedSaleCache::default();
+    let return_cache = PreparedReturnCache::default();
+
+    // 1. Offline Cash sale of 2 pcs (10000 cents)
+    let prep_cash = prepare_sale_inner(
+        &db,
+        &session,
+        &sale_cache,
+        PrepareSaleIpcInput {
+            customer_id: None,
+            items: vec![SaleItemIpcInput {
+                product_id: "prod_e2e_1".to_string(),
+                quantity: 2000,
+            }],
+            settlement_mode: "PAID".to_string(),
+            payment_method: Some("CASH".to_string()),
+        },
+    )
+    .expect("Prepare cash sale");
+    let cash_receipt = confirm_sale_inner(
+        &db,
+        &session,
+        &sale_cache,
+        ConfirmSaleIpcInput {
+            preparation_token: prep_cash.preparation_token,
+        },
+    )
+    .expect("Confirm cash sale");
+
+    // 2. Offline UPI sale of 1 pc (5000 cents)
+    let prep_upi = prepare_sale_inner(
+        &db,
+        &session,
+        &sale_cache,
+        PrepareSaleIpcInput {
+            customer_id: None,
+            items: vec![SaleItemIpcInput {
+                product_id: "prod_e2e_1".to_string(),
+                quantity: 1000,
+            }],
+            settlement_mode: "PAID".to_string(),
+            payment_method: Some("UPI".to_string()),
+        },
+    )
+    .expect("Prepare UPI sale");
+    confirm_sale_inner(
+        &db,
+        &session,
+        &sale_cache,
+        ConfirmSaleIpcInput {
+            preparation_token: prep_upi.preparation_token,
+        },
+    )
+    .expect("Confirm UPI sale");
+
+    // 3. Offline Customer return of 1 pc (5000 cents cash refund)
+    let prep_ret = prepare_customer_return_inner(
+        &db,
+        &session,
+        &return_cache,
+        PrepareCustomerReturnIpcInput {
+            customer_id: None,
+            reference_sale_id: Some(cash_receipt.sale_id),
+            items: vec![ReturnItemInput {
+                product_id: "prod_e2e_1".to_string(),
+                quantity: 1000,
+                notes: None,
+            }],
+            reason: "Defective".to_string(),
+            refund_payment_method: Some("CASH".to_string()),
+        },
+    )
+    .expect("Prepare return");
+    confirm_customer_return_inner(
+        &db,
+        &session,
+        &return_cache,
+        ConfirmCustomerReturnIpcInput {
+            preparation_token: prep_ret.preparation_token,
+        },
+    )
+    .expect("Confirm return");
+
+    let today_ist = current_local_date_for_offset(330);
+    let summary = get_daily_report_with_tz_inner(&db, &session, today_ist, Some(330))
+        .expect("Query Daily Summary after offline POS & return");
+
+    assert_eq!(summary.completed_sales_count, 2);
+    assert_eq!(summary.total_selling_cents, 15000);
+    assert_eq!(summary.total_items_sold_millie, 3000);
+    assert_eq!(summary.average_transaction_value_cents, 7500);
+    assert_eq!(summary.cash_received_cents, 10000);
+    assert_eq!(summary.upi_received_cents, 5000);
+    assert_eq!(summary.total_collected_cents, 15000);
+    assert_eq!(summary.customer_returns_count, 1);
+    assert_eq!(summary.customer_returns_cents, 5000);
+    assert_eq!(summary.customer_refunds_cents, 5000);
+    assert_eq!(summary.net_sales_cents, 10000);
+    assert!(summary.has_reliable_cost);
+    assert!((summary.gross_margin_percentage.unwrap() - 40.0).abs() < 0.01);
+
+    // Dashboard Today's Sales KPI in IST also reflects the exact same 2 sales & 15000 cents
+    let dash = get_dashboard_summary_with_tz_inner(&db, &session, Some(330))
+        .expect("Dashboard IST summary");
+    assert_eq!(dash.today_sales.total_sales_count, 2);
+    assert_eq!(dash.today_sales.total_sales_cents, 15000);
 }

@@ -1,10 +1,21 @@
 use desktop_lib::auth::AuthService;
 use desktop_lib::commands::{
-    confirm_stock_correction_inner, get_stock_corrections_form_data_inner,
-    get_stock_corrections_summary_inner, prepare_stock_correction_inner, AuthSession,
-    ConfirmStockCorrectionPayload, PrepareStockCorrectionPayload, PreparedStockCorrectionCache,
+    confirm_customer_return_inner, confirm_purchase_inner, confirm_sale_inner,
+    confirm_stock_correction_inner, confirm_supplier_return_inner, get_catalog_products_inner,
+    get_stock_corrections_form_data_inner, get_stock_corrections_summary_inner,
+    prepare_customer_return_inner, prepare_purchase_inner, prepare_sale_inner,
+    prepare_stock_correction_inner, prepare_supplier_return_inner, AuthSession,
+    ConfirmCustomerReturnIpcInput, ConfirmPurchaseIpcInput, ConfirmSaleIpcInput,
+    ConfirmStockCorrectionPayload, ConfirmSupplierReturnIpcInput, PrepareCustomerReturnIpcInput,
+    PreparePurchaseIpcInput, PrepareSaleIpcInput, PrepareStockCorrectionPayload,
+    PrepareSupplierReturnIpcInput, PreparedPurchaseCache, PreparedReturnCache, PreparedSaleCache,
+    PreparedStockCorrectionCache, PurchaseItemIpcInput, ReturnItemInput, SaleItemIpcInput,
 };
 use desktop_lib::db::DatabaseManager;
+use desktop_lib::engine::commands::{
+    AuthoritativeReturnItem, Prepared, PreparedStockCorrection, PreparedSupplierReturn,
+};
+use desktop_lib::engine::TransactionEngine;
 
 /// Helper to set up a clean in-memory database with seeded business, users, products, and inventory.
 fn setup_test_context() -> (
@@ -667,4 +678,264 @@ fn test_17_get_stock_corrections_summary() {
     assert_eq!(summary_after.corrections[0].reason, "EXPIRED");
     assert_eq!(summary_after.corrections[1].product_id, "prod_rice");
     assert_eq!(summary_after.corrections[1].reason, "MISCOUNT");
+}
+
+#[test]
+fn test_18_full_inventory_lifecycle_across_all_five_operations() {
+    let (db, session, corr_cache, admin, _, _) = setup_test_context();
+    session.set_identity(Some(admin));
+
+    db.with_connection(|conn| {
+        conn.execute(
+            "INSERT INTO suppliers (id, name, phone, address, current_outstanding_cents, is_active, created_at, updated_at)
+             VALUES ('sup_life', 'ABC Traders', '+919999900011', 'Delhi', 0, 1, '2026-09-13T10:00:00Z', '2026-09-13T10:00:00Z')",
+            [],
+        )?;
+        Ok(())
+    })
+    .unwrap();
+
+    // Starting stock of prod_rice is 20,000 millie (20 kg)
+    let pur_cache = PreparedPurchaseCache::default();
+    let sale_cache = PreparedSaleCache::default();
+    let ret_cache = PreparedReturnCache::default();
+
+    // 1. Purchase +10,000 -> 30,000
+    let p_q = prepare_purchase_inner(
+        &db,
+        &session,
+        &pur_cache,
+        PreparePurchaseIpcInput {
+            supplier_id: "sup_life".to_string(),
+            items: vec![PurchaseItemIpcInput {
+                product_id: "prod_rice".to_string(),
+                quantity: 10000,
+                unit_cost_cents: 8000,
+            }],
+            paid_amount_cents: 80000,
+            payment_method: Some("CASH".to_string()),
+            purchase_date: None,
+        },
+    )
+    .unwrap();
+    confirm_purchase_inner(
+        &db,
+        &session,
+        &pur_cache,
+        ConfirmPurchaseIpcInput {
+            preparation_token: p_q.preparation_token.clone(),
+        },
+    )
+    .unwrap();
+    // Repeated confirm with same token must fail without double-incrementing
+    assert!(confirm_purchase_inner(
+        &db,
+        &session,
+        &pur_cache,
+        ConfirmPurchaseIpcInput {
+            preparation_token: p_q.preparation_token,
+        },
+    )
+    .is_err());
+
+    // 2. Sale -3,000 -> 27,000
+    let s_q = prepare_sale_inner(
+        &db,
+        &session,
+        &sale_cache,
+        PrepareSaleIpcInput {
+            customer_id: None,
+            items: vec![SaleItemIpcInput {
+                product_id: "prod_rice".to_string(),
+                quantity: 3000,
+            }],
+            settlement_mode: "PAID".to_string(),
+            payment_method: Some("CASH".to_string()),
+        },
+    )
+    .unwrap();
+    confirm_sale_inner(
+        &db,
+        &session,
+        &sale_cache,
+        ConfirmSaleIpcInput {
+            preparation_token: s_q.preparation_token,
+        },
+    )
+    .unwrap();
+
+    // 3. Customer return +1,000 -> 28,000
+    let cr_q = prepare_customer_return_inner(
+        &db,
+        &session,
+        &ret_cache,
+        PrepareCustomerReturnIpcInput {
+            customer_id: None,
+            reference_sale_id: None,
+            items: vec![ReturnItemInput {
+                product_id: "prod_rice".to_string(),
+                quantity: 1000,
+                notes: None,
+            }],
+            reason: "Returned bag".to_string(),
+            refund_payment_method: Some("CASH".to_string()),
+        },
+    )
+    .unwrap();
+    confirm_customer_return_inner(
+        &db,
+        &session,
+        &ret_cache,
+        ConfirmCustomerReturnIpcInput {
+            preparation_token: cr_q.preparation_token,
+        },
+    )
+    .unwrap();
+
+    // 4. Supplier return -2,000 -> 26,000
+    let sr_q = prepare_supplier_return_inner(
+        &db,
+        &session,
+        &ret_cache,
+        PrepareSupplierReturnIpcInput {
+            supplier_id: Some("sup_life".to_string()),
+            reference_purchase_id: None,
+            items: vec![ReturnItemInput {
+                product_id: "prod_rice".to_string(),
+                quantity: 2000,
+                notes: None,
+            }],
+            reason: "Batch quality return".to_string(),
+        },
+    )
+    .unwrap();
+    confirm_supplier_return_inner(
+        &db,
+        &session,
+        &ret_cache,
+        ConfirmSupplierReturnIpcInput {
+            preparation_token: sr_q.preparation_token,
+        },
+    )
+    .unwrap();
+
+    // 5. Manual stock correction -1,500 -> 24,500
+    let sc_q = prepare_stock_correction_inner(
+        &db,
+        &session,
+        &corr_cache,
+        PrepareStockCorrectionPayload {
+            product_id: "prod_rice".to_string(),
+            quantity_change: -1500,
+            reason: "MISCOUNT".to_string(),
+            note: "Shelf count verification".to_string(),
+        },
+    )
+    .unwrap();
+    let sc_receipt = confirm_stock_correction_inner(
+        &db,
+        &session,
+        &corr_cache,
+        ConfirmStockCorrectionPayload {
+            preparation_token: sc_q.preparation_token,
+        },
+    )
+    .unwrap();
+    assert_eq!(sc_receipt.quantity_before, 26000);
+    assert_eq!(sc_receipt.quantity_after, 24500);
+
+    // Verify authoritative catalog query, form data query, and SQLite ledger sum agree (24,500)
+    let catalog = get_catalog_products_inner(&db, &session).unwrap();
+    let rice_cat = catalog.iter().find(|p| p.id == "prod_rice").unwrap();
+    assert_eq!(rice_cat.current_stock_millie, 24500);
+
+    let corr_form = get_stock_corrections_form_data_inner(&db, &session).unwrap();
+    let rice_corr = corr_form.products.iter().find(|p| p.id == "prod_rice").unwrap();
+    assert_eq!(rice_corr.current_quantity, 24500);
+
+    db.with_connection(|conn| {
+        let mov_sum: i64 = conn.query_row(
+            "SELECT COALESCE(SUM(quantity_change), 0) FROM stock_movements WHERE product_id = 'prod_rice'",
+            [],
+            |r| r.get(0),
+        )?;
+        assert_eq!(mov_sum, 4500); // +10000 - 3000 + 1000 - 2000 - 1500
+        Ok(())
+    })
+    .unwrap();
+}
+
+#[test]
+fn test_19_execute_stock_correction_and_supplier_return_atomic_tx_rollback() {
+    let (db, _session, _, admin, _, _) = setup_test_context();
+
+    db.with_connection(|conn| {
+        conn.execute(
+            "INSERT INTO suppliers (id, name, phone, address, current_outstanding_cents, is_active, created_at, updated_at)
+             VALUES ('sup_tx', 'Roll Traders', '+919999900099', 'Delhi', 50000, 1, '2026-09-13T10:00:00Z', '2026-09-13T10:00:00Z')",
+            [],
+        )?;
+
+        // 1. Stale pre-computed correction payload where DB stock is already lower than requested reduction
+        let stale_corr = Prepared::new(PreparedStockCorrection {
+            correction_id: "corr_stale_tx".to_string(),
+            product_id: "prod_oil".to_string(),
+            quantity_change: -15000, // prod_oil only has 10000
+            quantity_before: 20000,
+            quantity_after: 5000,
+            reason: "DAMAGED".to_string(),
+            note: "Stale check".to_string(),
+            admin_user_id: admin.user_id().to_string(),
+        })
+        .confirm(&admin);
+
+        let err_corr = TransactionEngine::execute_stock_correction(conn, stale_corr)
+            .expect_err("Atomic TX must reject stale negative correction");
+        assert!(format!("{err_corr:?}").contains("InsufficientStock"));
+
+        // Verify complete rollback: inventory untouched and zero stock_corrections / movements
+        let stock: i64 = conn.query_row(
+            "SELECT current_quantity FROM inventory WHERE product_id = 'prod_oil'",
+            [],
+            |r| r.get(0),
+        )?;
+        assert_eq!(stock, 10000);
+        let corr_cnt: i64 = conn.query_row("SELECT COUNT(*) FROM stock_corrections", [], |r| r.get(0))?;
+        assert_eq!(corr_cnt, 0);
+
+        // 2. Direct execute_supplier_return exceeding stock must roll back returns, return_items & supplier balance
+        let bad_sup_ret = Prepared::new(PreparedSupplierReturn {
+            return_id: "ret_bad_tx".to_string(),
+            return_number: "RET-BAD-1".to_string(),
+            supplier_id: "sup_tx".to_string(),
+            reference_purchase_id: None,
+            items: vec![AuthoritativeReturnItem {
+                product_id: "prod_oil".to_string(),
+                quantity: 12000, // exceeds 10000
+                unit_price_cents: 15000,
+                line_total_cents: 180000,
+            }],
+            total_amount_cents: 180000,
+            balance_before_cents: 50000,
+            balance_after_cents: -130000,
+            reason: "Excess".to_string(),
+            admin_user_id: admin.user_id().to_string(),
+        })
+        .confirm(&admin);
+
+        let err_sup = TransactionEngine::execute_supplier_return(conn, bad_sup_ret)
+            .expect_err("Atomic TX must reject excess supplier return");
+        assert!(format!("{err_sup:?}").contains("InsufficientStock"));
+
+        let ret_cnt: i64 = conn.query_row("SELECT COUNT(*) FROM returns", [], |r| r.get(0))?;
+        assert_eq!(ret_cnt, 0);
+        let sup_bal: i64 = conn.query_row(
+            "SELECT current_outstanding_cents FROM suppliers WHERE id = 'sup_tx'",
+            [],
+            |r| r.get(0),
+        )?;
+        assert_eq!(sup_bal, 50000);
+        Ok(())
+    })
+    .unwrap();
 }

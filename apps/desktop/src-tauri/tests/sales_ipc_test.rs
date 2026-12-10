@@ -951,3 +951,33 @@ fn test_12_historical_price_snapshot_and_binary_settlement_rejection() {
     assert!(paid_no_pm.is_err());
     assert!(paid_no_pm.unwrap_err().contains("Payment method is required for PAID sale"));
 }
+
+#[test]
+fn test_13_duplicate_product_lines_validated_cumulatively_before_confirmation() {
+    let (db, session, cache, admin, _, _) = setup_test_context();
+    session.set_identity(Some(admin));
+
+    // prod_rice_bag starts at 10,000 millie (10 bags). Passing [6 bags, 6 bags] exceeds 10 cumulatively.
+    let res = prepare_sale_inner(
+        &db,
+        &session,
+        &cache,
+        PrepareSaleIpcInput {
+            customer_id: None,
+            items: vec![
+                SaleItemIpcInput {
+                    product_id: "prod_rice_bag".to_string(),
+                    quantity: 6000,
+                },
+                SaleItemIpcInput {
+                    product_id: "prod_rice_bag".to_string(),
+                    quantity: 6000,
+                },
+            ],
+            settlement_mode: "PAID".to_string(),
+            payment_method: Some("CASH".to_string()),
+        },
+    );
+    assert!(res.is_err(), "Duplicate product lines exceeding cumulative stock must fail preparation");
+    assert!(res.unwrap_err().contains("Insufficient stock"));
+}

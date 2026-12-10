@@ -162,6 +162,8 @@ fn test_01_create_customer_order_draft_success() {
             },
         ],
         notes: Some("Please deliver before noon".to_string()),
+        source: None,
+        whatsapp_message_id: None,
     };
 
     let order = create_customer_order_inner(&db, &session, input).expect("Draft order creation failed");
@@ -195,6 +197,8 @@ fn test_02_draft_creation_zero_side_effects_on_inventory_or_ledger() {
             notes: None,
         }],
         notes: None,
+        source: None,
+        whatsapp_message_id: None,
     };
 
     let order = create_customer_order_inner(&db, &session, input).expect("Draft order creation failed");
@@ -274,6 +278,8 @@ fn test_04_create_order_walkin_customer_optional() {
             notes: None,
         }],
         notes: Some("Walk-in customer order".to_string()),
+        source: None,
+        whatsapp_message_id: None,
     };
 
     let order = create_customer_order_inner(&db, &session, input).expect("Walk-in order creation failed");
@@ -295,6 +301,8 @@ fn test_05_create_order_inactive_customer_rejected() {
             notes: None,
         }],
         notes: None,
+        source: None,
+        whatsapp_message_id: None,
     };
 
     let err = create_customer_order_inner(&db, &session, input).expect_err("Must reject inactive customer");
@@ -314,6 +322,8 @@ fn test_06_create_order_inactive_product_rejected() {
             notes: None,
         }],
         notes: None,
+        source: None,
+        whatsapp_message_id: None,
     };
 
     let err = create_customer_order_inner(&db, &session, input).expect_err("Must reject inactive product");
@@ -329,6 +339,8 @@ fn test_07_create_order_zero_items_rejected() {
         customer_id: Some("cust_sharma".to_string()),
         items: vec![],
         notes: None,
+        source: None,
+        whatsapp_message_id: None,
     };
 
     let err = create_customer_order_inner(&db, &session, input).expect_err("Must reject empty items");
@@ -348,6 +360,8 @@ fn test_08_create_order_non_positive_quantity_rejected() {
             notes: None,
         }],
         notes: None,
+        source: None,
+        whatsapp_message_id: None,
     };
 
     let err = create_customer_order_inner(&db, &session, input).expect_err("Must reject 0 quantity");
@@ -374,6 +388,8 @@ fn test_09_create_order_consolidates_duplicate_products() {
             },
         ],
         notes: None,
+        source: None,
+        whatsapp_message_id: None,
     };
 
     let order = create_customer_order_inner(&db, &session, input).expect("Consolidation failed");
@@ -396,6 +412,8 @@ fn test_10_get_customer_orders_summary_deterministic_ordering() {
                 notes: None,
             }],
             notes: Some(format!("Order #{}", i)),
+            source: None,
+            whatsapp_message_id: None,
         };
         create_customer_order_inner(&db, &session, input).unwrap();
     }
@@ -425,6 +443,8 @@ fn test_11_get_customer_order_detail_includes_stock_info() {
             notes: Some("Order A".to_string()),
         }],
         notes: Some("Order A".to_string()),
+        source: None,
+        whatsapp_message_id: None,
     };
     let order_a = create_customer_order_inner(&db, &session, input_a).unwrap();
 
@@ -437,6 +457,8 @@ fn test_11_get_customer_order_detail_includes_stock_info() {
             notes: Some("Order B".to_string()),
         }],
         notes: Some("Order B".to_string()),
+        source: None,
+        whatsapp_message_id: None,
     };
     let order_b = create_customer_order_inner(&db, &session, input_b).unwrap();
 
@@ -484,6 +506,8 @@ fn test_12_update_customer_order_draft_success() {
             notes: None,
         }],
         notes: Some("Old note".to_string()),
+        source: None,
+        whatsapp_message_id: None,
     };
     let created = create_customer_order_inner(&db, &session, input).unwrap();
 
@@ -545,6 +569,8 @@ fn test_13_cancel_customer_order_success() {
             notes: None,
         }],
         notes: None,
+        source: None,
+        whatsapp_message_id: None,
     };
     let created = create_customer_order_inner(&db, &session, input).unwrap();
 
@@ -585,6 +611,8 @@ fn test_14_prepare_order_conversion_read_only_quote() {
             notes: None,
         }],
         notes: None,
+        source: None,
+        whatsapp_message_id: None,
     };
     let created = create_customer_order_inner(&db, &session, input).unwrap();
 
@@ -635,6 +663,8 @@ fn test_15_prepare_order_conversion_uses_current_catalog_pricing() {
             notes: None,
         }],
         notes: None,
+        source: None,
+        whatsapp_message_id: None,
     };
     let created = create_customer_order_inner(&db, &session, input).unwrap();
 
@@ -678,6 +708,8 @@ fn test_16_prepare_order_conversion_insufficient_stock_rejected() {
             notes: None,
         }],
         notes: None,
+        source: None,
+        whatsapp_message_id: None,
     };
     let created = create_customer_order_inner(&db, &session, input).unwrap();
     assert_eq!(created.status, "DRAFT");
@@ -759,6 +791,8 @@ fn test_17_confirm_order_conversion_paid_settlement_success() {
             notes: None,
         }],
         notes: None,
+        source: None,
+        whatsapp_message_id: None,
     };
     let created = create_customer_order_inner(&db, &session, input).unwrap();
 
@@ -841,6 +875,8 @@ fn test_18_confirm_order_conversion_credit_settlement_success() {
             notes: None,
         }],
         notes: None,
+        source: None,
+        whatsapp_message_id: None,
     };
     let created = create_customer_order_inner(&db, &session, input).unwrap();
 
@@ -896,6 +932,8 @@ fn test_19_conversion_replay_protection() {
             notes: None,
         }],
         notes: None,
+        source: None,
+        whatsapp_message_id: None,
     };
     let created = create_customer_order_inner(&db, &session, input).unwrap();
 
@@ -962,6 +1000,8 @@ fn test_20_conversion_session_isolation() {
             notes: None,
         }],
         notes: None,
+        source: None,
+        whatsapp_message_id: None,
     };
     let created = create_customer_order_inner(&db, &session, input).unwrap();
 
@@ -994,6 +1034,8 @@ fn test_21_conversion_logout_invalidation() {
             notes: None,
         }],
         notes: None,
+        source: None,
+        whatsapp_message_id: None,
     };
     let created = create_customer_order_inner(&db, &session, input).unwrap();
 
@@ -1028,6 +1070,8 @@ fn test_22_concurrent_conversion_race_atomic_conditional() {
             notes: None,
         }],
         notes: None,
+        source: None,
+        whatsapp_message_id: None,
     };
     let created = create_customer_order_inner(&db, &session, input).unwrap();
 
@@ -1123,6 +1167,8 @@ fn test_23_unauthorized_employee_permission_denial() {
             notes: None,
         }],
         notes: None,
+        source: None,
+        whatsapp_message_id: None,
     };
 
     let err = create_customer_order_inner(&db, &session, input).expect_err("Must deny unauthorized employee");

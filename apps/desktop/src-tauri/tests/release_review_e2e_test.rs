@@ -478,6 +478,8 @@ fn test_final_release_review_end_to_end_lifecycle() {
             },
         ],
         notes: Some("Please pack carefully".to_string()),
+        source: None,
+        whatsapp_message_id: None,
     };
 
     let draft_order = create_customer_order_inner(&db, &session, order_input).expect("Order draft creation failed");

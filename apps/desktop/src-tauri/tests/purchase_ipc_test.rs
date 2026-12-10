@@ -1,9 +1,9 @@
 use desktop_lib::auth::AuthService;
 use desktop_lib::commands::{
     confirm_purchase_inner, create_supplier_for_purchase_inner, get_purchase_form_data_inner,
-    prepare_purchase_inner, resolve_barcode_for_purchase_inner, AuthSession,
-    ConfirmPurchaseIpcInput, CreateSupplierForPurchaseRequest, PreparePurchaseIpcInput,
-    PreparedPurchaseCache, PurchaseItemIpcInput,
+    prepare_purchase_inner, resolve_barcode_for_purchase_inner, search_products_for_purchase_inner,
+    AuthSession, ConfirmPurchaseIpcInput, CreateSupplierForPurchaseRequest,
+    PreparePurchaseIpcInput, PreparedPurchaseCache, PurchaseItemIpcInput,
 };
 use desktop_lib::db::DatabaseManager;
 use rusqlite::params;
@@ -752,4 +752,167 @@ fn test_11_payment_model_strict_validation_and_overpayment_rejection() {
         },
     ).unwrap_err();
     assert!(err_neg.contains("negative"));
+}
+
+#[test]
+fn test_12_search_products_for_purchase_name_barcode_zero_stock_and_inactive() {
+    let (db, session, _cache, _admin, emp_purchases, _) = setup_test_context();
+    session.set_identity(Some(emp_purchases));
+
+    // Seed a zero-stock active product (must be searchable for restocking) and an inactive product (must be excluded)
+    db.with_connection(|conn| {
+        conn.execute(
+            "INSERT INTO products (id, business_id, name, product_type, unit, cost_price_cents, selling_price_cents, min_stock_level, is_active, created_at, updated_at)
+             VALUES ('prod_zero_stock', 'biz_test', 'Basmati Rice 5kg Zero Stock', 'PACKAGED', 'pcs', 42000, 50000, 1000, 1, '2026-09-13', '2026-09-13')",
+            [],
+        )?;
+        conn.execute(
+            "INSERT INTO inventory (id, product_id, current_quantity, last_updated_at)
+             VALUES ('inv_prod_zero_stock', 'prod_zero_stock', 0, '2026-09-13')",
+            [],
+        )?;
+        conn.execute(
+            "INSERT INTO barcode_mappings (id, barcode, product_id, barcode_type, created_at)
+             VALUES ('bm_zero', '890100000777', 'prod_zero_stock', 'MANUFACTURER', '2026-09-13')",
+            [],
+        )?;
+        conn.execute(
+            "INSERT INTO products (id, business_id, name, product_type, unit, cost_price_cents, selling_price_cents, min_stock_level, is_active, created_at, updated_at)
+             VALUES ('prod_inactive_rice', 'biz_test', 'Basmati Rice Archived', 'PACKAGED', 'pcs', 10000, 12000, 0, 0, '2026-09-13', '2026-09-13')",
+            [],
+        )?;
+        Ok(())
+    })
+    .unwrap();
+
+    // 1. Full name search
+    let full = search_products_for_purchase_inner(
+        &db,
+        &session,
+        "Basmati Rice 25kg Bag".to_string(),
+        None,
+    )
+    .expect("Full name search failed");
+    assert_eq!(full.len(), 1);
+    assert_eq!(full[0].id, "prod_rice_bag");
+    assert_eq!(full[0].barcode.as_deref(), Some("890100000001"));
+    assert_eq!(full[0].cost_price_cents, 180000);
+    assert_eq!(full[0].current_quantity, 10000);
+
+    // 2. Case-insensitive partial name search includes zero-stock active items and excludes inactive items
+    let partial = search_products_for_purchase_inner(&db, &session, "  bAsMaTi  ".to_string(), None)
+        .expect("Partial name search failed");
+    assert_eq!(partial.len(), 2);
+    assert!(partial.iter().any(|p| p.id == "prod_zero_stock" && p.current_quantity == 0));
+    assert!(!partial.iter().any(|p| p.id == "prod_inactive_rice"));
+
+    // 3. Exact barcode search + trimmed barcode scanner resolution
+    let exact_bc = search_products_for_purchase_inner(&db, &session, "890100000777".to_string(), None)
+        .expect("Exact barcode search failed");
+    assert_eq!(exact_bc.len(), 1);
+    assert_eq!(exact_bc[0].id, "prod_zero_stock");
+
+    let resolved_trimmed =
+        resolve_barcode_for_purchase_inner(&db, &session, "  890100000001 \n".to_string())
+            .expect("Trimmed barcode resolve failed");
+    assert_eq!(resolved_trimmed.id, "prod_rice_bag");
+    assert_eq!(resolved_trimmed.barcode.as_deref(), Some("890100000001"));
+
+    // 4. Partial barcode search matches both active barcode-mapped items cleanly
+    let partial_bc = search_products_for_purchase_inner(&db, &session, "890100".to_string(), None)
+        .expect("Partial barcode search failed");
+    assert_eq!(partial_bc.len(), 2);
+
+    // 5. No matching product returns empty cleanly
+    let none = search_products_for_purchase_inner(&db, &session, "no_such_sku_999".to_string(), None)
+        .expect("Empty result search failed");
+    assert!(none.is_empty());
+
+    // 6. Existing get_purchase_form_data includes barcode without altering active product set
+    let form = get_purchase_form_data_inner(&db, &session).expect("Form data failed");
+    assert!(form
+        .products
+        .iter()
+        .any(|p| p.id == "prod_rice_bag" && p.barcode.as_deref() == Some("890100000001")));
+}
+
+#[test]
+fn test_13_purchase_search_rbac_no_stock_mutation_and_offline_checkout() {
+    let (db, session, cache, _admin, emp_purchases, emp_suppliers_only) = setup_test_context();
+
+    // 1. RBAC: employee without PURCHASES permission is denied
+    session.set_identity(Some(emp_suppliers_only));
+    let denied = search_products_for_purchase_inner(&db, &session, "Mustard".to_string(), None)
+        .expect_err("SUPPLIERS-only employee must be denied purchase product search");
+    assert!(denied.contains("Permission denied"));
+
+    // 2. Authorized employee searches offline; search causes zero stock/price mutations
+    session.set_identity(Some(emp_purchases));
+    let rice_matches = search_products_for_purchase_inner(&db, &session, "Basmati".to_string(), Some(10))
+        .expect("Rice search failed");
+    let oil_matches = search_products_for_purchase_inner(&db, &session, "Mustard".to_string(), Some(10))
+        .expect("Oil search failed");
+    assert_eq!(rice_matches[0].id, "prod_rice_bag");
+    assert_eq!(oil_matches[0].id, "prod_mustard_oil");
+
+    db.with_connection(|conn| {
+        let rice_qty: i64 = conn.query_row(
+            "SELECT current_quantity FROM inventory WHERE product_id = 'prod_rice_bag'",
+            [],
+            |r| r.get(0),
+        )?;
+        assert_eq!(rice_qty, 10000, "Search alone must not mutate inventory");
+        Ok(())
+    })
+    .unwrap();
+
+    // 3. Multi-item purchase flow using searched product IDs works offline
+    let quote = prepare_purchase_inner(
+        &db,
+        &session,
+        &cache,
+        PreparePurchaseIpcInput {
+            supplier_id: "supp_grain_traders".to_string(),
+            items: vec![
+                PurchaseItemIpcInput {
+                    product_id: rice_matches[0].id.clone(),
+                    quantity: 3000, // 3 bags @ ₹1750 = ₹5250.00 (525000 cents)
+                    unit_cost_cents: 175000,
+                },
+                PurchaseItemIpcInput {
+                    product_id: oil_matches[0].id.clone(),
+                    quantity: 2500, // 2.5 L @ ₹140 = ₹350.00 (35000 cents)
+                    unit_cost_cents: oil_matches[0].cost_price_cents,
+                },
+            ],
+            paid_amount_cents: 560000,
+            payment_method: Some("CASH".to_string()),
+            purchase_date: None,
+        },
+    )
+    .expect("Prepare purchase failed");
+
+    assert_eq!(quote.total_amount_cents, 560000);
+    let receipt = confirm_purchase_inner(
+        &db,
+        &session,
+        &cache,
+        ConfirmPurchaseIpcInput {
+            preparation_token: quote.preparation_token,
+        },
+    )
+    .expect("Confirm purchase failed");
+    assert_eq!(receipt.total_amount_cents, 560000);
+
+    // Stock increments ONLY after confirmed purchase
+    db.with_connection(|conn| {
+        let rice_qty: i64 = conn.query_row(
+            "SELECT current_quantity FROM inventory WHERE product_id = 'prod_rice_bag'",
+            [],
+            |r| r.get(0),
+        )?;
+        assert_eq!(rice_qty, 13000);
+        Ok(())
+    })
+    .unwrap();
 }

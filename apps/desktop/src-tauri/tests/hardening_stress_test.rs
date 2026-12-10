@@ -637,6 +637,8 @@ fn test_category_f_customer_orders_lifecycle_and_conversion() {
                 notes: None,
             }],
             notes: Some("Order draft for hardening test".to_string()),
+            source: None,
+            whatsapp_message_id: None,
         },
     ).unwrap();
 
@@ -1055,9 +1057,10 @@ fn test_category_n_sqlite_integrity_and_foreign_keys() {
             .collect();
         assert!(fk_violations.is_empty(), "PRAGMA foreign_key_check must return zero violations: {:?}", fk_violations);
 
-        // 3. Exactly 26 foundational tables exist
+        // 3. Exactly 27 baseline desktop tables exist (26 V1 foundational tables + Stage 2.5 `notifications` table)
         let all_tables = desktop_lib::db::migration::get_all_tables(conn)?;
-        assert_eq!(all_tables.len(), 26, "Expected exactly 26 V1 foundational tables, found {}", all_tables.len());
+        assert_eq!(all_tables.len(), 27, "Expected exactly 27 baseline tables (26 V1 foundational + notifications), found {}", all_tables.len());
+        assert!(all_tables.iter().any(|t| t == "notifications"), "Expected Stage 2.5 notifications table to exist");
 
         Ok(())
     }).unwrap();
