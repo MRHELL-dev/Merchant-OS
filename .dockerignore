@@ -1,0 +1,97 @@
+# ================================================================================================
+# Merchant OS 2.0 — Docker Build Ignore Configuration
+# Controls context transferred to Docker daemon for Dockerfile.cloud
+# ================================================================================================
+
+# --- Version Control & Metadata ---
+.git
+.git/**
+.gitignore
+.gitattributes
+
+# --- Dependencies & Package Managers ---
+node_modules
+**/node_modules
+.npm
+.yarn
+.pnp
+.pnp.js
+
+# --- Frontend Build Output & Caches ---
+dist
+**/dist
+build
+**/build
+out
+**/out
+.turbo
+.cache
+
+# --- Rust & Cargo Build Artifacts ---
+target
+**/target
+**/*.o
+**/*.a
+**/*.so
+**/*.dylib
+**/*.dll
+**/*.exe
+**/*.pdb
+**/*.rlib
+.cargo
+
+# --- SQLite Databases, Journals, WAL & Backups ---
+*.db
+**/*.db
+*.db-journal
+**/*.db-journal
+*.db-shm
+**/*.db-shm
+*.db-wal
+**/*.db-wal
+*.sqlite
+**/*.sqlite
+*.sqlite3
+**/*.sqlite3
+*.bak
+**/*.bak
+data
+/data
+**/data
+
+# --- Secrets, Credentials & Local Environment Files ---
+.env
+.env.*
+**/.env
+**/.env.*
+*.secret
+**/*.secret
+*.key
+**/*.key
+*.pem
+**/*.pem
+
+# --- Explicitly Preserve Documented Templates & Examples ---
+!.env.cloud.example
+!*.example
+!**/*.example
+!*.template
+!**/*.template
+
+# --- Editor, IDE & OS Temporary Files ---
+.DS_Store
+Thumbs.db
+.idea
+.vscode
+*.tmp
+**/*.tmp
+*.swp
+**/*.swp
+
+# --- Logs & Runtime Dumps ---
+*.log
+**/*.log
+npm-debug.log*
+yarn-debug.log*
+yarn-error.log*
+pnpm-debug.log*

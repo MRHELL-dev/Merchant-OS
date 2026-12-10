@@ -1,0 +1,42 @@
+version: '3.8'
+
+services:
+  merchant-os-cloud:
+    image: merchant-os-cloud:staging
+    build:
+      context: .
+      dockerfile: Dockerfile.cloud
+    container_name: merchant-os-cloud-service
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:8080:8080"
+    environment:
+      - MERCHANT_OS_ENV=production
+      - MERCHANT_OS_CLOUD_HOST=0.0.0.0
+      - MERCHANT_OS_CLOUD_PORT=8080
+      - MERCHANT_OS_CLOUD_DB_PATH=/data/cloud.db
+      - MERCHANT_OS_SERVER_SECRET=${MERCHANT_OS_SERVER_SECRET:?MERCHANT_OS_SERVER_SECRET must be set}
+      - MERCHANT_OS_ALLOWED_ORIGINS=${MERCHANT_OS_ALLOWED_ORIGINS:-https://control.merchantos.example.com}
+      - MERCHANT_OS_WEBAUTHN_RP_ID=${MERCHANT_OS_WEBAUTHN_RP_ID:-merchantos.example.com}
+      - MERCHANT_OS_WEBAUTHN_ALLOWED_ORIGINS=${MERCHANT_OS_WEBAUTHN_ALLOWED_ORIGINS:-https://control.merchantos.example.com}
+      - MOS_TOTP_ENCRYPTION_KEY=${MOS_TOTP_ENCRYPTION_KEY:?MOS_TOTP_ENCRYPTION_KEY must be set}
+      - MERCHANT_OS_LOG_LEVEL=info
+      - MERCHANT_OS_MAX_BODY_SIZE_BYTES=2097152
+      - MERCHANT_OS_REQUEST_TIMEOUT_MS=15000
+    volumes:
+      - cloud_data:/data
+    logging:
+      driver: "json-file"
+      options:
+        max-size: "20m"
+        max-file: "5"
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:8080/health/ready"]
+      interval: 15s
+      timeout: 5s
+      retries: 3
+      start_period: 5s
+
+volumes:
+  cloud_data:
+    driver: local
