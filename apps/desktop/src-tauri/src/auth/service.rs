@@ -170,11 +170,89 @@ impl AuthService {
             return Err(AuthError::UserInactive);
         }
 
+        // Check if user is temporarily locked out
+        let lock_key = format!("auth_locked_until_{}", user_id);
+        let locked_until: Option<String> = conn
+            .query_row(
+                "SELECT value FROM system_metadata WHERE key = ?1",
+                params![lock_key],
+                |row| row.get(0),
+            )
+            .ok();
+
+        let now_iso = crate::cloud::crypto::now_iso();
+        if let Some(ref lock_time) = locked_until {
+            if lock_time.as_str() > now_iso.as_str() {
+                return Err(AuthError::AccountLocked(format!(
+                    "Account is temporarily locked due to repeated failed login attempts until {}",
+                    lock_time
+                )));
+            }
+        }
+
         // Verify password against stored Argon2id hash
         let is_valid = verify_password(password, &password_hash)?;
         if !is_valid {
-            return Err(AuthError::InvalidCredentials);
+            let attempts_key = format!("auth_failed_attempts_{}", user_id);
+            let current_attempts: u32 = conn
+                .query_row(
+                    "SELECT value FROM system_metadata WHERE key = ?1",
+                    params![attempts_key],
+                    |row| row.get::<_, String>(0),
+                )
+                .ok()
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(0);
+
+            let new_attempts = current_attempts + 1;
+            let now = format!("{:?}", std::time::SystemTime::now());
+
+            if new_attempts >= 5 {
+                let lock_until = crate::cloud::crypto::expires_at_iso(900); // 15 minutes lockout
+                let _ = conn.execute(
+                    "INSERT INTO system_metadata (key, value, updated_at)
+                     VALUES (?1, ?2, ?3)
+                     ON CONFLICT(key) DO UPDATE SET value = ?2, updated_at = ?3",
+                    params![lock_key, lock_until, now_iso],
+                );
+                let _ = conn.execute(
+                    "INSERT INTO system_metadata (key, value, updated_at)
+                     VALUES (?1, '0', ?2)
+                     ON CONFLICT(key) DO UPDATE SET value = '0', updated_at = ?2",
+                    params![attempts_key, now_iso],
+                );
+                let audit_id = next_audit_id(&format!("audit_lockout_{}", user_id));
+                let _ = conn.execute(
+                    "INSERT INTO audit_logs (id, user_id, action, entity_type, entity_id, details, created_at)
+                     VALUES (?1, ?2, 'USER_LOCKOUT', 'users', ?2, 'Account locked for 15 minutes due to 5 failed attempts', ?3)",
+                    params![audit_id, user_id, now],
+                );
+                return Err(AuthError::AccountLocked(
+                    "Account locked for 15 minutes due to 5 consecutive failed login attempts".to_string(),
+                ));
+            } else {
+                let _ = conn.execute(
+                    "INSERT INTO system_metadata (key, value, updated_at)
+                     VALUES (?1, ?2, ?3)
+                     ON CONFLICT(key) DO UPDATE SET value = ?2, updated_at = ?3",
+                    params![attempts_key, new_attempts.to_string(), now_iso],
+                );
+                let audit_id = next_audit_id(&format!("audit_failed_login_{}", user_id));
+                let _ = conn.execute(
+                    "INSERT INTO audit_logs (id, user_id, action, entity_type, entity_id, details, created_at)
+                     VALUES (?1, ?2, 'USER_LOGIN_FAILED', 'users', ?2, 'Incorrect password attempt', ?3)",
+                    params![audit_id, user_id, now],
+                );
+                return Err(AuthError::InvalidCredentials);
+            }
         }
+
+        // On successful authentication, reset failed attempts and clear lockout
+        let attempts_key = format!("auth_failed_attempts_{}", user_id);
+        let _ = conn.execute(
+            "DELETE FROM system_metadata WHERE key IN (?1, ?2)",
+            params![attempts_key, lock_key],
+        );
 
         let role = Role::from_str(&role_str).ok_or_else(|| {
             AuthError::DatabaseError(format!("Invalid role '{}' in users table", role_str))
@@ -194,6 +272,41 @@ impl AuthService {
             trimmed_user.to_string(),
             role,
         ))
+    }
+
+    /// Explicit local operator logout with audit logging.
+    pub fn logout(conn: &Connection, user_id: &str) -> Result<(), AuthError> {
+        let now = format!("{:?}", std::time::SystemTime::now());
+        let audit_id = next_audit_id(&format!("audit_logout_{}", user_id));
+        let _ = conn.execute(
+            "INSERT INTO audit_logs (id, user_id, action, entity_type, entity_id, details, created_at)
+             VALUES (?1, ?2, 'USER_LOGOUT', 'users', ?2, 'Operator logged out', ?3)",
+            params![audit_id, user_id, now],
+        );
+        Ok(())
+    }
+
+    /// Allows an Admin to unlock a locked user account.
+    pub fn unlock_account(
+        conn: &Connection,
+        admin_identity: &AuthenticatedIdentity,
+        target_user_id: &str,
+    ) -> Result<(), AuthError> {
+        AuthorizationService::require_admin(admin_identity, "unlock user account")?;
+        let lock_key = format!("auth_locked_until_{}", target_user_id);
+        let attempts_key = format!("auth_failed_attempts_{}", target_user_id);
+        conn.execute(
+            "DELETE FROM system_metadata WHERE key IN (?1, ?2)",
+            params![lock_key, attempts_key],
+        )?;
+        let now = format!("{:?}", std::time::SystemTime::now());
+        let audit_id = next_audit_id(&format!("audit_unlock_{}", target_user_id));
+        conn.execute(
+            "INSERT INTO audit_logs (id, user_id, action, entity_type, entity_id, details, created_at)
+             VALUES (?1, ?2, 'USER_UNLOCKED', 'users', ?3, 'Admin unlocked user account', ?4)",
+            params![audit_id, admin_identity.user_id(), target_user_id, now],
+        )?;
+        Ok(())
     }
 
     // --------------------------------------------------------------------------------------------

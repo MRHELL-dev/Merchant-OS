@@ -1,7 +1,12 @@
+#[cfg(feature = "desktop")]
 use std::fs;
-use std::path::{Path, PathBuf};
+#[cfg(feature = "desktop")]
+use std::path::Path;
+use std::path::PathBuf;
+#[cfg(feature = "desktop")]
 use std::process::Command;
 
+#[cfg(feature = "desktop")]
 fn find_64bit_windres() -> Option<PathBuf> {
     // 1. Honor explicit WINDRES environment variable if valid
     if let Ok(env_windres) = std::env::var("WINDRES") {
@@ -46,6 +51,7 @@ fn find_64bit_windres() -> Option<PathBuf> {
     None
 }
 
+#[cfg(feature = "desktop")]
 fn find_webview2_loader(manifest_dir: &Path) -> Option<PathBuf> {
     let target_arch = match std::env::var("CARGO_CFG_TARGET_ARCH").as_deref() {
         Ok("x86_64") => "x64",
@@ -117,69 +123,78 @@ fn main() {
     let manifest_dir = PathBuf::from(std::env::var("CARGO_MANIFEST_DIR").unwrap_or_else(|_| ".".into()));
     let manifest_rc = manifest_dir.join("manifest.rc");
     let manifest_xml = manifest_dir.join("manifest.xml");
+    #[cfg(feature = "desktop")]
     let manifest_o = manifest_dir.join("manifest.o");
 
     println!("cargo:rerun-if-changed={}", manifest_rc.display());
     println!("cargo:rerun-if-changed={}", manifest_xml.display());
 
-    if let Some(windres) = find_64bit_windres() {
-        std::env::set_var("WINDRES", &windres);
-        if let Some(parent) = windres.parent() {
-            if let Ok(current_path) = std::env::var("PATH") {
-                std::env::set_var("PATH", format!("{};{}", parent.display(), current_path));
-            }
-        }
-
-        // Compile manifest.rc to manifest.o if needed
-        if manifest_rc.exists() {
-            let should_compile = !manifest_o.exists() || {
-                let rc_time = fs::metadata(&manifest_rc).and_then(|m| m.modified()).ok();
-                let o_time = fs::metadata(&manifest_o).and_then(|m| m.modified()).ok();
-                match (rc_time, o_time) {
-                    (Some(rc), Some(o)) => rc > o,
-                    _ => true,
+    #[cfg(feature = "desktop")]
+    {
+        let target_os = std::env::var("CARGO_CFG_TARGET_OS").unwrap_or_default();
+        if target_os == "windows" {
+            if let Some(windres) = find_64bit_windres() {
+                std::env::set_var("WINDRES", &windres);
+                if let Some(parent) = windres.parent() {
+                    if let Ok(current_path) = std::env::var("PATH") {
+                        std::env::set_var("PATH", format!("{};{}", parent.display(), current_path));
+                    }
                 }
-            };
-            if should_compile {
-                let status = Command::new(&windres)
-                    .args(["-i", manifest_rc.to_str().unwrap(), "-o", manifest_o.to_str().unwrap(), "-F", "pe-x86-64"])
-                    .status();
-                if let Err(e) = status {
-                    eprintln!("cargo:warning=Failed to compile manifest.rc: {e}");
-                }
-            }
-        }
-    }
 
-    // Link manifest.o portably to binaries and integration tests
-    if manifest_o.exists() {
-        println!("cargo:rustc-link-arg={}", manifest_o.display());
-    }
-
-    // Stage WebView2Loader.dll BEFORE tauri_build validates bundle.resources
-    if let Some(loader_source) = find_webview2_loader(&manifest_dir) {
-        let manifest_loader = manifest_dir.join("WebView2Loader.dll");
-        if loader_source != manifest_loader {
-            let _ = fs::copy(&loader_source, &manifest_loader);
-        }
-
-        if let Ok(out_dir) = std::env::var("OUT_DIR") {
-            let out_path = PathBuf::from(out_dir);
-            if let Some(target_dir) = out_path.ancestors().nth(3) {
-                let target_loader = target_dir.join("WebView2Loader.dll");
-                if loader_source != target_loader && !target_loader.exists() {
-                    let _ = fs::copy(&loader_source, &target_loader);
-                }
-                let deps_dir = target_dir.join("deps");
-                let dst_deps = deps_dir.join("WebView2Loader.dll");
-                if deps_dir.exists() && !dst_deps.exists() {
-                    let _ = fs::copy(&loader_source, &dst_deps);
+                // Compile manifest.rc to manifest.o if needed
+                if manifest_rc.exists() {
+                    let should_compile = !manifest_o.exists() || {
+                        let rc_time = fs::metadata(&manifest_rc).and_then(|m| m.modified()).ok();
+                        let o_time = fs::metadata(&manifest_o).and_then(|m| m.modified()).ok();
+                        match (rc_time, o_time) {
+                            (Some(rc), Some(o)) => rc > o,
+                            _ => true,
+                        }
+                    };
+                    if should_compile {
+                        let status = Command::new(&windres)
+                            .args(["-i", manifest_rc.to_str().unwrap(), "-o", manifest_o.to_str().unwrap(), "-F", "pe-x86-64"])
+                            .status();
+                        if let Err(e) = status {
+                            eprintln!("cargo:warning=Failed to compile manifest.rc: {e}");
+                        }
+                    }
                 }
             }
+
+            // Link manifest.o portably to binaries and integration tests
+            if manifest_o.exists() {
+                println!("cargo:rustc-link-arg={}", manifest_o.display());
+            }
+
+            // Stage WebView2Loader.dll BEFORE tauri_build validates bundle.resources
+            if let Some(loader_source) = find_webview2_loader(&manifest_dir) {
+                let manifest_loader = manifest_dir.join("WebView2Loader.dll");
+                if loader_source != manifest_loader {
+                    let _ = fs::copy(&loader_source, &manifest_loader);
+                }
+
+                if let Ok(out_dir) = std::env::var("OUT_DIR") {
+                    let out_path = PathBuf::from(out_dir);
+                    if let Some(target_dir) = out_path.ancestors().nth(3) {
+                        let target_loader = target_dir.join("WebView2Loader.dll");
+                        if loader_source != target_loader && !target_loader.exists() {
+                            let _ = fs::copy(&loader_source, &target_loader);
+                        }
+                        let deps_dir = target_dir.join("deps");
+                        let dst_deps = deps_dir.join("WebView2Loader.dll");
+                        if deps_dir.exists() && !dst_deps.exists() {
+                            let _ = fs::copy(&loader_source, &dst_deps);
+                        }
+                    }
+                }
+            }
+
+            let windows_attrs = tauri_build::WindowsAttributes::new_without_app_manifest();
+            let attrs = tauri_build::Attributes::new().windows_attributes(windows_attrs);
+            tauri_build::try_build(attrs).expect("failed to build tauri attributes");
+        } else {
+            tauri_build::try_build(tauri_build::Attributes::new()).expect("failed to build tauri attributes");
         }
     }
-
-    let windows_attrs = tauri_build::WindowsAttributes::new_without_app_manifest();
-    let attrs = tauri_build::Attributes::new().windows_attributes(windows_attrs);
-    tauri_build::try_build(attrs).expect("failed to build tauri attributes");
 }

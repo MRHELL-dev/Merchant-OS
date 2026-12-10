@@ -5,6 +5,7 @@ pub enum AuthError {
     /// Generic failure to avoid username enumeration
     InvalidCredentials,
     UserInactive,
+    AccountLocked(String),
     AdminAlreadyExists,
     AdminAuthorizationRequired(String),
     PermissionDenied {
@@ -23,6 +24,7 @@ impl fmt::Display for AuthError {
         match self {
             AuthError::InvalidCredentials => write!(f, "Invalid credentials"),
             AuthError::UserInactive => write!(f, "User account is inactive"),
+            AuthError::AccountLocked(msg) => write!(f, "Account locked: {}", msg),
             AuthError::AdminAlreadyExists => write!(f, "Initial Admin account already exists"),
             AuthError::AdminAuthorizationRequired(msg) => {
                 write!(f, "Admin authorization required: {}", msg)

@@ -1,6 +1,7 @@
 pub mod math;
 pub mod migration;
 pub mod operations;
+pub mod time;
 
 use rusqlite::{Connection, Result};
 use std::fs;
@@ -18,48 +19,62 @@ pub struct DatabaseManager {
 }
 
 impl DatabaseManager {
-    /// Opens or creates a local SQLite database at the specified path.
-    /// Configures WAL mode, busy timeout, and enforces foreign key constraints.
-    /// Runs embedded Drizzle V1 migrations automatically and transactionally.
+    /// Opens or creates a local SQLite database using baseline core migrations.
     pub fn open<P: AsRef<Path>>(path: P) -> Result<Self> {
-        let path_ref = path.as_ref();
-        if let Some(parent) = path_ref.parent() {
-            if !parent.as_os_str().is_empty() {
-                fs::create_dir_all(parent).map_err(|e| {
-                    rusqlite::Error::ToSqlConversionFailure(Box::new(e))
-                })?;
-            }
-        }
-
-        let mut conn = Connection::open(path_ref)?;
-        Self::configure_connection(&conn)?;
-
-        // Run V1 Drizzle migrations idempotently
-        migration::run_migrations(&mut conn)?;
-
-        let manager = Self {
-            conn: Mutex::new(conn),
-            db_path: Some(path_ref.to_path_buf()),
-        };
-
-        Ok(manager)
+        Self::open_with_migrator(Some(path.as_ref()), |conn| {
+            migration::run_migrations(conn)
+        })
     }
 
-    /// Opens an in-memory database for testing and verification.
-    /// Configures foreign keys and runs all V1 migrations.
+    /// Opens an in-memory database using baseline core migrations for testing.
     pub fn open_in_memory() -> Result<Self> {
-        let mut conn = Connection::open_in_memory()?;
-        Self::configure_connection(&conn)?;
+        Self::open_with_migrator(None, |conn| {
+            migration::run_migrations(conn)
+        })
+    }
 
-        // Run V1 Drizzle migrations idempotently
-        migration::run_migrations(&mut conn)?;
+    /// Opens or creates a local desktop SQLite database and runs all identity, session,
+    /// device-authorization, subscription, and offline-license migrations idempotently.
+    pub fn open_desktop<P: AsRef<Path>>(path: P) -> Result<Self> {
+        Self::open_with_migrator(Some(path.as_ref()), |conn| {
+            migration::run_license_migrations(conn)?;
+            migration::bridge_legacy_business_account_if_needed(conn)
+        })
+    }
 
-        let manager = Self {
-            conn: Mutex::new(conn),
-            db_path: None,
+    /// Opens an in-memory desktop SQLite database with full identity/subscription/license migrations.
+    pub fn open_desktop_in_memory() -> Result<Self> {
+        Self::open_with_migrator(None, |conn| {
+            migration::run_license_migrations(conn)?;
+            migration::bridge_legacy_business_account_if_needed(conn)
+        })
+    }
+
+    fn open_with_migrator<F>(path: Option<&Path>, migrate: F) -> Result<Self>
+    where
+        F: FnOnce(&mut Connection) -> Result<()>,
+    {
+        let mut conn = match path {
+            Some(path_ref) => {
+                if let Some(parent) = path_ref.parent() {
+                    if !parent.as_os_str().is_empty() {
+                        fs::create_dir_all(parent).map_err(|e| {
+                            rusqlite::Error::ToSqlConversionFailure(Box::new(e))
+                        })?;
+                    }
+                }
+                Connection::open(path_ref)?
+            }
+            None => Connection::open_in_memory()?,
         };
 
-        Ok(manager)
+        Self::configure_connection(&conn)?;
+        migrate(&mut conn)?;
+
+        Ok(Self {
+            conn: Mutex::new(conn),
+            db_path: path.map(|p| p.to_path_buf()),
+        })
     }
 
     /// Applies runtime SQLite pragmas (WAL mode, foreign keys, synchronous normal, busy timeout).

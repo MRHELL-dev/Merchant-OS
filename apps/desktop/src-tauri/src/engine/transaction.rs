@@ -33,7 +33,7 @@ impl TransactionEngine {
     ) -> Result<(), EngineError> {
         let cmd = &confirmed.payload;
         let confirmed_by = confirmed.confirmed_by_user_id();
-        let now = format!("{:?}", std::time::SystemTime::now());
+        let now = crate::db::time::now_utc_iso();
 
         // 1. Insert into sales
         tx.execute(
@@ -158,6 +158,14 @@ impl TransactionEngine {
                     now,
                 ],
             )?;
+
+            // Atomically record customer synchronization outbox event for credit balance increase
+            crate::sync::OutboxRepository::record_customer_mutation(
+                tx,
+                c_id,
+                crate::sync::models::SyncOperation::Update,
+            )
+            .map_err(|e| EngineError::DatabaseError(e.to_string()))?;
         }
 
         // 5. Audit log
@@ -193,7 +201,7 @@ impl TransactionEngine {
         let cmd = &confirmed.payload;
         let confirmed_by = confirmed.confirmed_by_user_id();
         let tx = conn.transaction()?;
-        let now = format!("{:?}", std::time::SystemTime::now());
+        let now = crate::db::time::now_utc_iso();
 
         // 1. Insert into purchases
         tx.execute(
@@ -422,6 +430,14 @@ impl TransactionEngine {
             ],
         )?;
 
+        // Atomically record customer synchronization outbox event for credit balance reduction
+        crate::sync::OutboxRepository::record_customer_mutation(
+            &tx,
+            &cmd.customer_id,
+            crate::sync::models::SyncOperation::Update,
+        )
+        .map_err(|e| EngineError::DatabaseError(e.to_string()))?;
+
         // 5. Audit log
         let audit_id = format!("{}_audit", cmd.payment_id);
         tx.execute(
@@ -559,7 +575,7 @@ impl TransactionEngine {
         let cmd = &confirmed.payload;
         let confirmed_by = confirmed.confirmed_by_user_id();
         let tx = conn.transaction()?;
-        let now = format!("{:?}", std::time::SystemTime::now());
+        let now = crate::db::time::now_utc_iso();
 
         // 1. Insert into returns table
         tx.execute(
@@ -591,6 +607,13 @@ impl TransactionEngine {
                     item.unit_price_cents,
                     item.line_total_cents,
                 ],
+            )?;
+
+            tx.execute(
+                "INSERT INTO inventory (id, product_id, current_quantity, last_updated_at)
+                 VALUES (?1, ?2, 0, ?3)
+                 ON CONFLICT(product_id) DO NOTHING",
+                params![format!("inv_{}", item.product_id), item.product_id, now],
             )?;
 
             let qty_before: i64 = tx.query_row(
@@ -644,6 +667,14 @@ impl TransactionEngine {
                     now,
                 ],
             )?;
+
+            // Atomically record customer synchronization outbox event for credit balance reduction
+            crate::sync::OutboxRepository::record_customer_mutation(
+                &tx,
+                &cmd.customer_id,
+                crate::sync::models::SyncOperation::Update,
+            )
+            .map_err(|e| EngineError::DatabaseError(e.to_string()))?;
         }
 
         // 4. Record refund payment if return value exceeded outstanding debt
@@ -696,7 +727,7 @@ impl TransactionEngine {
         let cmd = &confirmed.payload;
         let confirmed_by = confirmed.confirmed_by_user_id();
         let tx = conn.transaction()?;
-        let now = format!("{:?}", std::time::SystemTime::now());
+        let now = crate::db::time::now_utc_iso();
 
         // 1. Insert into returns table
         tx.execute(
@@ -730,17 +761,31 @@ impl TransactionEngine {
                 ],
             )?;
 
-            let qty_before: i64 = tx.query_row(
-                "SELECT current_quantity FROM inventory WHERE product_id = ?1",
-                params![item.product_id],
-                |row| row.get(0),
-            )?;
-            let qty_after = qty_before - item.quantity;
+            let qty_before: i64 = tx
+                .query_row(
+                    "SELECT current_quantity FROM inventory WHERE product_id = ?1",
+                    params![item.product_id],
+                    |row| row.get(0),
+                )
+                .map_err(|_| EngineError::EntityNotFound(format!("Inventory for product {}", item.product_id)))?;
 
-            tx.execute(
-                "UPDATE inventory SET current_quantity = ?1, last_updated_at = ?2 WHERE product_id = ?3",
-                params![qty_after, now, item.product_id],
+            let rows_affected = tx.execute(
+                "UPDATE inventory
+                 SET current_quantity = current_quantity - ?1,
+                     last_updated_at = ?2
+                 WHERE product_id = ?3
+                   AND current_quantity >= ?1",
+                params![item.quantity, now, item.product_id],
             )?;
+
+            if rows_affected == 0 {
+                return Err(EngineError::InsufficientStock {
+                    product_id: item.product_id.clone(),
+                    available: qty_before,
+                    requested: item.quantity,
+                });
+            }
+            let qty_after = qty_before - item.quantity;
 
             let movement_id = format!("{}_mov_{}", cmd.return_id, idx);
             tx.execute(
@@ -814,9 +859,36 @@ impl TransactionEngine {
         let cmd = &confirmed.payload;
         let confirmed_by = confirmed.confirmed_by_user_id();
         let tx = conn.transaction()?;
-        let now = format!("{:?}", std::time::SystemTime::now());
+        let now = crate::db::time::now_utc_iso();
 
-        // 1. Insert into stock_corrections
+        // 1. Read authoritative stock inside the transaction and validate non-negative result
+        let qty_before: i64 = tx
+            .query_row(
+                "SELECT current_quantity FROM inventory WHERE product_id = ?1",
+                params![cmd.product_id],
+                |row| row.get(0),
+            )
+            .map_err(|_| {
+                EngineError::EntityNotFound(format!("Inventory for product {}", cmd.product_id))
+            })?;
+
+        let qty_after = qty_before
+            .checked_add(cmd.quantity_change)
+            .ok_or_else(|| EngineError::InsufficientStock {
+                product_id: cmd.product_id.clone(),
+                available: qty_before,
+                requested: cmd.quantity_change.abs(),
+            })?;
+
+        if qty_after < 0 {
+            return Err(EngineError::InsufficientStock {
+                product_id: cmd.product_id.clone(),
+                available: qty_before,
+                requested: cmd.quantity_change.abs(),
+            });
+        }
+
+        // 2. Insert into stock_corrections
         tx.execute(
             "INSERT INTO stock_corrections (id, product_id, quantity_change, reason, note, admin_user_id, created_at)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
@@ -831,13 +903,25 @@ impl TransactionEngine {
             ],
         )?;
 
-        // 2. Update inventory
-        tx.execute(
-            "UPDATE inventory SET current_quantity = ?1, last_updated_at = ?2 WHERE product_id = ?3",
-            params![cmd.quantity_after, now, cmd.product_id],
+        // 3. Atomic conditional inventory update
+        let rows_affected = tx.execute(
+            "UPDATE inventory
+             SET current_quantity = current_quantity + ?1,
+                 last_updated_at = ?2
+             WHERE product_id = ?3
+               AND current_quantity + ?1 >= 0",
+            params![cmd.quantity_change, now, cmd.product_id],
         )?;
 
-        // 3. Insert stock movement
+        if rows_affected == 0 {
+            return Err(EngineError::InsufficientStock {
+                product_id: cmd.product_id.clone(),
+                available: qty_before,
+                requested: cmd.quantity_change.abs(),
+            });
+        }
+
+        // 4. Insert stock movement
         let movement_id = format!("{}_mov", cmd.correction_id);
         tx.execute(
             "INSERT INTO stock_movements (id, product_id, quantity_change, quantity_before, quantity_after, movement_type, reference_type, reference_id, user_id, created_at)
@@ -846,15 +930,15 @@ impl TransactionEngine {
                 movement_id,
                 cmd.product_id,
                 cmd.quantity_change,
-                cmd.quantity_before,
-                cmd.quantity_after,
+                qty_before,
+                qty_after,
                 cmd.correction_id,
                 confirmed_by,
                 now,
             ],
         )?;
 
-        // 4. Audit log
+        // 5. Audit log
         let audit_id = format!("{}_audit", cmd.correction_id);
         tx.execute(
             "INSERT INTO audit_logs (id, user_id, action, entity_type, entity_id, details, created_at)
@@ -867,8 +951,8 @@ impl TransactionEngine {
                     "Reason: {}, Delta: {}, Before: {}, After: {}, ConfirmedBy: {}",
                     cmd.reason,
                     cmd.quantity_change,
-                    cmd.quantity_before,
-                    cmd.quantity_after,
+                    qty_before,
+                    qty_after,
                     confirmed.confirmed_by_user_id()
                 ),
                 now,
@@ -900,7 +984,7 @@ impl TransactionEngine {
         );
 
         let tx = conn.transaction()?;
-        let now = format!("{:?}", std::time::SystemTime::now());
+        let now = crate::db::time::now_utc_iso();
 
         // 1. Concurrency-Safe Atomic Conditional Status Transition:
         // Ensures exactly one concurrent worker can transition the order from DRAFT to CONVERTED.
@@ -948,7 +1032,7 @@ impl TransactionEngine {
         let cmd = &confirmed.payload;
         let confirmed_by = confirmed.confirmed_by_user_id();
         let tx = conn.transaction()?;
-        let now = format!("{:?}", std::time::SystemTime::now());
+        let now = crate::db::time::now_utc_iso();
 
         // 1. Insert into expenses
         tx.execute(

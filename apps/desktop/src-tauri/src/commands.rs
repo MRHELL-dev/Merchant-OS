@@ -591,6 +591,8 @@ pub struct ProductForPurchase {
     pub cost_price_cents: i64,
     pub selling_price_cents: i64,
     pub current_quantity: i64,
+    #[serde(default)]
+    pub barcode: Option<String>,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug)]
@@ -712,6 +714,8 @@ pub struct ProductForSale {
     pub cost_price_cents: i64,
     pub selling_price_cents: i64,
     pub current_quantity: i64,
+    #[serde(default)]
+    pub barcode: Option<String>,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug)]
@@ -1182,6 +1186,10 @@ pub struct CreateCustomerOrderIpcInput {
     pub customer_id: Option<String>,
     pub items: Vec<CustomerOrderItemInput>,
     pub notes: Option<String>,
+    #[serde(default)]
+    pub source: Option<String>,
+    #[serde(default)]
+    pub whatsapp_message_id: Option<String>,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug)]
@@ -1222,6 +1230,10 @@ pub struct CustomerOrderDetail {
     pub converted_sale_id: Option<String>,
     pub converted_sale_number: Option<String>,
     pub notes: Option<String>,
+    #[serde(default)]
+    pub source: Option<String>,
+    #[serde(default)]
+    pub whatsapp_message_id: Option<String>,
     pub user_id: String,
     pub user_name: Option<String>,
     pub items: Vec<CustomerOrderItemDetail>,
@@ -1242,6 +1254,10 @@ pub struct CustomerOrderSummaryItem {
     pub total_amount_cents: i64,
     pub converted_sale_id: Option<String>,
     pub notes: Option<String>,
+    #[serde(default)]
+    pub source: Option<String>,
+    #[serde(default)]
+    pub whatsapp_message_id: Option<String>,
     pub created_at: String,
     pub updated_at: String,
 }
@@ -1531,28 +1547,15 @@ pub fn get_purchase_form_data_inner(
             })?
             .collect::<Result<Vec<_>, _>>()?;
 
-        // 2. Fetch active products with current stock from inventory
-        let mut prod_stmt = conn.prepare(
-            "SELECT p.id, p.name, p.product_type, p.unit, p.cost_price_cents, p.selling_price_cents,
-                    COALESCE(i.current_quantity, 0)
-             FROM products p
-             LEFT JOIN inventory i ON p.id = i.product_id
-             WHERE p.is_active = 1
-             ORDER BY p.name ASC",
-        )?;
+        // 2. Fetch active products with current stock from inventory and primary barcode
+        let sql = format!(
+            "{} WHERE p.is_active = 1 ORDER BY p.name ASC, p.id ASC",
+            PRODUCT_FOR_SALE_SELECT
+        );
+        let mut prod_stmt = conn.prepare(&sql)?;
 
         let products = prod_stmt
-            .query_map([], |row| {
-                Ok(ProductForPurchase {
-                    id: row.get(0)?,
-                    name: row.get(1)?,
-                    product_type: row.get(2)?,
-                    unit: row.get(3)?,
-                    cost_price_cents: row.get(4)?,
-                    selling_price_cents: row.get(5)?,
-                    current_quantity: row.get(6)?,
-                })
-            })?
+            .query_map([], map_product_for_purchase_row)?
             .collect::<Result<Vec<_>, _>>()?;
 
         Ok(PurchaseFormData { suppliers, products })
@@ -1624,41 +1627,42 @@ pub fn resolve_barcode_for_purchase_inner(
     barcode: String,
 ) -> Result<ProductForPurchase, String> {
     let identity = session.get_identity()?;
+    let trimmed = barcode.trim();
+    if trimmed.is_empty() {
+        return Err(EngineError::EntityNotFound("Barcode cannot be empty".to_string()).to_string());
+    }
 
     db.with_connection(|conn| {
-        AuthorizationService::authorize(conn, &identity, PermissionKey::Purchases.as_str())?;
+        resolve_barcode_in_conn(
+            conn,
+            &identity,
+            PermissionKey::Purchases,
+            trimmed,
+            map_product_for_purchase_row,
+        )
+    })
+    .map_err(|e| e.to_string())
+}
 
-        // 1. Check barcode mappings
-        let product_id: String = conn
-            .query_row(
-                "SELECT product_id FROM barcode_mappings WHERE barcode = ?1 LIMIT 1",
-                params![barcode],
-                |r| r.get(0),
-            )
-            .map_err(|_| EngineError::EntityNotFound(format!("Barcode '{}' not found in catalog", barcode)))?;
+pub fn search_products_for_purchase_inner(
+    db: &DatabaseManager,
+    session: &AuthSession,
+    query: String,
+    limit: Option<i64>,
+) -> Result<Vec<ProductForPurchase>, String> {
+    let identity = session.get_identity()?;
+    let trimmed = query.trim();
+    let bounded_limit = limit.unwrap_or(50).clamp(1, 100);
 
-        // 2. Read product details
-        let prod = conn.query_row(
-            "SELECT p.id, p.name, p.product_type, p.unit, p.cost_price_cents, p.selling_price_cents,
-                    COALESCE(i.current_quantity, 0)
-             FROM products p
-             LEFT JOIN inventory i ON p.id = i.product_id
-             WHERE p.id = ?1 AND p.is_active = 1",
-            params![product_id],
-            |row| {
-                Ok(ProductForPurchase {
-                    id: row.get(0)?,
-                    name: row.get(1)?,
-                    product_type: row.get(2)?,
-                    unit: row.get(3)?,
-                    cost_price_cents: row.get(4)?,
-                    selling_price_cents: row.get(5)?,
-                    current_quantity: row.get(6)?,
-                })
-            },
-        )?;
-
-        Ok(prod)
+    db.with_connection(|conn| {
+        search_products_in_conn(
+            conn,
+            &identity,
+            PermissionKey::Purchases,
+            trimmed,
+            bounded_limit,
+            map_product_for_purchase_row,
+        )
     })
     .map_err(|e| e.to_string())
 }
@@ -1716,7 +1720,9 @@ pub fn prepare_purchase_inner(
     );
     let purchase_date = input
         .purchase_date
-        .unwrap_or_else(|| format!("{:?}", SystemTime::now()));
+        .map(|d| format_timestamp_to_iso(&d))
+        .filter(|d| !d.is_empty())
+        .unwrap_or_else(crate::db::time::now_utc_iso);
 
     let engine_req = ConfirmPurchaseRequest {
         purchase_id: purchase_id.clone(),
@@ -2079,8 +2085,8 @@ pub fn confirm_purchase_inner(
             credit_amount_cents: purchase_row.7,
             payment_status,
             payment_method: purchase_row.8,
-            purchase_date: purchase_row.9,
-            created_at: purchase_row.10,
+            purchase_date: format_timestamp_to_iso(&purchase_row.9),
+            created_at: format_timestamp_to_iso(&purchase_row.10),
         })
     })
     .map_err(|e| e.to_string())
@@ -2114,28 +2120,15 @@ pub fn get_sales_form_data_inner(
             })?
             .collect::<Result<Vec<_>, _>>()?;
 
-        // 2. Fetch active products with current stock from inventory
-        let mut prod_stmt = conn.prepare(
-            "SELECT p.id, p.name, p.product_type, p.unit, p.cost_price_cents, p.selling_price_cents,
-                    COALESCE(i.current_quantity, 0)
-             FROM products p
-             LEFT JOIN inventory i ON p.id = i.product_id
-             WHERE p.is_active = 1
-             ORDER BY p.name ASC",
-        )?;
+        // 2. Fetch active products with current stock from inventory and primary barcode
+        let sql = format!(
+            "{} WHERE p.is_active = 1 ORDER BY p.name ASC, p.id ASC",
+            PRODUCT_FOR_SALE_SELECT
+        );
+        let mut prod_stmt = conn.prepare(&sql)?;
 
         let products = prod_stmt
-            .query_map([], |row| {
-                Ok(ProductForSale {
-                    id: row.get(0)?,
-                    name: row.get(1)?,
-                    product_type: row.get(2)?,
-                    unit: row.get(3)?,
-                    cost_price_cents: row.get(4)?,
-                    selling_price_cents: row.get(5)?,
-                    current_quantity: row.get(6)?,
-                })
-            })?
+            .query_map([], map_product_for_sale_row)?
             .collect::<Result<Vec<_>, _>>()?;
 
         Ok(SalesFormData { customers, products })
@@ -2172,6 +2165,8 @@ pub fn create_customer_for_sale_inner(
             }
         }
 
+        let tx = conn.transaction()?;
+
         let customer_id = format!(
             "cust_{}_{}",
             trimmed_name.to_lowercase().replace(' ', "_"),
@@ -2179,11 +2174,21 @@ pub fn create_customer_for_sale_inner(
         );
         let now = format!("{:?}", SystemTime::now());
 
-        conn.execute(
+        tx.execute(
             "INSERT INTO customers (id, name, phone, address, current_credit_cents, is_active, created_at, updated_at)
              VALUES (?1, ?2, ?3, ?4, 0, 1, ?5, ?5)",
             params![customer_id, trimmed_name, request.phone, None::<String>, now],
         )?;
+
+        // Atomically record customer synchronization outbox event
+        crate::sync::OutboxRepository::record_customer_mutation(
+            &tx,
+            &customer_id,
+            crate::sync::models::SyncOperation::Create,
+        )
+        .map_err(|e| EngineError::DatabaseError(e.to_string()))?;
+
+        tx.commit()?;
 
         Ok(CustomerSummary {
             id: customer_id,
@@ -2195,47 +2200,178 @@ pub fn create_customer_for_sale_inner(
     .map_err(|e| e.to_string())
 }
 
+const PRODUCT_FOR_SALE_SELECT: &str = "
+    SELECT p.id, p.name, p.product_type, p.unit, p.cost_price_cents, p.selling_price_cents,
+           COALESCE(i.current_quantity, 0),
+           (SELECT bm.barcode FROM barcode_mappings bm WHERE bm.product_id = p.id ORDER BY bm.created_at ASC LIMIT 1) AS barcode
+    FROM products p
+    LEFT JOIN inventory i ON p.id = i.product_id
+";
+
+fn map_product_for_sale_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<ProductForSale> {
+    Ok(ProductForSale {
+        id: row.get(0)?,
+        name: row.get(1)?,
+        product_type: row.get(2)?,
+        unit: row.get(3)?,
+        cost_price_cents: row.get(4)?,
+        selling_price_cents: row.get(5)?,
+        current_quantity: row.get(6)?,
+        barcode: row.get(7)?,
+    })
+}
+
+fn map_product_for_purchase_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<ProductForPurchase> {
+    Ok(ProductForPurchase {
+        id: row.get(0)?,
+        name: row.get(1)?,
+        product_type: row.get(2)?,
+        unit: row.get(3)?,
+        cost_price_cents: row.get(4)?,
+        selling_price_cents: row.get(5)?,
+        current_quantity: row.get(6)?,
+        barcode: row.get(7)?,
+    })
+}
+
+fn escape_sql_like(input: &str) -> String {
+    let mut escaped = String::with_capacity(input.len());
+    for ch in input.chars() {
+        match ch {
+            '\\' | '%' | '_' => {
+                escaped.push('\\');
+                escaped.push(ch);
+            }
+            _ => escaped.push(ch),
+        }
+    }
+    escaped
+}
+
+fn resolve_barcode_in_conn<T, F>(
+    conn: &rusqlite::Connection,
+    identity: &AuthenticatedIdentity,
+    permission: PermissionKey,
+    trimmed_barcode: &str,
+    mapper: F,
+) -> Result<T, EngineError>
+where
+    F: FnMut(&rusqlite::Row<'_>) -> rusqlite::Result<T>,
+{
+    AuthorizationService::authorize(conn, identity, permission.as_str())?;
+
+    let product_id: String = conn
+        .query_row(
+            "SELECT product_id FROM barcode_mappings WHERE barcode = ?1 LIMIT 1",
+            params![trimmed_barcode],
+            |r| r.get(0),
+        )
+        .map_err(|_| EngineError::EntityNotFound(format!("Barcode '{}' not found in catalog", trimmed_barcode)))?;
+
+    let sql = format!("{} WHERE p.id = ?1 AND p.is_active = 1", PRODUCT_FOR_SALE_SELECT);
+    let prod = conn.query_row(&sql, params![product_id], mapper)?;
+    Ok(prod)
+}
+
+fn search_products_in_conn<T, F>(
+    conn: &rusqlite::Connection,
+    identity: &AuthenticatedIdentity,
+    permission: PermissionKey,
+    trimmed_query: &str,
+    bounded_limit: i64,
+    mut mapper: F,
+) -> Result<Vec<T>, EngineError>
+where
+    F: FnMut(&rusqlite::Row<'_>) -> rusqlite::Result<T>,
+{
+    AuthorizationService::authorize(conn, identity, permission.as_str())?;
+
+    if trimmed_query.is_empty() {
+        let sql = format!(
+            "{} WHERE p.is_active = 1 ORDER BY p.name ASC, p.id ASC LIMIT ?1",
+            PRODUCT_FOR_SALE_SELECT
+        );
+        let mut stmt = conn.prepare(&sql)?;
+        let products = stmt
+            .query_map(params![bounded_limit], |row| mapper(row))?
+            .collect::<Result<Vec<_>, _>>()?;
+        return Ok(products);
+    }
+
+    let escaped = escape_sql_like(trimmed_query);
+    let contains_pattern = format!("%{}%", escaped);
+    let prefix_pattern = format!("{}%", escaped);
+
+    let sql = format!(
+        "{}
+         WHERE p.is_active = 1
+           AND (
+               LOWER(p.name) LIKE LOWER(?2) ESCAPE '\\'
+               OR EXISTS (
+                   SELECT 1 FROM barcode_mappings bm
+                   WHERE bm.product_id = p.id
+                     AND (bm.barcode = ?1 OR LOWER(bm.barcode) LIKE LOWER(?2) ESCAPE '\\')
+               )
+           )
+         ORDER BY
+           CASE
+               WHEN EXISTS (SELECT 1 FROM barcode_mappings bm WHERE bm.product_id = p.id AND bm.barcode = ?1) THEN 0
+               WHEN LOWER(p.name) = LOWER(?1) THEN 1
+               WHEN LOWER(p.name) LIKE LOWER(?3) ESCAPE '\\' THEN 2
+               ELSE 3
+           END ASC,
+           p.name ASC,
+           p.id ASC
+         LIMIT ?4",
+        PRODUCT_FOR_SALE_SELECT
+    );
+
+    let mut stmt = conn.prepare(&sql)?;
+    let products = stmt
+        .query_map(
+            params![trimmed_query, contains_pattern, prefix_pattern, bounded_limit],
+            |row| mapper(row),
+        )?
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(products)
+}
+
 pub fn resolve_barcode_for_sale_inner(
     db: &DatabaseManager,
     session: &AuthSession,
     barcode: String,
 ) -> Result<ProductForSale, String> {
     let identity = session.get_identity()?;
+    let trimmed = barcode.trim();
+    if trimmed.is_empty() {
+        return Err(EngineError::EntityNotFound("Barcode cannot be empty".to_string()).to_string());
+    }
 
     db.with_connection(|conn| {
-        AuthorizationService::authorize(conn, &identity, PermissionKey::Sales.as_str())?;
+        resolve_barcode_in_conn(conn, &identity, PermissionKey::Sales, trimmed, map_product_for_sale_row)
+    })
+    .map_err(|e| e.to_string())
+}
 
-        // 1. Check barcode mappings
-        let product_id: String = conn
-            .query_row(
-                "SELECT product_id FROM barcode_mappings WHERE barcode = ?1 LIMIT 1",
-                params![barcode],
-                |r| r.get(0),
-            )
-            .map_err(|_| EngineError::EntityNotFound(format!("Barcode '{}' not found in catalog", barcode)))?;
+pub fn search_products_for_sale_inner(
+    db: &DatabaseManager,
+    session: &AuthSession,
+    query: String,
+    limit: Option<i64>,
+) -> Result<Vec<ProductForSale>, String> {
+    let identity = session.get_identity()?;
+    let trimmed = query.trim();
+    let bounded_limit = limit.unwrap_or(50).clamp(1, 100);
 
-        // 2. Read product details
-        let prod = conn.query_row(
-            "SELECT p.id, p.name, p.product_type, p.unit, p.cost_price_cents, p.selling_price_cents,
-                    COALESCE(i.current_quantity, 0)
-             FROM products p
-             LEFT JOIN inventory i ON p.id = i.product_id
-             WHERE p.id = ?1 AND p.is_active = 1",
-            params![product_id],
-            |row| {
-                Ok(ProductForSale {
-                    id: row.get(0)?,
-                    name: row.get(1)?,
-                    product_type: row.get(2)?,
-                    unit: row.get(3)?,
-                    cost_price_cents: row.get(4)?,
-                    selling_price_cents: row.get(5)?,
-                    current_quantity: row.get(6)?,
-                })
-            },
-        )?;
-
-        Ok(prod)
+    db.with_connection(|conn| {
+        search_products_in_conn(
+            conn,
+            &identity,
+            PermissionKey::Sales,
+            trimmed,
+            bounded_limit,
+            map_product_for_sale_row,
+        )
     })
     .map_err(|e| e.to_string())
 }
@@ -2298,6 +2434,41 @@ pub fn prepare_sale_inner(
         .with_connection(|conn| {
             AuthorizationService::authorize(conn, &identity, PermissionKey::Sales.as_str())?;
 
+            // Reseller protection & subscription entitlement enforcement
+            let acct_id = conn
+                .query_row(
+                    "SELECT merchant_account_id FROM business_users WHERE user_id = ?1 LIMIT 1",
+                    params![identity.user_id()],
+                    |r| r.get::<_, String>(0),
+                )
+                .ok()
+                .or_else(|| {
+                    let has_subs: bool = conn
+                        .query_row("SELECT COUNT(*) FROM subscriptions", [], |r| r.get::<_, i64>(0))
+                        .map(|c| c > 0)
+                        .unwrap_or(false);
+                    if has_subs {
+                        conn.query_row(
+                            "SELECT id FROM merchant_accounts WHERE status = 'ACTIVE' LIMIT 1",
+                            [],
+                            |r| r.get(0),
+                        )
+                        .ok()
+                    } else {
+                        None
+                    }
+                });
+
+            if let Some(ref m_id) = acct_id {
+                let sub_eval = crate::subscription::SubscriptionService::new()
+                    .can_access_merchant_os(conn, m_id, None)
+                    .map_err(|e| EngineError::DatabaseError(e.to_string()))?;
+                if !sub_eval.allowed {
+                    let reason = sub_eval.reason.unwrap_or_else(|| "NO_VALID_SUBSCRIPTION".to_string());
+                    return Err(EngineError::DatabaseError(format!("SUBSCRIPTION_REQUIRED: {}", reason)));
+                }
+            }
+
             let mut customer_name: Option<String> = None;
             if let Some(ref c_id) = customer_id {
                 let (name, is_active): (String, i64) = conn
@@ -2317,6 +2488,8 @@ pub fn prepare_sale_inner(
             let mut sale_item_requests = Vec::new();
             let mut enriched_items = Vec::new();
             let mut product_quantities = Vec::new();
+            let mut cumulative_qty_by_product: std::collections::HashMap<String, i64> =
+                std::collections::HashMap::new();
             let mut business_id: Option<String> = None;
             let mut calculated_total_cents: i64 = 0;
 
@@ -2363,7 +2536,14 @@ pub fn prepare_sale_inner(
                     }
                 }
 
-                // Check stock availability (Pre-check)
+                // Check cumulative stock availability across duplicate product lines
+                let cumulative_qty = cumulative_qty_by_product
+                    .entry(item.product_id.clone())
+                    .or_insert(0);
+                *cumulative_qty = cumulative_qty
+                    .checked_add(item.quantity)
+                    .ok_or_else(|| EngineError::MathError("Sale quantity overflow".to_string()))?;
+
                 let available: i64 = conn
                     .query_row(
                         "SELECT current_quantity FROM inventory WHERE product_id = ?1",
@@ -2372,11 +2552,11 @@ pub fn prepare_sale_inner(
                     )
                     .unwrap_or(0);
 
-                if available < item.quantity {
+                if available < *cumulative_qty {
                     return Err(EngineError::InsufficientStock {
                         product_id: item.product_id.clone(),
                         available,
-                        requested: item.quantity,
+                        requested: *cumulative_qty,
                     });
                 }
 
@@ -2425,7 +2605,7 @@ pub fn prepare_sale_inner(
                     .unwrap()
                     .as_millis()
             );
-            let sale_date = format!("{:?}", SystemTime::now());
+            let sale_date = crate::db::time::now_utc_iso();
 
             let engine_req = ConfirmSaleRequest {
                 sale_id: sale_id.clone(),
@@ -2505,6 +2685,41 @@ pub fn confirm_sale_inner(
         // A. Re-verify caller still possesses SALES authority
         AuthorizationService::authorize(conn, &identity, PermissionKey::Sales.as_str())?;
 
+        // Reseller protection & subscription entitlement enforcement
+        let acct_id = conn
+            .query_row(
+                "SELECT merchant_account_id FROM business_users WHERE user_id = ?1 LIMIT 1",
+                params![identity.user_id()],
+                |r| r.get::<_, String>(0),
+            )
+            .ok()
+            .or_else(|| {
+                let has_subs: bool = conn
+                    .query_row("SELECT COUNT(*) FROM subscriptions", [], |r| r.get::<_, i64>(0))
+                    .map(|c| c > 0)
+                    .unwrap_or(false);
+                if has_subs {
+                    conn.query_row(
+                        "SELECT id FROM merchant_accounts WHERE status = 'ACTIVE' LIMIT 1",
+                        [],
+                        |r| r.get(0),
+                    )
+                    .ok()
+                } else {
+                    None
+                }
+            });
+
+        if let Some(ref m_id) = acct_id {
+            let sub_eval = crate::subscription::SubscriptionService::new()
+                .can_access_merchant_os(conn, m_id, None)
+                .map_err(|e| EngineError::DatabaseError(e.to_string()))?;
+            if !sub_eval.allowed {
+                let reason = sub_eval.reason.unwrap_or_else(|| "NO_VALID_SUBSCRIPTION".to_string());
+                return Err(EngineError::DatabaseError(format!("SUBSCRIPTION_REQUIRED: {}", reason)));
+            }
+        }
+
         // B. Re-verify customer if present, or if CREDIT mode, ensure customer exists and is active
         if cached.settlement_mode == "CREDIT" {
             let c_id = cached.customer_id.as_deref().ok_or_else(|| {
@@ -2552,8 +2767,10 @@ pub fn confirm_sale_inner(
             return Err(EngineError::DatabaseError(format!("Invalid settlement mode {}", cached.settlement_mode)));
         }
 
-        // C. Re-verify all products still exist, are active, enforce business isolation, and pre-check stock
+        // C. Re-verify all products still exist, are active, enforce business isolation, and pre-check cumulative stock
         let mut business_id: Option<String> = None;
+        let mut cumulative_qty_by_product: std::collections::HashMap<String, i64> =
+            std::collections::HashMap::new();
         for (p_id, qty) in &cached.product_quantities {
             let (prod_active, prod_biz): (i64, Option<String>) = conn
                 .query_row(
@@ -2583,6 +2800,13 @@ pub fn confirm_sale_inner(
                 }
             }
 
+            let cumulative_qty = cumulative_qty_by_product
+                .entry(p_id.clone())
+                .or_insert(0);
+            *cumulative_qty = cumulative_qty
+                .checked_add(*qty)
+                .ok_or_else(|| EngineError::MathError("Sale quantity overflow".to_string()))?;
+
             let available: i64 = conn
                 .query_row(
                     "SELECT current_quantity FROM inventory WHERE product_id = ?1",
@@ -2591,11 +2815,11 @@ pub fn confirm_sale_inner(
                 )
                 .unwrap_or(0);
 
-            if available < *qty {
+            if available < *cumulative_qty {
                 return Err(EngineError::InsufficientStock {
                     product_id: p_id.clone(),
                     available,
-                    requested: *qty,
+                    requested: *cumulative_qty,
                 });
             }
         }
@@ -2680,8 +2904,8 @@ pub fn confirm_sale_inner(
             credit_amount_cents: sale_row.7,
             settlement_mode,
             payment_method,
-            sale_date: sale_row.8,
-            created_at: sale_row.9,
+            sale_date: format_timestamp_to_iso(&sale_row.8),
+            created_at: format_timestamp_to_iso(&sale_row.9),
         })
     })
     .map_err(|e| e.to_string())
@@ -2720,6 +2944,16 @@ pub fn resolve_barcode_for_purchase(
     barcode: String,
 ) -> Result<ProductForPurchase, String> {
     resolve_barcode_for_purchase_inner(&db, &session, barcode)
+}
+
+#[tauri::command]
+pub fn search_products_for_purchase(
+    db: tauri::State<DatabaseManager>,
+    session: tauri::State<AuthSession>,
+    query: String,
+    limit: Option<i64>,
+) -> Result<Vec<ProductForPurchase>, String> {
+    search_products_for_purchase_inner(&db, &session, query, limit)
 }
 
 #[tauri::command]
@@ -2768,6 +3002,16 @@ pub fn resolve_barcode_for_sale(
     barcode: String,
 ) -> Result<ProductForSale, String> {
     resolve_barcode_for_sale_inner(&db, &session, barcode)
+}
+
+#[tauri::command]
+pub fn search_products_for_sale(
+    db: tauri::State<DatabaseManager>,
+    session: tauri::State<AuthSession>,
+    query: String,
+    limit: Option<i64>,
+) -> Result<Vec<ProductForSale>, String> {
+    search_products_for_sale_inner(&db, &session, query, limit)
 }
 
 #[tauri::command]
@@ -2852,6 +3096,8 @@ pub fn get_customer_ledger_history_inner(
                  WHERE id = ?1",
                 params![customer_id],
                 |row| {
+                    let created_at: String = row.get(6)?;
+                    let updated_at: String = row.get(7)?;
                     Ok(CustomerCreditItem {
                         id: row.get(0)?,
                         name: row.get(1)?,
@@ -2859,8 +3105,8 @@ pub fn get_customer_ledger_history_inner(
                         address: row.get(3)?,
                         current_credit_cents: row.get(4)?,
                         is_active: row.get(5)?,
-                        created_at: row.get(6)?,
-                        updated_at: row.get(7)?,
+                        created_at: format_timestamp_to_iso(&created_at),
+                        updated_at: format_timestamp_to_iso(&updated_at),
                     })
                 },
             )
@@ -2878,6 +3124,7 @@ pub fn get_customer_ledger_history_inner(
 
         let entries = stmt
             .query_map(params![customer_id], |row| {
+                let created_at: String = row.get(11)?;
                 Ok(CustomerLedgerItem {
                     id: row.get(0)?,
                     customer_id: row.get(1)?,
@@ -2890,7 +3137,7 @@ pub fn get_customer_ledger_history_inner(
                     notes: row.get(8)?,
                     user_id: row.get(9)?,
                     user_name: row.get(10)?,
-                    created_at: row.get(11)?,
+                    created_at: format_timestamp_to_iso(&created_at),
                 })
             })?
             .collect::<Result<Vec<_>, _>>()?;
@@ -3189,6 +3436,8 @@ pub fn get_supplier_ledger_history_inner(
                  WHERE id = ?1",
                 params![supplier_id],
                 |row| {
+                    let created_at: String = row.get(6)?;
+                    let updated_at: String = row.get(7)?;
                     Ok(SupplierItem {
                         id: row.get(0)?,
                         name: row.get(1)?,
@@ -3196,8 +3445,8 @@ pub fn get_supplier_ledger_history_inner(
                         address: row.get(3)?,
                         current_outstanding_cents: row.get(4)?,
                         is_active: row.get(5)?,
-                        created_at: row.get(6)?,
-                        updated_at: row.get(7)?,
+                        created_at: format_timestamp_to_iso(&created_at),
+                        updated_at: format_timestamp_to_iso(&updated_at),
                     })
                 },
             )
@@ -3215,6 +3464,7 @@ pub fn get_supplier_ledger_history_inner(
 
         let entries = stmt
             .query_map(params![supplier_id], |row| {
+                let created_at: String = row.get(11)?;
                 Ok(SupplierLedgerItem {
                     id: row.get(0)?,
                     supplier_id: row.get(1)?,
@@ -3227,7 +3477,7 @@ pub fn get_supplier_ledger_history_inner(
                     notes: row.get(8)?,
                     user_id: row.get(9)?,
                     user_name: row.get(10)?,
-                    created_at: row.get(11)?,
+                    created_at: format_timestamp_to_iso(&created_at),
                 })
             })?
             .collect::<Result<Vec<_>, _>>()?;
@@ -3597,7 +3847,7 @@ pub fn get_expenses_summary_inner(
                     notes,
                     user_id,
                     user_name,
-                    created_at,
+                    created_at: format_timestamp_to_iso(&created_at),
                 })
             })?
             .collect::<Result<Vec<_>, _>>()?;
@@ -3772,7 +4022,7 @@ pub fn confirm_expense_inner(
                     notes,
                     user_id: u_id,
                     user_name: u_name,
-                    created_at,
+                    created_at: format_timestamp_to_iso(&created_at),
                 })
             },
         )?;
@@ -3919,8 +4169,10 @@ pub fn get_unified_transactions_inner(
              ORDER BY created_at DESC, id DESC",
         )?;
 
-        let transactions = stmt
+        let mut transactions = stmt
             .query_map([], |row| {
+                let raw_tx_date: String = row.get::<_, Option<String>>(12)?.unwrap_or_default();
+                let raw_created_at: String = row.get::<_, Option<String>>(13)?.unwrap_or_default();
                 Ok(UnifiedTransactionItem {
                     id: row.get(0)?,
                     transaction_type: row.get(1)?,
@@ -3934,11 +4186,24 @@ pub fn get_unified_transactions_inner(
                     payment_method: row.get(9)?,
                     user_id: row.get(10)?,
                     user_name: row.get(11)?,
-                    transaction_date: row.get(12)?,
-                    created_at: row.get(13)?,
+                    transaction_date: format_timestamp_to_iso(&raw_tx_date),
+                    created_at: format_timestamp_to_iso(&raw_created_at),
                 })
             })?
             .collect::<Result<Vec<_>, _>>()?;
+
+        // Sort chronologically across mixed historical formats (SystemTime debug, ISO-8601, date-only)
+        transactions.sort_by(|a, b| {
+            let a_ms = crate::db::time::parse_timestamp_to_epoch_millis(&a.created_at)
+                .or_else(|| crate::db::time::parse_timestamp_to_epoch_millis(&a.transaction_date))
+                .unwrap_or(i64::MIN);
+            let b_ms = crate::db::time::parse_timestamp_to_epoch_millis(&b.created_at)
+                .or_else(|| crate::db::time::parse_timestamp_to_epoch_millis(&b.transaction_date))
+                .unwrap_or(i64::MIN);
+            b_ms.cmp(&a_ms)
+                .then_with(|| b.created_at.cmp(&a.created_at))
+                .then_with(|| b.id.cmp(&a.id))
+        });
 
         Ok(UnifiedHistorySummary {
             transactions,
@@ -4065,8 +4330,8 @@ pub fn get_sale_detail_inner(
             payment_method,
             user_id,
             user_name,
-            sale_date,
-            created_at,
+            sale_date: format_timestamp_to_iso(&sale_date),
+            created_at: format_timestamp_to_iso(&created_at),
             items,
         })
     })
@@ -4176,8 +4441,8 @@ pub fn get_purchase_detail_inner(
             payment_method,
             user_id,
             user_name,
-            purchase_date,
-            created_at,
+            purchase_date: format_timestamp_to_iso(&purchase_date),
+            created_at: format_timestamp_to_iso(&created_at),
             items,
         })
     })
@@ -4241,25 +4506,12 @@ pub fn get_customer_orders_form_data_inner(
             customers.push(c?);
         }
 
-        let mut prod_stmt = conn.prepare(
-            "SELECT p.id, p.name, p.product_type, p.unit, p.cost_price_cents, p.selling_price_cents,
-                    COALESCE(i.current_quantity, 0)
-             FROM products p
-             LEFT JOIN inventory i ON p.id = i.product_id
-             WHERE p.is_active = 1
-             ORDER BY p.name ASC",
-        )?;
-        let prod_rows = prod_stmt.query_map([], |r| {
-            Ok(ProductForSale {
-                id: r.get(0)?,
-                name: r.get(1)?,
-                product_type: r.get(2)?,
-                unit: r.get(3)?,
-                cost_price_cents: r.get(4)?,
-                selling_price_cents: r.get(5)?,
-                current_quantity: r.get(6)?,
-            })
-        })?;
+        let sql = format!(
+            "{} WHERE p.is_active = 1 ORDER BY p.name ASC, p.id ASC",
+            PRODUCT_FOR_SALE_SELECT
+        );
+        let mut prod_stmt = conn.prepare(&sql)?;
+        let prod_rows = prod_stmt.query_map([], map_product_for_sale_row)?;
         let mut products = Vec::new();
         for p in prod_rows {
             products.push(p?);
@@ -4287,16 +4539,31 @@ pub fn get_customer_orders_summary_inner(
             .map(|s| s.trim().to_uppercase())
             .filter(|s| !s.is_empty() && s != "ALL");
 
-        let mut stmt = conn.prepare(
+        let has_source = crate::db::migration::column_exists(conn, "customer_orders", "source").unwrap_or(false);
+
+        let query = if has_source {
             "SELECT o.id, o.order_number, o.customer_id, c.name, c.phone, o.status,
                     (SELECT COUNT(*) FROM customer_order_items WHERE order_id = o.id) as item_count,
                     (SELECT COALESCE(SUM(quantity * unit_price_cents / 1000), 0) FROM customer_order_items WHERE order_id = o.id) as total_cents,
-                    o.converted_sale_id, o.notes, o.created_at, o.updated_at
+                    o.converted_sale_id, o.notes, o.created_at, o.updated_at,
+                    o.source, o.whatsapp_message_id
              FROM customer_orders o
              LEFT JOIN customers c ON o.customer_id = c.id
              WHERE (?1 IS NULL OR o.status = ?1)
-             ORDER BY o.created_at DESC, o.id DESC",
-        )?;
+             ORDER BY o.created_at DESC, o.id DESC"
+        } else {
+            "SELECT o.id, o.order_number, o.customer_id, c.name, c.phone, o.status,
+                    (SELECT COUNT(*) FROM customer_order_items WHERE order_id = o.id) as item_count,
+                    (SELECT COALESCE(SUM(quantity * unit_price_cents / 1000), 0) FROM customer_order_items WHERE order_id = o.id) as total_cents,
+                    o.converted_sale_id, o.notes, o.created_at, o.updated_at,
+                    NULL, NULL
+             FROM customer_orders o
+             LEFT JOIN customers c ON o.customer_id = c.id
+             WHERE (?1 IS NULL OR o.status = ?1)
+             ORDER BY o.created_at DESC, o.id DESC"
+        };
+
+        let mut stmt = conn.prepare(query)?;
 
         let rows = stmt.query_map(params![filter_val], |r| {
             Ok(CustomerOrderSummaryItem {
@@ -4312,6 +4579,8 @@ pub fn get_customer_orders_summary_inner(
                 notes: r.get(9)?,
                 created_at: r.get(10)?,
                 updated_at: r.get(11)?,
+                source: r.get(12)?,
+                whatsapp_message_id: r.get(13)?,
             })
         })?;
 
@@ -4333,6 +4602,8 @@ pub fn get_customer_order_detail_inner(
     db.with_connection(|conn| {
         AuthorizationService::authorize(conn, &identity, PermissionKey::CustomerOrders.as_str())?;
 
+        let has_source = crate::db::migration::column_exists(conn, "customer_orders", "source").unwrap_or(false);
+
         let (
             id,
             order_number,
@@ -4347,6 +4618,8 @@ pub fn get_customer_order_detail_inner(
             user_name,
             created_at,
             updated_at,
+            source,
+            whatsapp_message_id,
         ): (
             String,
             String,
@@ -4361,8 +4634,42 @@ pub fn get_customer_order_detail_inner(
             Option<String>,
             String,
             String,
-        ) = conn
-            .query_row(
+            Option<String>,
+            Option<String>,
+        ) = if has_source {
+            conn.query_row(
+                "SELECT o.id, o.order_number, o.customer_id, c.name, c.phone, o.status,
+                        o.converted_sale_id, s.sale_number, o.notes, o.user_id, u.username,
+                        o.created_at, o.updated_at, o.source, o.whatsapp_message_id
+                 FROM customer_orders o
+                 LEFT JOIN customers c ON o.customer_id = c.id
+                 LEFT JOIN users u ON o.user_id = u.id
+                 LEFT JOIN sales s ON o.converted_sale_id = s.id
+                 WHERE o.id = ?1",
+                params![order_id],
+                |r| {
+                    Ok((
+                        r.get(0)?,
+                        r.get(1)?,
+                        r.get(2)?,
+                        r.get(3)?,
+                        r.get(4)?,
+                        r.get(5)?,
+                        r.get(6)?,
+                        r.get(7)?,
+                        r.get(8)?,
+                        r.get(9)?,
+                        r.get(10)?,
+                        r.get(11)?,
+                        r.get(12)?,
+                        r.get(13)?,
+                        r.get(14)?,
+                    ))
+                },
+            )
+            .map_err(|_| EngineError::EntityNotFound(format!("Order {}", order_id)))?
+        } else {
+            conn.query_row(
                 "SELECT o.id, o.order_number, o.customer_id, c.name, c.phone, o.status,
                         o.converted_sale_id, s.sale_number, o.notes, o.user_id, u.username,
                         o.created_at, o.updated_at
@@ -4387,10 +4694,13 @@ pub fn get_customer_order_detail_inner(
                         r.get(10)?,
                         r.get(11)?,
                         r.get(12)?,
+                        None,
+                        None,
                     ))
                 },
             )
-            .map_err(|_| EngineError::EntityNotFound(format!("Order {}", order_id)))?;
+            .map_err(|_| EngineError::EntityNotFound(format!("Order {}", order_id)))?
+        };
 
         let mut items_stmt = conn.prepare(
             "SELECT oi.id, oi.order_id, oi.product_id, p.name, p.product_type, p.unit,
@@ -4444,6 +4754,8 @@ pub fn get_customer_order_detail_inner(
             converted_sale_id,
             converted_sale_number,
             notes,
+            source,
+            whatsapp_message_id,
             user_id,
             user_name,
             items,
@@ -4531,18 +4843,39 @@ pub fn create_customer_order_inner(
         let order_number = generate_order_number(&tx)?;
         let now = format!("{:?}", SystemTime::now());
 
-        tx.execute(
-            "INSERT INTO customer_orders (id, order_number, customer_id, status, converted_sale_id, notes, user_id, created_at, updated_at)
-             VALUES (?1, ?2, ?3, 'DRAFT', NULL, ?4, ?5, ?6, ?6)",
-            params![
-                order_id,
-                order_number,
-                customer_id,
-                input.notes,
-                identity.user_id(),
-                now,
-            ],
-        )?;
+        let has_source = crate::db::migration::column_exists(&tx, "customer_orders", "source").unwrap_or(false);
+        let source_val = input.source.as_deref().unwrap_or("WALK_IN");
+        let wa_msg_id = input.whatsapp_message_id.as_deref();
+
+        if has_source {
+            tx.execute(
+                "INSERT INTO customer_orders (id, order_number, customer_id, status, converted_sale_id, notes, user_id, created_at, updated_at, source, whatsapp_message_id)
+                 VALUES (?1, ?2, ?3, 'DRAFT', NULL, ?4, ?5, ?6, ?6, ?7, ?8)",
+                params![
+                    order_id,
+                    order_number,
+                    customer_id,
+                    input.notes,
+                    identity.user_id(),
+                    now,
+                    source_val,
+                    wa_msg_id,
+                ],
+            )?;
+        } else {
+            tx.execute(
+                "INSERT INTO customer_orders (id, order_number, customer_id, status, converted_sale_id, notes, user_id, created_at, updated_at)
+                 VALUES (?1, ?2, ?3, 'DRAFT', NULL, ?4, ?5, ?6, ?6)",
+                params![
+                    order_id,
+                    order_number,
+                    customer_id,
+                    input.notes,
+                    identity.user_id(),
+                    now,
+                ],
+            )?;
+        }
 
         for (idx, (p_id, qty, price, item_notes)) in enriched.iter().enumerate() {
             let item_id = format!("item_{}_{}", order_id, idx);
@@ -4572,7 +4905,15 @@ pub fn create_customer_order_inner(
     })
     .map_err(|e| e.to_string())?;
 
-    get_customer_order_detail_inner(db, session, order_id)
+    let detail = get_customer_order_detail_inner(db, session, order_id)?;
+
+    // Automatically generate persistent order notification (offline-first & idempotent)
+    let _ = db.with_connection(|conn| {
+        let _ = crate::notification::NotificationService::create_order_notification(conn, &detail);
+        Ok(())
+    });
+
+    Ok(detail)
 }
 
 pub fn update_customer_order_inner(
@@ -4929,7 +5270,7 @@ pub fn prepare_order_conversion_inner(
                 "INV-{}",
                 SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_millis()
             );
-            let sale_date = format!("{:?}", SystemTime::now());
+            let sale_date = crate::db::time::now_utc_iso();
 
             let conv_req = ConvertOrderToSaleRequest {
                 order_id: input.order_id.clone(),
@@ -5156,8 +5497,8 @@ pub fn confirm_order_conversion_inner(
             credit_amount_cents: sale_row.7,
             settlement_mode: cached.settlement_mode.clone(),
             payment_method,
-            sale_date: sale_row.8,
-            created_at: sale_row.9,
+            sale_date: format_timestamp_to_iso(&sale_row.8),
+            created_at: format_timestamp_to_iso(&sale_row.9),
         };
 
         Ok(receipt)
@@ -5285,26 +5626,13 @@ pub fn get_returns_form_data_inner(
             })?
             .collect::<rusqlite::Result<Vec<_>>>()?;
 
-        let mut prod_stmt = conn.prepare(
-            "SELECT p.id, p.name, p.product_type, p.unit, p.cost_price_cents, p.selling_price_cents,
-                    COALESCE(i.current_quantity, 0)
-             FROM products p
-             LEFT JOIN inventory i ON p.id = i.product_id
-             WHERE p.is_active = 1
-             ORDER BY p.name ASC",
-        )?;
+        let sql = format!(
+            "{} WHERE p.is_active = 1 ORDER BY p.name ASC, p.id ASC",
+            PRODUCT_FOR_SALE_SELECT
+        );
+        let mut prod_stmt = conn.prepare(&sql)?;
         let products = prod_stmt
-            .query_map([], |r| {
-                Ok(ProductForSale {
-                    id: r.get(0)?,
-                    name: r.get(1)?,
-                    product_type: r.get(2)?,
-                    unit: r.get(3)?,
-                    cost_price_cents: r.get(4)?,
-                    selling_price_cents: r.get(5)?,
-                    current_quantity: r.get(6)?,
-                })
-            })?
+            .query_map([], map_product_for_sale_row)?
             .collect::<rusqlite::Result<Vec<_>>>()?;
 
         Ok(ReturnsFormData {
@@ -5343,6 +5671,7 @@ pub fn get_returns_summary_inner(
         )?;
 
         let rows = stmt.query_map(params![filter_val], |r| {
+            let created_at: String = r.get(7)?;
             Ok(ReturnSummaryItem {
                 id: r.get(0)?,
                 return_number: r.get(1)?,
@@ -5351,7 +5680,7 @@ pub fn get_returns_summary_inner(
                 item_count: r.get(4)?,
                 total_amount_cents: r.get(5)?,
                 reason: r.get(6)?,
-                created_at: r.get(7)?,
+                created_at: format_timestamp_to_iso(&created_at),
             })
         })?;
 
@@ -5471,7 +5800,7 @@ pub fn get_return_detail_inner(
             admin_user_id,
             admin_user_name,
             items,
-            created_at,
+            created_at: format_timestamp_to_iso(&created_at),
         })
     })
     .map_err(|e| e.to_string())
@@ -5623,7 +5952,7 @@ pub fn prepare_customer_return_inner(
             }
         }
 
-        let now = format!("{:?}", SystemTime::now());
+        let now = crate::db::time::now_utc_iso();
 
         Ok(PreparedCustomerReturnQuote {
             preparation_token: prep_token.clone(),
@@ -5699,7 +6028,7 @@ pub fn confirm_customer_return_inner(
         AuthorizationService::authorize(conn, &identity, PermissionKey::Returns.as_str())?;
 
         let tx = conn.transaction()?;
-        let now = format!("{:?}", SystemTime::now());
+        let now = crate::db::time::now_utc_iso();
 
         // GUARDRAIL 3 — LIVE REVALIDATION: customer existence and LIVE debt balance
         let (customer_name, live_customer_debt) = if let Some(ref c_id) = customer_id {
@@ -5873,6 +6202,14 @@ pub fn confirm_customer_return_inner(
                     now,
                 ],
             )?;
+
+            // Atomically record customer synchronization outbox event for credit balance reduction
+            crate::sync::OutboxRepository::record_customer_mutation(
+                &tx,
+                c_id,
+                crate::sync::models::SyncOperation::Update,
+            )
+            .map_err(|e| EngineError::DatabaseError(e.to_string()))?;
         }
 
         // 4. Record refund payout in payments table if refund amount > 0
@@ -6077,7 +6414,7 @@ pub fn prepare_supplier_return_inner(
             (0, 0)
         };
 
-        let now = format!("{:?}", SystemTime::now());
+        let now = crate::db::time::now_utc_iso();
 
         Ok(PreparedSupplierReturnQuote {
             preparation_token: prep_token.clone(),
@@ -6146,7 +6483,7 @@ pub fn confirm_supplier_return_inner(
         AuthorizationService::authorize(conn, &identity, PermissionKey::Returns.as_str())?;
 
         let tx = conn.transaction()?;
-        let now = format!("{:?}", SystemTime::now());
+        let now = crate::db::time::now_utc_iso();
 
         // GUARDRAIL 3 — LIVE REVALIDATION: supplier existence and LIVE balance
         let (supplier_name, live_supplier_balance) = if let Some(ref s_id) = supplier_id {
@@ -6565,7 +6902,7 @@ pub fn get_stock_corrections_summary_inner(
              JOIN products p ON sc.product_id = p.id
              LEFT JOIN stock_movements sm ON sm.reference_type = 'STOCK_CORRECTIONS' AND sm.reference_id = sc.id
              LEFT JOIN users u ON sc.admin_user_id = u.id
-             ORDER BY sc.created_at DESC
+             ORDER BY sc.created_at DESC, sc.rowid DESC
              LIMIT 100",
         )?;
 
@@ -6762,6 +7099,17 @@ pub fn confirm_stock_correction_inner(
 
         TransactionEngine::execute_stock_correction(conn, confirmed)?;
 
+        let (committed_before, committed_after, committed_at): (i64, i64, String) = conn
+            .query_row(
+                "SELECT quantity_before, quantity_after, created_at
+                 FROM stock_movements
+                 WHERE reference_type = 'STOCK_CORRECTIONS' AND reference_id = ?1
+                 LIMIT 1",
+                params![cached.correction_id],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .unwrap_or((live_qty_before, live_qty_after, confirmed_at));
+
         Ok(StockCorrectionReceiptDto {
             correction_id: cached.correction_id,
             product_id: cached.product_id,
@@ -6769,13 +7117,13 @@ pub fn confirm_stock_correction_inner(
             product_type: p_type,
             unit,
             quantity_change: cached.quantity_change,
-            quantity_before: live_qty_before,
-            quantity_after: live_qty_after,
+            quantity_before: committed_before,
+            quantity_after: committed_after,
             reason: cached.reason,
             note: cached.note,
             admin_user_id: identity.user_id().to_string(),
             admin_username: identity.username().to_string(),
-            created_at: confirmed_at,
+            created_at: committed_at,
         })
     })
     .map_err(|e| e.to_string())
@@ -6866,44 +7214,60 @@ pub struct RestoreBackupPayload {
 }
 
 
-#[tauri::command]
-pub fn get_backup_status(
-    db: tauri::State<DatabaseManager>,
-    _session: tauri::State<AuthSession>,
+fn require_backup_permission(
+    db: &DatabaseManager,
+    session: &AuthSession,
+) -> Result<AuthenticatedIdentity, String> {
+    let identity = session.get_identity()?;
+    db.with_connection(|conn| {
+        AuthorizationService::authorize(conn, &identity, PermissionKey::BackupRestore.as_str())
+            .map_err(|e| {
+                crate::db::operations::BusinessError::AdminAuthorizationRequired(format!(
+                    "Backup permission required: {}",
+                    e
+                ))
+            })
+    })
+    .map_err(|e| e.to_string())?;
+    Ok(identity)
+}
+
+pub fn get_backup_status_inner(
+    db: &DatabaseManager,
+    session: &AuthSession,
 ) -> Result<BackupStatusDto, String> {
-    let backup_dir = crate::backup::BackupService::get_default_backup_dir(&db);
-    let settings = crate::backup::BackupService::get_settings(&db, &backup_dir)
+    let _identity = require_backup_permission(db, session)?;
+    let backup_dir = crate::backup::BackupService::get_default_backup_dir(db);
+    let settings = crate::backup::BackupService::get_settings(db, &backup_dir)
         .map_err(|e| e.to_string())?;
     let backups = crate::backup::BackupService::list_backups(&backup_dir)
         .map_err(|e| e.to_string())?;
     Ok(BackupStatusDto { settings, backups })
 }
 
-#[tauri::command]
-pub fn toggle_auto_backup(
-    db: tauri::State<DatabaseManager>,
-    session: tauri::State<AuthSession>,
+pub fn toggle_auto_backup_inner(
+    db: &DatabaseManager,
+    session: &AuthSession,
     input: ToggleAutoBackupPayload,
 ) -> Result<crate::backup::BackupSettings, String> {
     let identity = session.get_identity()?;
     if !identity.is_admin() {
         return Err("Only an Admin can change automatic backup settings".to_string());
     }
-    let backup_dir = crate::backup::BackupService::get_default_backup_dir(&db);
-    crate::backup::BackupService::update_auto_backup_setting(&db, input.enabled, &backup_dir)
+    let backup_dir = crate::backup::BackupService::get_default_backup_dir(db);
+    crate::backup::BackupService::update_auto_backup_setting(db, input.enabled, &backup_dir)
         .map_err(|e| e.to_string())
 }
 
-#[tauri::command]
-pub fn create_manual_backup(
-    db: tauri::State<DatabaseManager>,
-    session: tauri::State<AuthSession>,
+pub fn create_manual_backup_inner(
+    db: &DatabaseManager,
+    session: &AuthSession,
     input: CreateManualBackupPayload,
 ) -> Result<crate::backup::BackupMetadata, String> {
-    let identity = session.get_identity()?;
-    let backup_dir = crate::backup::BackupService::get_default_backup_dir(&db);
+    let identity = require_backup_permission(db, session)?;
+    let backup_dir = crate::backup::BackupService::get_default_backup_dir(db);
     crate::backup::BackupService::create_backup(
-        &db,
+        db,
         &identity,
         "MANUAL",
         input.note.as_deref(),
@@ -6912,29 +7276,92 @@ pub fn create_manual_backup(
     .map_err(|e| e.to_string())
 }
 
+pub fn trigger_auto_backup_inner(
+    db: &DatabaseManager,
+    session: &AuthSession,
+    input: TriggerAutoBackupPayload,
+) -> Result<Option<crate::backup::BackupMetadata>, String> {
+    let identity = session.get_identity()?;
+    if !identity.is_admin() {
+        return Err("Only an Admin can trigger automatic backups via IPC".to_string());
+    }
+    let backup_dir = crate::backup::BackupService::get_default_backup_dir(db);
+    let internet = input.is_internet_available.unwrap_or(true);
+    crate::backup::BackupService::trigger_auto_backup(db, &identity, internet, Some(&backup_dir))
+        .map_err(|e| e.to_string())
+}
+
+pub fn validate_backup_inner(
+    db: &DatabaseManager,
+    session: &AuthSession,
+    input: ValidateBackupPayload,
+) -> Result<crate::backup::BackupValidationReport, String> {
+    let _identity = require_backup_permission(db, session)?;
+    let backup_dir = crate::backup::BackupService::get_default_backup_dir(db);
+    let target_file = crate::backup::BackupService::resolve_backup_path(&backup_dir, &input.file_name)
+        .map_err(|e| e.to_string())?;
+    crate::backup::BackupService::validate_backup_file(&target_file)
+        .map_err(|e| e.to_string())
+}
+
+pub fn restore_backup_inner(
+    db: &DatabaseManager,
+    session: &AuthSession,
+    input: RestoreBackupPayload,
+) -> Result<crate::backup::RestoreReport, String> {
+    let identity = session.get_identity()?;
+    if !identity.is_admin() {
+        return Err("Restore operation requires Admin privileges".to_string());
+    }
+    let backup_dir = crate::backup::BackupService::get_default_backup_dir(db);
+    let target_file = crate::backup::BackupService::resolve_backup_path(&backup_dir, &input.file_name)
+        .map_err(|e| e.to_string())?;
+    crate::backup::BackupService::restore_backup_file(db, &identity, &target_file)
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub fn get_backup_status(
+    db: tauri::State<DatabaseManager>,
+    session: tauri::State<AuthSession>,
+) -> Result<BackupStatusDto, String> {
+    get_backup_status_inner(&db, &session)
+}
+
+#[tauri::command]
+pub fn toggle_auto_backup(
+    db: tauri::State<DatabaseManager>,
+    session: tauri::State<AuthSession>,
+    input: ToggleAutoBackupPayload,
+) -> Result<crate::backup::BackupSettings, String> {
+    toggle_auto_backup_inner(&db, &session, input)
+}
+
+#[tauri::command]
+pub fn create_manual_backup(
+    db: tauri::State<DatabaseManager>,
+    session: tauri::State<AuthSession>,
+    input: CreateManualBackupPayload,
+) -> Result<crate::backup::BackupMetadata, String> {
+    create_manual_backup_inner(&db, &session, input)
+}
+
 #[tauri::command]
 pub fn trigger_auto_backup(
     db: tauri::State<DatabaseManager>,
     session: tauri::State<AuthSession>,
     input: TriggerAutoBackupPayload,
 ) -> Result<Option<crate::backup::BackupMetadata>, String> {
-    let identity = session.get_identity()?;
-    let backup_dir = crate::backup::BackupService::get_default_backup_dir(&db);
-    let internet = input.is_internet_available.unwrap_or(true);
-    crate::backup::BackupService::trigger_auto_backup(&db, &identity, internet, Some(&backup_dir))
-        .map_err(|e| e.to_string())
+    trigger_auto_backup_inner(&db, &session, input)
 }
 
 #[tauri::command]
 pub fn validate_backup(
     db: tauri::State<DatabaseManager>,
-    _session: tauri::State<AuthSession>,
+    session: tauri::State<AuthSession>,
     input: ValidateBackupPayload,
 ) -> Result<crate::backup::BackupValidationReport, String> {
-    let backup_dir = crate::backup::BackupService::get_default_backup_dir(&db);
-    let target_file = backup_dir.join(&input.file_name);
-    crate::backup::BackupService::validate_backup_file(&target_file)
-        .map_err(|e| e.to_string())
+    validate_backup_inner(&db, &session, input)
 }
 
 #[tauri::command]
@@ -6943,11 +7370,7 @@ pub fn restore_backup(
     session: tauri::State<AuthSession>,
     input: RestoreBackupPayload,
 ) -> Result<crate::backup::RestoreReport, String> {
-    let identity = session.get_identity()?;
-    let backup_dir = crate::backup::BackupService::get_default_backup_dir(&db);
-    let target_file = backup_dir.join(&input.file_name);
-    crate::backup::BackupService::restore_backup_file(&db, &identity, &target_file)
-        .map_err(|e| e.to_string())
+    restore_backup_inner(&db, &session, input)
 }
 
 // ==============================================================================================
@@ -7250,6 +7673,47 @@ pub fn save_business_profile_inner(
             params![now],
         )?;
 
+        // Bridge to Merchant Account & Identity Foundation if tables exist
+        if crate::db::migration::table_exists(conn, "merchant_accounts").unwrap_or(false) {
+            let active_account_id: Option<String> = conn
+                .query_row(
+                    "SELECT id FROM merchant_accounts WHERE status = 'ACTIVE' LIMIT 1",
+                    [],
+                    |r| r.get(0),
+                )
+                .ok();
+
+            let acct_id = match active_account_id {
+                Some(id) => id,
+                None => {
+                    let new_acct_id = crate::identity::models::generate_account_id();
+                    let norm_phone = crate::identity::models::normalize_mobile_number(trimmed_phone)
+                        .unwrap_or_else(|_| trimmed_phone.to_string());
+                    conn.execute(
+                        "INSERT INTO merchant_accounts (id, mobile_number, mobile_verified, status, created_at, updated_at)
+                         VALUES (?1, ?2, 1, 'ACTIVE', ?3, ?3)",
+                        params![new_acct_id, norm_phone, now],
+                    )?;
+                    new_acct_id
+                }
+            };
+
+            let _ = conn.execute(
+                "UPDATE businesses SET merchant_account_id = ?1 WHERE id = ?2",
+                params![acct_id, business_id],
+            );
+
+            if crate::db::migration::table_exists(conn, "business_users").unwrap_or(false) {
+                let bu_id = format!("bu_{}", identity.user_id());
+                let _ = conn.execute(
+                    "INSERT INTO business_users (id, user_id, business_id, role, status, created_at, updated_at)
+                     VALUES (?1, ?2, ?3, 'OWNER', 'ACTIVE', ?4, ?4)
+                     ON CONFLICT(business_id, user_id) DO NOTHING",
+                    params![bu_id, identity.user_id(), business_id, now],
+                );
+            }
+        }
+
         Ok(BusinessProfileDto {
             id: business_id,
             name: trimmed_name.to_string(),
@@ -7494,114 +7958,22 @@ pub struct DashboardSummaryDto {
     pub recent_activity: Vec<DashboardRecentActivityItemDto>,
 }
 
-fn days_to_ymd(days: i64) -> (i32, u32, u32) {
-    let z = days + 719468;
-    let era = (if z >= 0 { z } else { z - 146096 }) / 146097;
-    let doe = (z - era * 146097) as u32;
-    let yoe = (doe - doe / 1024 + doe / 1461 - doe / 142401) / 365;
-    let y = (yoe as i32) + (era as i32) * 400;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let d = doy - (153 * mp + 2) / 5 + 1;
-    let m = if mp < 10 { mp + 3 } else { mp - 9 };
-    let y = if m <= 2 { y + 1 } else { y };
-    (y, m, d)
-}
-
-pub fn epoch_millis_to_iso(millis: u64) -> String {
-    let total_secs = (millis / 1000) as i64;
-    let ms = millis % 1000;
-    let days = total_secs.div_euclid(86400);
-    let day_secs = total_secs.rem_euclid(86400) as u32;
-    let hour = day_secs / 3600;
-    let minute = (day_secs % 3600) / 60;
-    let second = day_secs % 60;
-    let (year, month, day) = days_to_ymd(days);
-    format!(
-        "{:04}-{:02}-{:02}T{:02}:{:02}:{:02}.{:03}Z",
-        year, month, day, hour, minute, second, ms
-    )
-}
-
-pub fn format_timestamp_to_iso(raw: &str) -> String {
-    let trimmed = raw.trim();
-    if trimmed.is_empty() {
-        return String::new();
-    }
-
-    // 1. Windows SystemTime debug string: "SystemTime { intervals: 134344353312922832 }"
-    if trimmed.contains("intervals:") {
-        if let Some(pos) = trimmed.find("intervals:") {
-            let rest = &trimmed[pos + "intervals:".len()..];
-            let num_str: String = rest
-                .chars()
-                .skip_while(|c| c.is_whitespace())
-                .take_while(|c| c.is_ascii_digit())
-                .collect();
-            if let Ok(intervals) = num_str.parse::<u64>() {
-                if intervals >= 116_444_736_000_000_000 {
-                    let epoch_millis = (intervals - 116_444_736_000_000_000) / 10_000;
-                    return epoch_millis_to_iso(epoch_millis);
-                }
-            }
-        }
-    }
-
-    // 2. POSIX SystemTime debug string: "SystemTime { tv_sec: 1789961731, tv_nsec: 292000000 }"
-    if trimmed.contains("tv_sec:") {
-        let sec_str: String = if let Some(pos) = trimmed.find("tv_sec:") {
-            trimmed[pos + "tv_sec:".len()..]
-                .chars()
-                .skip_while(|c| c.is_whitespace())
-                .take_while(|c| c.is_ascii_digit())
-                .collect()
-        } else {
-            String::new()
-        };
-        let nsec_str: String = if let Some(pos) = trimmed.find("tv_nsec:") {
-            trimmed[pos + "tv_nsec:".len()..]
-                .chars()
-                .skip_while(|c| c.is_whitespace())
-                .take_while(|c| c.is_ascii_digit())
-                .collect()
-        } else {
-            String::new()
-        };
-        if let Ok(secs) = sec_str.parse::<u64>() {
-            let nsecs = nsec_str.parse::<u64>().unwrap_or(0);
-            let epoch_millis = secs * 1000 + nsecs / 1_000_000;
-            return epoch_millis_to_iso(epoch_millis);
-        }
-    }
-
-    // 3. Already an ISO-8601 or date-time string: "2026-09-21T03:35:31Z" or "2026-09-21 03:35:31"
-    if trimmed.len() >= 10
-        && trimmed.as_bytes()[4] == b'-'
-        && trimmed.as_bytes()[7] == b'-'
-    {
-        if trimmed.contains('T') {
-            return trimmed.to_string();
-        } else if trimmed.contains(' ') {
-            return trimmed.replace(' ', "T") + "Z";
-        }
-        return trimmed.to_string();
-    }
-
-    // 4. Epoch milliseconds or seconds string
-    if let Ok(num) = trimmed.parse::<u64>() {
-        if num > 1_000_000_000_000 {
-            return epoch_millis_to_iso(num);
-        } else if num > 1_000_000_000 {
-            return epoch_millis_to_iso(num * 1000);
-        }
-    }
-
-    trimmed.to_string()
-}
+pub use crate::db::time::{
+    current_local_date_for_offset, epoch_millis_to_iso, format_timestamp_to_iso,
+    timestamp_to_local_date,
+};
 
 pub fn get_dashboard_summary_inner(
     db: &DatabaseManager,
     session: &AuthSession,
+) -> Result<DashboardSummaryDto, String> {
+    get_dashboard_summary_with_tz_inner(db, session, None)
+}
+
+pub fn get_dashboard_summary_with_tz_inner(
+    db: &DatabaseManager,
+    session: &AuthSession,
+    tz_offset_minutes: Option<i32>,
 ) -> Result<DashboardSummaryDto, String> {
     let identity = session.get_identity()?;
 
@@ -7613,10 +7985,41 @@ pub fn get_dashboard_summary_inner(
             crate::auth::PermissionKey::Dashboard.as_str(),
         )?;
 
-        // 1. Today's Sales
-        let today_iso: String = conn
-            .query_row("SELECT date('now')", [], |r| r.get(0))
-            .unwrap_or_default();
+        // Enforce mandatory subscription access if merchant account exists
+        if crate::db::migration::table_exists(conn, "subscriptions").unwrap_or(false) {
+            let acct_id: Option<String> = conn
+                .query_row(
+                    "SELECT b.merchant_account_id FROM businesses b
+                     JOIN business_users bu ON b.id = bu.business_id
+                     WHERE bu.user_id = ?1 AND bu.status = 'ACTIVE'
+                     LIMIT 1",
+                    rusqlite::params![identity.user_id()],
+                    |r| r.get(0),
+                )
+                .ok()
+                .or_else(|| {
+                    conn.query_row(
+                        "SELECT id FROM merchant_accounts WHERE status = 'ACTIVE' LIMIT 1",
+                        [],
+                        |r| r.get(0),
+                    )
+                    .ok()
+                });
+
+            if let Some(ref m_id) = acct_id {
+                let sub_eval = crate::subscription::SubscriptionService::new()
+                    .can_access_merchant_os(conn, m_id, None)
+                    .map_err(|e| crate::db::operations::BusinessError::DatabaseError(e.to_string()))?;
+                if !sub_eval.allowed {
+                    let reason = sub_eval.reason.unwrap_or_else(|| "NO_VALID_SUBSCRIPTION".to_string());
+                    return Err(crate::db::operations::BusinessError::DatabaseError(format!("SUBSCRIPTION_REQUIRED: {}", reason)));
+                }
+            }
+        }
+
+        // 1. Today's Sales (evaluated in the merchant's local business date / IST offset)
+        let effective_tz = tz_offset_minutes.unwrap_or(0);
+        let today_iso = current_local_date_for_offset(effective_tz);
 
         let mut sales_stmt = conn.prepare(
             "SELECT total_amount_cents, paid_amount_cents, credit_amount_cents, sale_date, created_at
@@ -7636,17 +8039,9 @@ pub fn get_dashboard_summary_inner(
             let s_date: String = row.get(3)?;
             let c_at: String = row.get(4)?;
 
-            let is_today = if !today_iso.is_empty()
-                && (s_date.contains(&today_iso) || c_at.contains(&today_iso))
-            {
-                true
-            } else if s_date.starts_with("SystemTime") || c_at.starts_with("SystemTime") {
-                let s_iso = format_timestamp_to_iso(&s_date);
-                let c_iso = format_timestamp_to_iso(&c_at);
-                !today_iso.is_empty() && (s_iso.contains(&today_iso) || c_iso.contains(&today_iso))
-            } else {
-                false
-            };
+            let matched_date = timestamp_to_local_date(&s_date, effective_tz)
+                .or_else(|| timestamp_to_local_date(&c_at, effective_tz));
+            let is_today = matched_date.as_deref() == Some(today_iso.as_str());
 
             if is_today {
                 total_sales_cents += tot;
@@ -7828,8 +8223,9 @@ pub fn get_dashboard_summary_inner(
 pub fn get_dashboard_summary(
     db: tauri::State<DatabaseManager>,
     session: tauri::State<AuthSession>,
+    tz_offset_minutes: Option<i32>,
 ) -> Result<DashboardSummaryDto, String> {
-    get_dashboard_summary_inner(&db, &session)
+    get_dashboard_summary_with_tz_inner(&db, &session, Some(tz_offset_minutes.unwrap_or(330)))
 }
 
 // ================================================================================================
@@ -8550,6 +8946,10 @@ pub struct DailyTopSoldItemDto {
     pub unit: String,
     pub quantity_sold_millie: i64,
     pub total_selling_cents: i64,
+    pub unit_selling_price_cents: i64,
+    pub total_cost_cents: Option<i64>,
+    pub has_reliable_cost: bool,
+    pub margin_percentage: Option<f64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -8576,30 +8976,60 @@ pub struct DailyReportDto {
     pub credit_transaction_count: i64,
     pub top_sold_products: Vec<DailyTopSoldItemDto>,
     pub credit_transactions: Vec<DailyCreditDetailDto>,
+    pub completed_sales_count: i64,
+    pub total_items_sold_millie: i64,
+    pub average_transaction_value_cents: i64,
+    pub gross_margin_percentage: Option<f64>,
+    pub has_reliable_cost: bool,
+    pub cash_received_cents: i64,
+    pub upi_received_cents: i64,
+    pub bank_card_received_cents: i64,
+    pub other_payments_cents: i64,
+    pub total_collected_cents: i64,
+    pub credit_settlements_collected_cents: i64,
+    pub customer_returns_count: i64,
+    pub customer_returns_cents: i64,
+    pub customer_refunds_cents: i64,
+    pub net_sales_cents: i64,
 }
 
-fn sale_matches_target_date(sale_date: &str, created_at: &str, target: &str) -> bool {
-    let s_iso = format_timestamp_to_iso(sale_date);
-    if s_iso.len() >= 10 {
-        return &s_iso[0..10] == target;
-    }
-    if sale_date.len() >= 10 && sale_date.chars().take(10).all(|c| c.is_ascii_digit() || c == '-') {
-        return &sale_date[0..10] == target;
-    }
-    let c_iso = format_timestamp_to_iso(created_at);
-    if c_iso.len() >= 10 {
-        return &c_iso[0..10] == target;
-    }
-    if created_at.len() >= 10 && created_at.chars().take(10).all(|c| c.is_ascii_digit() || c == '-') {
-        return &created_at[0..10] == target;
-    }
-    false
+fn sale_matches_target_date(
+    sale_date: &str,
+    created_at: &str,
+    target: &str,
+    tz_offset_minutes: i32,
+) -> bool {
+    let resolved = timestamp_to_local_date(sale_date, tz_offset_minutes)
+        .or_else(|| timestamp_to_local_date(created_at, tz_offset_minutes));
+    resolved.as_deref() == Some(target)
+}
+
+fn in_placeholders(count: usize) -> String {
+    vec!["?"; count].join(", ")
+}
+
+struct ProductSalesAccumulator {
+    name: String,
+    unit: String,
+    quantity_sold_millie: i64,
+    total_selling_cents: i64,
+    total_cost_cents: i64,
+    has_reliable_cost: bool,
 }
 
 pub fn get_daily_report_inner(
     db: &DatabaseManager,
     session: &AuthSession,
     target_date: String,
+) -> Result<DailyReportDto, String> {
+    get_daily_report_with_tz_inner(db, session, target_date, None)
+}
+
+pub fn get_daily_report_with_tz_inner(
+    db: &DatabaseManager,
+    session: &AuthSession,
+    target_date: String,
+    tz_offset_minutes: Option<i32>,
 ) -> Result<DailyReportDto, String> {
     let trimmed = target_date.trim();
     if trimmed.len() != 10
@@ -8616,6 +9046,7 @@ pub fn get_daily_report_inner(
         return Err("Invalid date calendar bounds in target date".to_string());
     }
 
+    let effective_tz = tz_offset_minutes.unwrap_or(0);
     let identity = session.get_identity()?;
 
     db.with_connection(|conn| {
@@ -8626,7 +9057,7 @@ pub fn get_daily_report_inner(
             crate::auth::PermissionKey::Reports.as_str(),
         )?;
 
-        // 1. Fetch confirmed sales and customer details
+        // 1. Fetch confirmed sales matching the target calendar date
         let mut sales_stmt = conn.prepare(
             "SELECT s.id, s.sale_number, s.customer_id, c.name, s.total_amount_cents, s.paid_amount_cents, s.credit_amount_cents, s.sale_date, s.created_at
              FROM sales s
@@ -8634,7 +9065,9 @@ pub fn get_daily_report_inner(
              ORDER BY s.created_at DESC",
         )?;
 
-        let mut target_sale_ids = std::collections::HashSet::new();
+        let mut target_sale_ids: Vec<String> = Vec::new();
+        let mut sale_paid_by_id: std::collections::HashMap<String, i64> = std::collections::HashMap::new();
+        let mut completed_sales_count: i64 = 0;
         let mut total_selling_cents: i64 = 0;
         let mut paid_amount_cents: i64 = 0;
         let mut credit_amount_cents: i64 = 0;
@@ -8652,8 +9085,10 @@ pub fn get_daily_report_inner(
             let s_date: String = row.get(7)?;
             let c_at: String = row.get(8)?;
 
-            if sale_matches_target_date(&s_date, &c_at, trimmed) {
-                target_sale_ids.insert(s_id.clone());
+            if sale_matches_target_date(&s_date, &c_at, trimmed, effective_tz) {
+                target_sale_ids.push(s_id.clone());
+                sale_paid_by_id.insert(s_id.clone(), paid);
+                completed_sales_count += 1;
                 total_selling_cents += total;
                 paid_amount_cents += paid;
                 credit_amount_cents += credit;
@@ -8663,9 +9098,9 @@ pub fn get_daily_report_inner(
                 if credit > 0 {
                     let formatted_ts = format_timestamp_to_iso(&s_date);
                     credit_transactions.push(DailyCreditDetailDto {
-                        sale_id: s_id.clone(),
-                        sale_number: s_num.clone(),
-                        customer_id: c_id.clone(),
+                        sale_id: s_id,
+                        sale_number: s_num,
+                        customer_id: c_id,
                         customer_name: customer_display,
                         credit_amount_cents: credit,
                         total_amount_cents: total,
@@ -8676,52 +9111,222 @@ pub fn get_daily_report_inner(
         }
 
         let credit_transaction_count = credit_transactions.len() as i64;
+        let average_transaction_value_cents = if completed_sales_count > 0 {
+            (total_selling_cents + completed_sales_count / 2) / completed_sales_count
+        } else {
+            0
+        };
 
-        // 2. Fetch sale items to calculate cost value and top 5 sold items by quantity
+        // 2. Fetch indexed sale items for matched sales only
         let mut total_cost_cents: i64 = 0;
-        let mut product_aggregates: std::collections::HashMap<String, (String, String, i64, i64)> =
+        let mut total_items_sold_millie: i64 = 0;
+        let mut any_item_processed = false;
+        let mut all_items_have_reliable_cost = true;
+        let mut product_aggregates: std::collections::HashMap<String, ProductSalesAccumulator> =
             std::collections::HashMap::new();
 
-        if !target_sale_ids.is_empty() {
-            let mut items_stmt = conn.prepare(
-                "SELECT si.sale_id, si.product_id, p.name, p.unit, si.quantity, si.cost_price_cents, si.total_cents
+        for chunk in target_sale_ids.chunks(400) {
+            let sql = format!(
+                "SELECT si.product_id, p.name, p.unit, si.quantity, si.cost_price_cents, si.total_cents
                  FROM sale_items si
-                 JOIN products p ON si.product_id = p.id",
-            )?;
-
-            let mut item_rows = items_stmt.query([])?;
+                 JOIN products p ON si.product_id = p.id
+                 WHERE si.sale_id IN ({})",
+                in_placeholders(chunk.len())
+            );
+            let mut items_stmt = conn.prepare(&sql)?;
+            let params_vec: Vec<&dyn rusqlite::ToSql> =
+                chunk.iter().map(|id| id as &dyn rusqlite::ToSql).collect();
+            let mut item_rows = items_stmt.query(rusqlite::params_from_iter(params_vec))?;
             while let Some(row) = item_rows.next()? {
-                let sale_id: String = row.get(0)?;
-                if target_sale_ids.contains(&sale_id) {
-                    let prod_id: String = row.get(1)?;
-                    let prod_name: String = row.get(2)?;
-                    let unit: String = row.get(3)?;
-                    let quantity: i64 = row.get(4)?;
-                    let cost_price_cents: i64 = row.get(5)?;
-                    let total_cents: i64 = row.get(6)?;
+                let prod_id: String = row.get(0)?;
+                let prod_name: String = row.get(1)?;
+                let unit: String = row.get(2)?;
+                let quantity: i64 = row.get(3)?;
+                let cost_price_cents: i64 = row.get(4)?;
+                let total_cents: i64 = row.get(5)?;
 
-                    // Historical cost for this line: quantity (millie) * cost_price_cents / 1000
-                    let line_cost = (quantity as i128 * cost_price_cents as i128 / 1000) as i64;
-                    total_cost_cents += line_cost;
+                any_item_processed = true;
+                let item_cost_reliable = cost_price_cents > 0;
+                if !item_cost_reliable {
+                    all_items_have_reliable_cost = false;
+                }
 
-                    let entry = product_aggregates
-                        .entry(prod_id)
-                        .or_insert_with(|| (prod_name, unit, 0i64, 0i64));
-                    entry.2 += quantity;
-                    entry.3 += total_cents;
+                // Historical cost for this line: quantity (millie) * cost_price_cents / 1000
+                let line_cost = if cost_price_cents > 0 {
+                    (quantity as i128 * cost_price_cents as i128 / 1000) as i64
+                } else {
+                    0
+                };
+                total_cost_cents += line_cost;
+                total_items_sold_millie += quantity;
+
+                let entry = product_aggregates
+                    .entry(prod_id)
+                    .or_insert_with(|| ProductSalesAccumulator {
+                        name: prod_name,
+                        unit,
+                        quantity_sold_millie: 0,
+                        total_selling_cents: 0,
+                        total_cost_cents: 0,
+                        has_reliable_cost: true,
+                    });
+                entry.quantity_sold_millie += quantity;
+                entry.total_selling_cents += total_cents;
+                entry.total_cost_cents += line_cost;
+                if !item_cost_reliable {
+                    entry.has_reliable_cost = false;
                 }
             }
         }
 
-        // 3. Top 5 sold products strictly by QUANTITY SOLD descending
+        // 3. Payment Method Breakdown for matched sales (avoids double-counting partial payments/settlements)
+        let mut cash_received_cents: i64 = 0;
+        let mut upi_received_cents: i64 = 0;
+        let mut bank_card_received_cents: i64 = 0;
+        let mut other_payments_cents: i64 = 0;
+        let mut recorded_paid_by_sale: std::collections::HashMap<String, i64> =
+            std::collections::HashMap::new();
+
+        for chunk in target_sale_ids.chunks(400) {
+            let sql = format!(
+                "SELECT related_entity_id, payment_method, amount_cents
+                 FROM payments
+                 WHERE payment_type = 'CUSTOMER_SALE'
+                   AND related_entity_type = 'SALE'
+                   AND related_entity_id IN ({})",
+                in_placeholders(chunk.len())
+            );
+            let mut pay_stmt = conn.prepare(&sql)?;
+            let params_vec: Vec<&dyn rusqlite::ToSql> =
+                chunk.iter().map(|id| id as &dyn rusqlite::ToSql).collect();
+            let mut pay_rows = pay_stmt.query(rusqlite::params_from_iter(params_vec))?;
+            while let Some(row) = pay_rows.next()? {
+                let sale_id: String = row.get(0)?;
+                let method: String = row.get(1)?;
+                let amount_cents: i64 = row.get(2)?;
+
+                *recorded_paid_by_sale.entry(sale_id).or_insert(0) += amount_cents;
+                match method.trim().to_ascii_uppercase().as_str() {
+                    "CASH" => cash_received_cents += amount_cents,
+                    "UPI" => upi_received_cents += amount_cents,
+                    "CARD" | "BANK" | "BANK_TRANSFER" | "NEFT" | "RTGS" | "IMPS" | "CHEQUE" => {
+                        bank_card_received_cents += amount_cents;
+                    }
+                    _ => other_payments_cents += amount_cents,
+                }
+            }
+        }
+
+        // Fallback only for sales with paid_amount_cents > recorded payment rows (legacy/manual SQL records)
+        for (sale_id, paid) in &sale_paid_by_id {
+            let recorded = recorded_paid_by_sale.get(sale_id).copied().unwrap_or(0);
+            if *paid > recorded {
+                other_payments_cents += *paid - recorded;
+            }
+        }
+
+        let total_collected_cents = cash_received_cents
+            + upi_received_cents
+            + bank_card_received_cents
+            + other_payments_cents;
+
+        // Track Khata settlements separately without adding them into the day's gross/collected sales
+        let mut credit_settlements_collected_cents: i64 = 0;
+        let mut settle_stmt = conn.prepare(
+            "SELECT amount_cents, created_at
+             FROM payments
+             WHERE payment_type = 'CUSTOMER_CREDIT_SETTLEMENT'",
+        )?;
+        let mut settle_rows = settle_stmt.query([])?;
+        while let Some(row) = settle_rows.next()? {
+            let amt: i64 = row.get(0)?;
+            let c_at: String = row.get(1)?;
+            if timestamp_to_local_date(&c_at, effective_tz).as_deref() == Some(trimmed) {
+                credit_settlements_collected_cents += amt;
+            }
+        }
+
+        // 4. Customer Sales Returns (strictly CUSTOMER_RETURN, never SUPPLIER_RETURN) & Refunds
+        let mut customer_returns_count: i64 = 0;
+        let mut customer_returns_cents: i64 = 0;
+        let mut target_return_ids: Vec<String> = Vec::new();
+
+        let mut ret_stmt = conn.prepare(
+            "SELECT id, total_amount_cents, created_at
+             FROM returns
+             WHERE return_type = 'CUSTOMER_RETURN'",
+        )?;
+        let mut ret_rows = ret_stmt.query([])?;
+        while let Some(row) = ret_rows.next()? {
+            let ret_id: String = row.get(0)?;
+            let amt: i64 = row.get(1)?;
+            let c_at: String = row.get(2)?;
+            if timestamp_to_local_date(&c_at, effective_tz).as_deref() == Some(trimmed) {
+                customer_returns_count += 1;
+                customer_returns_cents += amt;
+                target_return_ids.push(ret_id);
+            }
+        }
+
+        let mut customer_refunds_cents: i64 = 0;
+        for chunk in target_return_ids.chunks(400) {
+            let sql = format!(
+                "SELECT amount_cents
+                 FROM payments
+                 WHERE payment_type = 'CUSTOMER_RETURN_REFUND'
+                   AND related_entity_type = 'RETURN'
+                   AND related_entity_id IN ({})",
+                in_placeholders(chunk.len())
+            );
+            let mut ref_stmt = conn.prepare(&sql)?;
+            let params_vec: Vec<&dyn rusqlite::ToSql> =
+                chunk.iter().map(|id| id as &dyn rusqlite::ToSql).collect();
+            let mut ref_rows = ref_stmt.query(rusqlite::params_from_iter(params_vec))?;
+            while let Some(row) = ref_rows.next()? {
+                let amt: i64 = row.get(0)?;
+                customer_refunds_cents += amt;
+            }
+        }
+
+        let net_sales_cents = total_selling_cents - customer_returns_cents;
+
+        // 5. Top 5 sold products strictly by QUANTITY SOLD descending
         let mut top_products_vec: Vec<DailyTopSoldItemDto> = product_aggregates
             .into_iter()
-            .map(|(prod_id, (name, unit, qty, rev))| DailyTopSoldItemDto {
-                product_id: prod_id,
-                product_name: name,
-                unit,
-                quantity_sold_millie: qty,
-                total_selling_cents: rev,
+            .map(|(prod_id, acc)| {
+                let unit_selling_price_cents = if acc.quantity_sold_millie > 0 {
+                    ((acc.total_selling_cents as i128 * 1000
+                        + (acc.quantity_sold_millie as i128 / 2))
+                        / acc.quantity_sold_millie as i128) as i64
+                } else {
+                    0
+                };
+                let reliable = acc.has_reliable_cost && acc.total_selling_cents > 0;
+                let margin_percentage = if reliable {
+                    Some(
+                        ((acc.total_selling_cents - acc.total_cost_cents) as f64
+                            / acc.total_selling_cents as f64)
+                            * 100.0,
+                    )
+                } else {
+                    None
+                };
+
+                DailyTopSoldItemDto {
+                    product_id: prod_id,
+                    product_name: acc.name,
+                    unit: acc.unit,
+                    quantity_sold_millie: acc.quantity_sold_millie,
+                    total_selling_cents: acc.total_selling_cents,
+                    unit_selling_price_cents,
+                    total_cost_cents: if reliable {
+                        Some(acc.total_cost_cents)
+                    } else {
+                        None
+                    },
+                    has_reliable_cost: reliable,
+                    margin_percentage,
+                }
             })
             .collect();
 
@@ -8732,7 +9337,19 @@ pub fn get_daily_report_inner(
         });
         top_products_vec.truncate(5);
 
-        // 4. Markup % = (Selling Value - Cost Value) / Cost Value * 100
+        // 6. Overall Gross Margin % = (Revenue - Cost) / Revenue * 100 (distinct from legacy Markup %)
+        let has_reliable_cost =
+            any_item_processed && all_items_have_reliable_cost && total_selling_cents > 0;
+        let gross_margin_percentage = if has_reliable_cost {
+            Some(
+                ((total_selling_cents - total_cost_cents) as f64 / total_selling_cents as f64)
+                    * 100.0,
+            )
+        } else {
+            None
+        };
+
+        // Keep legacy Markup % = (Selling Value - Cost Value) / Cost Value * 100
         let markup_percentage = if total_cost_cents > 0 {
             ((total_selling_cents - total_cost_cents) as f64 / total_cost_cents as f64) * 100.0
         } else {
@@ -8749,6 +9366,21 @@ pub fn get_daily_report_inner(
             credit_transaction_count,
             top_sold_products: top_products_vec,
             credit_transactions,
+            completed_sales_count,
+            total_items_sold_millie,
+            average_transaction_value_cents,
+            gross_margin_percentage,
+            has_reliable_cost,
+            cash_received_cents,
+            upi_received_cents,
+            bank_card_received_cents,
+            other_payments_cents,
+            total_collected_cents,
+            credit_settlements_collected_cents,
+            customer_returns_count,
+            customer_returns_cents,
+            customer_refunds_cents,
+            net_sales_cents,
         })
     })
     .map_err(|e| e.to_string())
@@ -8759,6 +9391,7 @@ pub fn get_daily_report(
     db: tauri::State<DatabaseManager>,
     session: tauri::State<AuthSession>,
     target_date: String,
+    tz_offset_minutes: Option<i32>,
 ) -> Result<DailyReportDto, String> {
-    get_daily_report_inner(&db, &session, target_date)
+    get_daily_report_with_tz_inner(&db, &session, target_date, Some(tz_offset_minutes.unwrap_or(330)))
 }

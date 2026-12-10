@@ -4,7 +4,8 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::io::Read;
+use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::auth::{AuthenticatedIdentity, AuthorizationService, PermissionKey};
@@ -234,6 +235,7 @@ impl BackupService {
     }
 
     /// Creates a complete, consistent backup package with SHA-256 integrity and table counts.
+    /// Requires explicit authorization for `PermissionKey::BackupRestore` for any user-initiated backup.
     pub fn create_backup(
         db: &DatabaseManager,
         identity: &AuthenticatedIdentity,
@@ -241,13 +243,26 @@ impl BackupService {
         note: Option<&str>,
         target_dir: Option<&Path>,
     ) -> Result<BackupMetadata, BusinessError> {
-        // Backend authorization check
-        if backup_type == "MANUAL" {
-            db.with_connection(|conn| {
-                AuthorizationService::authorize(conn, identity, PermissionKey::BackupRestore.as_str())
-                    .map_err(|e| BusinessError::AdminAuthorizationRequired(format!("Backup creation denied: {}", e)))
-            })?;
-        }
+        db.with_connection(|conn| {
+            AuthorizationService::authorize(conn, identity, PermissionKey::BackupRestore.as_str())
+                .map_err(|e| {
+                    BusinessError::AdminAuthorizationRequired(format!(
+                        "Backup creation denied: {}",
+                        e
+                    ))
+                })
+        })?;
+
+        Self::create_backup_internal(db, Some(identity.user_id()), backup_type, note, target_dir)
+    }
+
+    fn create_backup_internal(
+        db: &DatabaseManager,
+        actor_user_id: Option<&str>,
+        backup_type: &str,
+        note: Option<&str>,
+        target_dir: Option<&Path>,
+    ) -> Result<BackupMetadata, BusinessError> {
 
         let out_dir = match target_dir {
             Some(p) => p.to_path_buf(),
@@ -358,11 +373,13 @@ impl BackupService {
                 })
                 .to_string();
 
-                conn.execute(
-                    "INSERT INTO audit_logs (id, user_id, action, entity_type, entity_id, details, created_at)
-                     VALUES (?1, ?2, 'BACKUP_MANUAL_CREATE', 'BACKUP', ?3, ?4, ?5)",
-                    rusqlite::params![audit_id, identity.user_id(), file_name, details, now],
-                )?;
+                if let Some(uid) = actor_user_id {
+                    conn.execute(
+                        "INSERT INTO audit_logs (id, user_id, action, entity_type, entity_id, details, created_at)
+                         VALUES (?1, ?2, 'BACKUP_MANUAL_CREATE', 'BACKUP', ?3, ?4, ?5)",
+                        rusqlite::params![audit_id, uid, file_name, details, now],
+                    )?;
+                }
             } else {
                 conn.execute(
                     "INSERT INTO system_metadata (key, value, updated_at) VALUES ('backup_last_auto_run_at', ?1, ?2)
@@ -390,42 +407,195 @@ impl BackupService {
         })
     }
 
-    /// Validates a backup package completely in an isolated sandbox.
-    pub fn validate_backup_file(path: &Path) -> Result<BackupValidationReport, BusinessError> {
-        let mut errors = Vec::new();
-
-        if !path.exists() {
-            return Ok(BackupValidationReport {
-                is_valid: false,
-                manifest: None,
-                integrity_check_passed: false,
-                foreign_key_check_passed: false,
-                schema_tables_passed: false,
-                business_invariants_passed: false,
-                tables_found: vec![],
-                compatibility_status: "CORRUPTED".to_string(),
-                errors: vec![format!("File does not exist: {:?}", path)],
-            });
+    /// Strictly resolves a backup basename inside `backup_dir` against path traversal,
+    /// absolute/drive/UNC paths, nested separators, symlinks, and directory escapes.
+    pub fn resolve_backup_path(backup_dir: &Path, file_name: &str) -> Result<PathBuf, BusinessError> {
+        if file_name.is_empty() || file_name != file_name.trim() {
+            return Err(BusinessError::DatabaseError(
+                "Invalid backup file name".to_string(),
+            ));
         }
 
-        let content = fs::read_to_string(path).map_err(|e| {
-            BusinessError::DatabaseError(format!("Failed to read backup file: {}", e))
+        if file_name.contains('\0')
+            || file_name.contains('/')
+            || file_name.contains('\\')
+            || file_name.contains(':')
+            || file_name == "."
+            || file_name == ".."
+            || file_name.contains("..")
+        {
+            return Err(BusinessError::DatabaseError(
+                "Invalid backup file name: path traversal or directory separators are not allowed".to_string(),
+            ));
+        }
+
+        let rel_path = Path::new(file_name);
+        let mut components = rel_path.components();
+        match (components.next(), components.next()) {
+            (Some(Component::Normal(_)), None) => {}
+            _ => {
+                return Err(BusinessError::DatabaseError(
+                    "Invalid backup file name: single filename required".to_string(),
+                ));
+            }
+        }
+
+        let dir_meta = fs::symlink_metadata(backup_dir).map_err(|_| {
+            BusinessError::DatabaseError("Backup directory unavailable".to_string())
+        })?;
+        if dir_meta.file_type().is_symlink() || !dir_meta.is_dir() {
+            return Err(BusinessError::DatabaseError(
+                "Invalid backup directory reference".to_string(),
+            ));
+        }
+
+        let canon_dir = fs::canonicalize(backup_dir).map_err(|_| {
+            BusinessError::DatabaseError("Backup directory unavailable".to_string())
         })?;
 
-        let package: BackupPackage = match serde_json::from_str(&content) {
+        let candidate = backup_dir.join(file_name);
+        let target_meta = fs::symlink_metadata(&candidate).map_err(|e| {
+            if e.kind() == std::io::ErrorKind::NotFound {
+                BusinessError::DatabaseError("Selected backup file does not exist.".to_string())
+            } else {
+                BusinessError::DatabaseError("Unable to access selected backup file.".to_string())
+            }
+        })?;
+
+        if target_meta.file_type().is_symlink() {
+            return Err(BusinessError::DatabaseError(
+                "Invalid backup file reference: symlinks are not permitted.".to_string(),
+            ));
+        }
+        if !target_meta.is_file() {
+            return Err(BusinessError::DatabaseError(
+                "Invalid backup target: expected a regular file.".to_string(),
+            ));
+        }
+
+        let canon_target = fs::canonicalize(&candidate).map_err(|_| {
+            BusinessError::DatabaseError("Unable to resolve selected backup file.".to_string())
+        })?;
+
+        if !canon_target.starts_with(&canon_dir)
+            || canon_target.parent() != Some(canon_dir.as_path())
+        {
+            return Err(BusinessError::DatabaseError(
+                "Invalid backup file path: target must reside inside the backup directory.".to_string(),
+            ));
+        }
+
+        let final_meta = fs::symlink_metadata(&canon_target).map_err(|_| {
+            BusinessError::DatabaseError("Unable to verify selected backup file.".to_string())
+        })?;
+        if final_meta.file_type().is_symlink() || !final_meta.is_file() {
+            return Err(BusinessError::DatabaseError(
+                "Invalid backup file reference.".to_string(),
+            ));
+        }
+
+        Ok(canon_target)
+    }
+
+    /// Validates a backup package completely in an isolated sandbox.
+    fn metadata_is_disallowed_backup_target(meta: &fs::Metadata) -> Result<(), BusinessError> {
+        #[cfg(windows)]
+        let is_reparse_point = {
+            use std::os::windows::fs::MetadataExt;
+            const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+            (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0
+        };
+        #[cfg(not(windows))]
+        let is_reparse_point = false;
+
+        if meta.file_type().is_symlink() || is_reparse_point {
+            return Err(BusinessError::DatabaseError(
+                "Invalid backup file reference: symlinks are not permitted.".to_string(),
+            ));
+        }
+        if !meta.is_file() {
+            return Err(BusinessError::DatabaseError(
+                "Invalid backup target: expected a regular file.".to_string(),
+            ));
+        }
+        Ok(())
+    }
+
+    #[cfg(windows)]
+    fn open_backup_file_no_follow(path: &Path) -> std::io::Result<fs::File> {
+        use std::os::windows::fs::OpenOptionsExt;
+        // FILE_FLAG_OPEN_REPARSE_POINT opens the reparse point itself so symlinks/junctions are never traversed.
+        const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+        fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+            .open(path)
+    }
+
+    #[cfg(not(windows))]
+    fn open_backup_file_no_follow(path: &Path) -> std::io::Result<fs::File> {
+        fs::OpenOptions::new().read(true).open(path)
+    }
+
+    /// Reads a backup file exactly once through a single verified file handle, rejecting symlinks and non-regular files.
+    fn open_and_read_backup_once(path: &Path) -> Result<Option<String>, BusinessError> {
+        match fs::symlink_metadata(path) {
+            Ok(meta) => Self::metadata_is_disallowed_backup_target(&meta)?,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(_) => {
+                return Err(BusinessError::DatabaseError(
+                    "Unable to access backup file.".to_string(),
+                ));
+            }
+        }
+
+        let mut file = match Self::open_backup_file_no_follow(path) {
+            Ok(f) => f,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(_) => {
+                return Err(BusinessError::DatabaseError(
+                    "Unable to access backup file.".to_string(),
+                ));
+            }
+        };
+
+        // Re-check metadata on the opened handle before reading so swapped targets or reparse points cannot be traversed.
+        let handle_meta = file.metadata().map_err(|_| {
+            BusinessError::DatabaseError("Unable to inspect backup file.".to_string())
+        })?;
+        Self::metadata_is_disallowed_backup_target(&handle_meta)?;
+
+        let mut content = String::new();
+        file.read_to_string(&mut content).map_err(|_| {
+            BusinessError::DatabaseError("Failed to read backup file.".to_string())
+        })?;
+
+        Ok(Some(content))
+    }
+
+    /// Validates in-memory backup JSON/checksum/sandbox pragmas and returns the verified SQLite bytes when valid.
+    fn validate_and_extract_backup_content(
+        content: &str,
+    ) -> (BackupValidationReport, Option<Vec<u8>>) {
+        let mut errors = Vec::new();
+
+        let package: BackupPackage = match serde_json::from_str(content) {
             Ok(pkg) => pkg,
             Err(e) => {
-                return Ok(BackupValidationReport {
-                    is_valid: false,
-                    manifest: None,
-                    integrity_check_passed: false,
-                    foreign_key_check_passed: false,
-                    schema_tables_passed: false,
-                    business_invariants_passed: false,
-                    tables_found: vec![],
-                    compatibility_status: "CORRUPTED".to_string(),
-                    errors: vec![format!("Invalid JSON package structure: {}", e)],
-                });
+                return (
+                    BackupValidationReport {
+                        is_valid: false,
+                        manifest: None,
+                        integrity_check_passed: false,
+                        foreign_key_check_passed: false,
+                        schema_tables_passed: false,
+                        business_invariants_passed: false,
+                        tables_found: vec![],
+                        compatibility_status: "CORRUPTED".to_string(),
+                        errors: vec![format!("Invalid JSON package structure: {}", e)],
+                    },
+                    None,
+                );
             }
         };
 
@@ -435,25 +605,8 @@ impl BackupService {
                 "Incompatible backup format version {}. Current supported version is {}.",
                 package.manifest.backup_format_version, CURRENT_BACKUP_FORMAT_VERSION
             ));
-            return Ok(BackupValidationReport {
-                is_valid: false,
-                manifest: Some(package.manifest),
-                integrity_check_passed: false,
-                foreign_key_check_passed: false,
-                schema_tables_passed: false,
-                business_invariants_passed: false,
-                tables_found: vec![],
-                compatibility_status: "INCOMPATIBLE".to_string(),
-                errors,
-            });
-        }
-
-        // Decode Base64
-        let raw_bytes = match base64::engine::general_purpose::STANDARD.decode(&package.sqlite_snapshot_base64) {
-            Ok(b) => b,
-            Err(e) => {
-                errors.push(format!("Corrupted base64 payload: {}", e));
-                return Ok(BackupValidationReport {
+            return (
+                BackupValidationReport {
                     is_valid: false,
                     manifest: Some(package.manifest),
                     integrity_check_passed: false,
@@ -461,9 +614,32 @@ impl BackupService {
                     schema_tables_passed: false,
                     business_invariants_passed: false,
                     tables_found: vec![],
-                    compatibility_status: "CORRUPTED".to_string(),
+                    compatibility_status: "INCOMPATIBLE".to_string(),
                     errors,
-                });
+                },
+                None,
+            );
+        }
+
+        // Decode Base64
+        let raw_bytes = match base64::engine::general_purpose::STANDARD.decode(&package.sqlite_snapshot_base64) {
+            Ok(b) => b,
+            Err(e) => {
+                errors.push(format!("Corrupted base64 payload: {}", e));
+                return (
+                    BackupValidationReport {
+                        is_valid: false,
+                        manifest: Some(package.manifest),
+                        integrity_check_passed: false,
+                        foreign_key_check_passed: false,
+                        schema_tables_passed: false,
+                        business_invariants_passed: false,
+                        tables_found: vec![],
+                        compatibility_status: "CORRUPTED".to_string(),
+                        errors,
+                    },
+                    None,
+                );
             }
         };
 
@@ -477,44 +653,8 @@ impl BackupService {
                 "SHA-256 checksum mismatch! Expected: {}, Computed: {}",
                 package.manifest.checksum_sha256, computed_checksum
             ));
-            return Ok(BackupValidationReport {
-                is_valid: false,
-                manifest: Some(package.manifest),
-                integrity_check_passed: false,
-                foreign_key_check_passed: false,
-                schema_tables_passed: false,
-                business_invariants_passed: false,
-                tables_found: vec![],
-                compatibility_status: "CORRUPTED".to_string(),
-                errors,
-            });
-        }
-
-        // Write to isolated temporary database file for pragma checks
-        let temp_dir = std::env::temp_dir();
-        let temp_check_path = temp_dir.join(format!("val_sandbox_{}.db", next_audit_token()));
-        if let Err(e) = fs::write(&temp_check_path, &raw_bytes) {
-            errors.push(format!("Failed to write sandbox database: {}", e));
-            return Ok(BackupValidationReport {
-                is_valid: false,
-                manifest: Some(package.manifest),
-                integrity_check_passed: false,
-                foreign_key_check_passed: false,
-                schema_tables_passed: false,
-                business_invariants_passed: false,
-                tables_found: vec![],
-                compatibility_status: "CORRUPTED".to_string(),
-                errors,
-            });
-        }
-
-        let isolated_conn = Connection::open(&temp_check_path);
-        let isolated_conn = match isolated_conn {
-            Ok(c) => c,
-            Err(e) => {
-                let _ = fs::remove_file(&temp_check_path);
-                errors.push(format!("SQLite failed to open candidate database: {}", e));
-                return Ok(BackupValidationReport {
+            return (
+                BackupValidationReport {
                     is_valid: false,
                     manifest: Some(package.manifest),
                     integrity_check_passed: false,
@@ -524,7 +664,52 @@ impl BackupService {
                     tables_found: vec![],
                     compatibility_status: "CORRUPTED".to_string(),
                     errors,
-                });
+                },
+                None,
+            );
+        }
+
+        // Write to isolated temporary database file for pragma checks
+        let temp_dir = std::env::temp_dir();
+        let temp_check_path = temp_dir.join(format!("val_sandbox_{}.db", next_audit_token()));
+        if let Err(e) = fs::write(&temp_check_path, &raw_bytes) {
+            errors.push(format!("Failed to write sandbox database: {}", e));
+            return (
+                BackupValidationReport {
+                    is_valid: false,
+                    manifest: Some(package.manifest),
+                    integrity_check_passed: false,
+                    foreign_key_check_passed: false,
+                    schema_tables_passed: false,
+                    business_invariants_passed: false,
+                    tables_found: vec![],
+                    compatibility_status: "CORRUPTED".to_string(),
+                    errors,
+                },
+                None,
+            );
+        }
+
+        let isolated_conn = Connection::open(&temp_check_path);
+        let isolated_conn = match isolated_conn {
+            Ok(c) => c,
+            Err(e) => {
+                let _ = fs::remove_file(&temp_check_path);
+                errors.push(format!("SQLite failed to open candidate database: {}", e));
+                return (
+                    BackupValidationReport {
+                        is_valid: false,
+                        manifest: Some(package.manifest),
+                        integrity_check_passed: false,
+                        foreign_key_check_passed: false,
+                        schema_tables_passed: false,
+                        business_invariants_passed: false,
+                        tables_found: vec![],
+                        compatibility_status: "CORRUPTED".to_string(),
+                        errors,
+                    },
+                    None,
+                );
             }
         };
 
@@ -575,7 +760,7 @@ impl BackupService {
             "CORRUPTED".to_string()
         };
 
-        Ok(BackupValidationReport {
+        let report = BackupValidationReport {
             is_valid,
             manifest: Some(package.manifest),
             integrity_check_passed: integrity_passed,
@@ -585,7 +770,29 @@ impl BackupService {
             tables_found,
             compatibility_status: status,
             errors,
-        })
+        };
+
+        let verified_bytes = if is_valid { Some(raw_bytes) } else { None };
+        (report, verified_bytes)
+    }
+
+    pub fn validate_backup_file(path: &Path) -> Result<BackupValidationReport, BusinessError> {
+        let Some(content) = Self::open_and_read_backup_once(path)? else {
+            return Ok(BackupValidationReport {
+                is_valid: false,
+                manifest: None,
+                integrity_check_passed: false,
+                foreign_key_check_passed: false,
+                schema_tables_passed: false,
+                business_invariants_passed: false,
+                tables_found: vec![],
+                compatibility_status: "CORRUPTED".to_string(),
+                errors: vec!["Backup file does not exist.".to_string()],
+            });
+        };
+
+        let (report, _) = Self::validate_and_extract_backup_content(&content);
+        Ok(report)
     }
 
     /// Restores a backup file into the active database with durable rollback protection.
@@ -594,12 +801,31 @@ impl BackupService {
         identity: &AuthenticatedIdentity,
         file_path: &Path,
     ) -> Result<RestoreReport, BusinessError> {
+        Self::restore_backup_file_with_post_validation_hook(db, identity, file_path, || {})
+    }
+
+    /// Single-read restore pipeline with an optional hook after validation for TOCTOU regression testing.
+    #[doc(hidden)]
+    pub fn restore_backup_file_with_post_validation_hook<F>(
+        db: &DatabaseManager,
+        identity: &AuthenticatedIdentity,
+        file_path: &Path,
+        after_validation_hook: F,
+    ) -> Result<RestoreReport, BusinessError>
+    where
+        F: FnOnce(),
+    {
         // Backend authorization enforcement: RESTORE IS STRICTLY ADMIN-ONLY
         if !identity.is_admin() {
             return Err(BusinessError::AdminAuthorizationRequired(
                 "Restore operation requires Admin privileges".to_string(),
             ));
         }
+
+        // Open and read the backup file exactly once from a verified regular-file handle.
+        let content = Self::open_and_read_backup_once(file_path)?.ok_or_else(|| {
+            BusinessError::DatabaseError("Selected backup file does not exist.".to_string())
+        })?;
 
         let file_name = file_path
             .file_name()
@@ -627,8 +853,8 @@ impl BackupService {
             Ok(())
         });
 
-        // 2. Pre-validate candidate completely in sandbox
-        let validation = Self::validate_backup_file(file_path)?;
+        // 2. Pre-validate candidate in sandbox and retain the exact validated snapshot bytes
+        let (validation, validated_raw_bytes) = Self::validate_and_extract_backup_content(&content);
         if !validation.is_valid {
             let err_msg = validation.errors.join("; ");
             let _ = db.with_connection(|conn| {
@@ -652,17 +878,19 @@ impl BackupService {
             )));
         }
 
-        // 3. Extract candidate snapshot bytes to temporary file for the database manager switch
-        let content = fs::read_to_string(file_path).map_err(|e| {
-            BusinessError::DatabaseError(format!("Failed to read backup package: {}", e))
+        let raw_bytes = validated_raw_bytes.ok_or_else(|| {
+            BusinessError::DatabaseError("Validated backup bytes were unavailable.".to_string())
         })?;
-        let package: BackupPackage = serde_json::from_str(&content).map_err(|e| {
-            BusinessError::DatabaseError(format!("Package JSON parse failed: {}", e))
-        })?;
-        let raw_bytes = base64::engine::general_purpose::STANDARD
-            .decode(&package.sqlite_snapshot_base64)
-            .map_err(|e| BusinessError::DatabaseError(format!("Base64 decode failed: {}", e)))?;
+        let manifest_checksum = validation
+            .manifest
+            .as_ref()
+            .map(|m| m.checksum_sha256.clone())
+            .unwrap_or_default();
 
+        // Test seam: any post-validation file replacement on disk cannot swap the restored bytes below.
+        after_validation_hook();
+
+        // 3. Write the exact validated snapshot bytes to an isolated candidate file for database switch
         let temp_dir = std::env::temp_dir();
         let candidate_path = temp_dir.join(format!("candidate_restore_{}.db", token));
         fs::write(&candidate_path, &raw_bytes).map_err(|e| {
@@ -723,7 +951,7 @@ impl BackupService {
             let success_details = serde_json::json!({
                 "fileName": file_name,
                 "totalRecords": total,
-                "manifestChecksum": package.manifest.checksum_sha256,
+                "manifestChecksum": manifest_checksum,
             })
             .to_string();
 
@@ -834,10 +1062,40 @@ impl BackupService {
         Ok(list)
     }
 
-    /// Triggers automatic backup if eligible (auto-backup enabled AND internet available).
+    /// Triggers automatic backup on behalf of an authorized user session if eligible
+    /// (`auto_backup_enabled` AND internet available).
     pub fn trigger_auto_backup(
         db: &DatabaseManager,
         identity: &AuthenticatedIdentity,
+        internet_available: bool,
+        target_dir: Option<&Path>,
+    ) -> Result<Option<BackupMetadata>, BusinessError> {
+        db.with_connection(|conn| {
+            AuthorizationService::authorize(conn, identity, PermissionKey::BackupRestore.as_str())
+                .map_err(|e| {
+                    BusinessError::AdminAuthorizationRequired(format!(
+                        "Automatic backup trigger denied: {}",
+                        e
+                    ))
+                })
+        })?;
+
+        Self::run_auto_backup_inner(db, Some(identity.user_id()), internet_available, target_dir)
+    }
+
+    /// Explicit trusted internal scheduler entrypoint for automatic scheduled backups.
+    /// Not exposed as an IPC command; runs without requiring or spoofing an employee session.
+    pub fn run_scheduled_auto_backup(
+        db: &DatabaseManager,
+        internet_available: bool,
+        target_dir: Option<&Path>,
+    ) -> Result<Option<BackupMetadata>, BusinessError> {
+        Self::run_auto_backup_inner(db, None, internet_available, target_dir)
+    }
+
+    fn run_auto_backup_inner(
+        db: &DatabaseManager,
+        actor_user_id: Option<&str>,
         internet_available: bool,
         target_dir: Option<&Path>,
     ) -> Result<Option<BackupMetadata>, BusinessError> {
@@ -857,7 +1115,7 @@ impl BackupService {
         }
 
         // Create automatic backup
-        let meta = Self::create_backup(db, identity, "AUTO", None, Some(&backup_dir))?;
+        let meta = Self::create_backup_internal(db, actor_user_id, "AUTO", None, Some(&backup_dir))?;
 
         // Apply 7-backup retention limit
         let _ = Self::apply_auto_retention(&backup_dir, AUTO_BACKUP_RETENTION_LIMIT);
