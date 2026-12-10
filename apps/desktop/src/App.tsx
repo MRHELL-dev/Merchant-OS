@@ -1,10 +1,55 @@
-import { useEffect, useState, useCallback, useMemo } from "react";
+import { useEffect, useState, useCallback, useMemo, useRef } from "react";
 import { invoke } from "@tauri-apps/api/core";
-import AiAssistantWorkspace from "./AiAssistantWorkspace";
+import AiAssistantWorkspace from "./workspaces/AiAssistantWorkspace";
+import ControlCenterWorkspace from "./workspaces/ControlCenterWorkspace";
+import SyncDashboard from "./workspaces/SyncDashboard";
+import { WhatsAppOrderingModal } from "./components/WhatsAppOrderingModal";
+import { NotificationCenterModal } from "./components/NotificationCenterModal";
+import { StockAdjustmentsAuditLog } from "./components/StockAdjustmentsAuditLog";
+import { ErrorBoundary } from "./components/ErrorBoundary";
+import { addProductToPosCart, filterProductsForPosLocal } from "./utils/pos-search";
+import { addProductToPurchaseCart } from "./utils/purchase-search";
+import {
+  formatCatalogStockValue,
+  formatPosCardStockLabel,
+  formatPosSellingPriceLabel,
+  formatProductOptionSuffix,
+  formatProductUnitCell,
+  formatStockAdjustmentOptionLabel,
+  formatStockBadgeInStock,
+  formatStockDeltaWithUnit,
+  formatStockWithUnit,
+  formatUnitPriceLabel,
+  formatUrgentStockValue,
+  getPosCartUnitSuffix,
+  shouldAppendUnitToStock,
+} from "./utils/stock-display";
+import {
+  formatCurrencyInr,
+  formatLineTotalInr,
+  formatRupeesInr,
+  formatSignedCurrencyInr,
+} from "./utils/currency-display";
+import { formatDatabaseStatusDisplay } from "./utils/header-status";
+import { formatDashboardSubRupeeAmount } from "./utils/dashboard-display";
+import { formatCountLabel } from "./utils/text-display";
+import {
+  compareHistoryTimestampsDesc,
+  formatDeviceDate,
+  formatHistoryDate,
+  formatHistoryDateTime,
+  formatHistoryTime,
+  formatSubscriptionTimestamp,
+  matchesHistoryDateFilter,
+  parseTransactionTimestamp,
+  resolveHistoryTimestamp,
+  shiftLocalDateKey,
+  toLocalDateKey,
+} from "./utils/timestamps";
+import { backupService, catalogService, salesService, purchasesService, stockCorrectionsService, ordersService, creditsService, supplierPaymentsService, expensesService, returnsService, unifiedHistoryService, authService, staffService, businessProfileService, dashboardService, systemService, reportsService, devicePairingService, subscriptionService, licenseService, notificationService } from "./services";
 import {
   SystemStatus,
   SYSTEM_DEFAULTS,
-  AuthStateDto,
   AuthenticatedIdentity,
   CreateInitialAdminInput,
   LoginInput,
@@ -12,7 +57,6 @@ import {
   SaveBusinessProfileInput,
   SupplierSummary,
   ProductForPurchase,
-  PurchaseFormData,
   CreateSupplierForPurchaseInput,
   PreparePurchaseIpcInput,
   PreparedPurchaseQuote,
@@ -20,59 +64,40 @@ import {
   PaymentMethod,
   CustomerSummary,
   ProductForSale,
-  SalesFormData,
   CreateCustomerForSaleInput,
   PrepareSaleIpcInput,
   PreparedSaleQuote,
   SaleReceipt,
   CustomerCreditItem,
-  CustomerCreditsSummary,
   CustomerLedgerItem,
-  CustomerLedgerHistory,
-  PrepareCustomerPaymentIpcInput,
   PreparedCustomerPaymentQuote,
-  ConfirmCustomerPaymentIpcInput,
   CustomerPaymentReceipt,
   CustomerOrderItemInput,
-  CreateCustomerOrderIpcInput,
-  UpdateCustomerOrderIpcInput,
   CustomerOrderItemDetail,
   CustomerOrderDetail,
   CustomerOrderSummaryItem,
   CustomerOrdersFormData,
-  PrepareOrderConversionIpcInput,
   PreparedOrderConversionQuote,
-  ConfirmOrderConversionIpcInput,
   ReturnType,
   PrepareCustomerReturnIpcInput,
   PreparedCustomerReturnQuote,
-  ConfirmCustomerReturnIpcInput,
   CustomerReturnReceipt,
   PrepareSupplierReturnIpcInput,
   PreparedSupplierReturnQuote,
-  ConfirmSupplierReturnIpcInput,
   SupplierReturnReceipt,
   ReturnSummaryItem,
   ReturnDetail,
   ReturnsFormData,
   ProductForCorrection,
-  StockCorrectionsFormData,
   PrepareStockCorrectionIpcInput,
   PreparedStockCorrectionQuote,
   ConfirmStockCorrectionIpcInput,
   StockCorrectionReceipt,
   StockCorrectionHistoryItem,
-  StockCorrectionsSummary,
   CorrectionReason,
   BackupMetadata,
   BackupSettings,
-  BackupStatusDto,
   BackupValidationResult,
-  RestoreBackupResult,
-  ToggleAutoBackupInput,
-  CreateManualBackupInput,
-  ValidateBackupInput,
-  RestoreBackupInput,
   DashboardSummaryDto,
   ProductCatalogItemDto,
   CreateProductDraftInput,
@@ -84,23 +109,25 @@ import {
   SupplierItem,
   SuppliersSummary,
   SupplierLedgerItem,
-  SupplierLedgerHistory,
-  PrepareSupplierPaymentIpcInput,
   PreparedSupplierPaymentQuote,
-  ConfirmSupplierPaymentIpcInput,
   SupplierPaymentReceipt,
   ExpenseCategory,
   ExpenseItem,
   ExpensesSummary,
-  PrepareExpenseIpcInput,
   PreparedExpenseQuote,
-  ConfirmExpenseIpcInput,
   ExpenseReceipt,
   UnifiedTransactionItem,
   UnifiedHistorySummary,
   SaleDetail,
   PurchaseDetail,
   DailyReportDto,
+  DeviceWithEntitlementDto,
+  PairingRequestCreatedDto,
+  DeviceType,
+  SubscriptionOverviewDto,
+  SubscriptionPlanDto,
+  LicenseOverviewDto,
+  OrderNotificationItem,
 } from "@merchant-os/shared";
 
 
@@ -143,40 +170,16 @@ interface LocalReturnItem {
 const ACTIVITY_MONTH_NAMES = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
 
 export function formatActivityTimestamp(raw: string | undefined | null, now: Date = new Date()): string {
-  if (!raw || !raw.trim()) return "";
-  const trimmed = raw.trim();
-
-  // 1. Resolve to Date object
-  let d = new Date(trimmed);
-
-  // 2. Defensive fallback for Windows SystemTime debug format
-  if (isNaN(d.getTime()) && trimmed.includes("intervals:")) {
-    const match = trimmed.match(/intervals:\s*(\d+)/);
-    if (match && match[1]) {
-      try {
-        const intervals = BigInt(match[1]);
-        if (intervals >= 116444736000000000n) {
-          const unixMillis = Number((intervals - 116444736000000000n) / 10000n);
-          d = new Date(unixMillis);
-        }
-      } catch {
-        // Ignore BigInt parse errors
-      }
-    }
-  } else if (isNaN(d.getTime()) && trimmed.includes("tv_sec:")) {
-    // 3. Defensive fallback for POSIX SystemTime debug format
-    const secMatch = trimmed.match(/tv_sec:\s*(\d+)/);
-    const nsecMatch = trimmed.match(/tv_nsec:\s*(\d+)/);
-    if (secMatch && secMatch[1]) {
-      const secs = Number(secMatch[1]);
-      const nsecs = nsecMatch && nsecMatch[1] ? Number(nsecMatch[1]) : 0;
-      d = new Date(secs * 1000 + Math.floor(nsecs / 1e6));
-    }
-  }
-
-  if (isNaN(d.getTime())) {
+  const parsed = parseTransactionTimestamp(raw);
+  if (!parsed) {
     return "";
   }
+  if (parsed.kind === "date-only") {
+    const day = parsed.date.getDate();
+    const month = ACTIVITY_MONTH_NAMES[parsed.date.getMonth()];
+    return `${day} ${month}`;
+  }
+  const d = parsed.date;
 
   // Format 12-hour time: "09:05 AM", "11:42 PM", "04:30 PM"
   let hours = d.getHours();
@@ -322,6 +325,8 @@ export const CANONICAL_PERMISSIONS: CanonicalPermissionInfo[] = [
 ];
 
 export default function App() {
+  // Surface View: Merchant OS Shop vs Platform Control Center vs Cloud Sync Dashboard
+  const [surfaceView, setSurfaceView] = useState<"shop" | "control_center" | "sync_dashboard">("shop");
 
   // --- Workspace Tab State ---
   const [activeTab, setActiveTab] = useState<
@@ -339,8 +344,36 @@ export default function App() {
     | "backups"
     | "employees"
     | "permissions"
+    | "devices"
+    | "subscription"
     | "ai"
   >("dashboard");
+
+  // --- BUILD 03: DEVICE AUTHORIZATION & ENTITLEMENTS STATE ---
+  const [devicesList, setDevicesList] = useState<DeviceWithEntitlementDto[]>([]);
+  const [loadingDevices, setLoadingDevices] = useState(false);
+  const [devicesError, setDevicesError] = useState<string | null>(null);
+  const [showPairDeviceModal, setShowPairDeviceModal] = useState(false);
+  const [pairDeviceName, setPairDeviceName] = useState("");
+  const [pairDeviceType, setPairDeviceType] = useState<DeviceType>("DESKTOP");
+  const [activePairingResult, setActivePairingResult] = useState<PairingRequestCreatedDto | null>(null);
+  const [isCreatingPairing, setIsCreatingPairing] = useState(false);
+  const [pairingActionMsg, setPairingActionMsg] = useState<string | null>(null);
+  const [approvingPairingId, setApprovingPairingId] = useState<string | null>(null);
+
+  // --- BUILD 04: SUBSCRIPTION & ENTITLEMENTS STATE ---
+  const [subscriptionOverview, setSubscriptionOverview] = useState<SubscriptionOverviewDto | null>(null);
+  const [subscriptionPlansList, setSubscriptionPlansList] = useState<SubscriptionPlanDto[]>([]);
+  const [loadingSubscription, setLoadingSubscription] = useState(false);
+  const [subscriptionError, setSubscriptionError] = useState<string | null>(null);
+
+  // --- BUILD 05: LICENSE KEY & OFFLINE ACTIVATION STATE ---
+  const [licenseOverview, setLicenseOverview] = useState<LicenseOverviewDto | null>(null);
+  const [loadingLicense, setLoadingLicense] = useState(false);
+  const [licenseError, setLicenseError] = useState<string | null>(null);
+  const [showImportLicenseModal, setShowImportLicenseModal] = useState(false);
+  const [licenseInputText, setLicenseInputText] = useState("");
+  const [isImportingLicense, setIsImportingLicense] = useState(false);
 
 
   // --- BUILD 17 (Package A): DASHBOARD STATE ---
@@ -426,7 +459,8 @@ export default function App() {
   const [isTauri, setIsTauri] = useState(true);
 
   // --- BUILD 15: Authentication & Onboarding State ---
-  const [authState, setAuthState] = useState<"INITIALIZING" | "FIRST_RUN_ADMIN_SETUP" | "AUTHENTICATED" | "UNAUTHENTICATED">("INITIALIZING");
+  const [authState, setAuthState] = useState<"INITIALIZING" | "ERROR" | "FIRST_RUN_ADMIN_SETUP" | "AUTHENTICATED" | "UNAUTHENTICATED">("INITIALIZING");
+  const [authInitError, setAuthInitError] = useState<string | null>(null);
   const [currentUser, setCurrentUser] = useState<AuthenticatedIdentity | null>(null);
 
   // First-Run Admin Setup State
@@ -442,10 +476,25 @@ export default function App() {
   const [loggingIn, setLoggingIn] = useState(false);
   const [loginError, setLoginError] = useState<string | null>(null);
 
+  // Mobile OTP Authentication State (Password is default for offline-first terminal startup)
+  const [loginMode, setLoginMode] = useState<"otp" | "password">("password");
+  const [otpStep, setOtpStep] = useState<"mobile" | "code">("mobile");
+  const [mobileInput, setMobileInput] = useState("");
+  const [otpCodeInput, setOtpCodeInput] = useState("");
+  const [otpLoading, setOtpLoading] = useState(false);
+  const [otpError, setOtpError] = useState<string | null>(null);
+  const [otpSuccessMsg, setOtpSuccessMsg] = useState<string | null>(null);
+  const [otpCooldown, setOtpCooldown] = useState(0);
+
   // --- BUILD 16: Business Profile State ---
   const [businessProfile, setBusinessProfile] = useState<BusinessProfileDto | null>(null);
   const [showBusinessOnboarding, setShowBusinessOnboarding] = useState(false);
   const [showEditProfileModal, setShowEditProfileModal] = useState(false);
+
+  // --- TASK 2: Mandatory Subscription Onboarding Gate State ---
+  const [subscriptionGateStatus, setSubscriptionGateStatus] = useState<"CHECKING" | "UNLOCKED" | "SELECTION_REQUIRED" | "EXPIRED" | "ERROR">("CHECKING");
+  const [isActivatingOnboardingSub, setIsActivatingOnboardingSub] = useState(false);
+  const [onboardingSubError, setOnboardingSubError] = useState<string | null>(null);
 
   // Business Profile Form Inputs
   const [bizName, setBizName] = useState("");
@@ -463,6 +512,23 @@ export default function App() {
     }, 4500);
   };
 
+  // --- In-App Order Notifications (TASK 4) ---
+  const [orderNotifications, setOrderNotifications] = useState<OrderNotificationItem[]>([]);
+  const [unreadNotificationsCount, setUnreadNotificationsCount] = useState<number>(0);
+  const [isNotificationCenterOpen, setIsNotificationCenterOpen] = useState<boolean>(false);
+
+  const loadNotifications = useCallback(async () => {
+    try {
+      if (isTauri) {
+        const res = await notificationService.getNotifications(50);
+        setOrderNotifications(res.notifications);
+        setUnreadNotificationsCount(res.unreadCount);
+      }
+    } catch (err) {
+      console.error("[Notifications] Failed to load order notifications:", err);
+    }
+  }, [isTauri]);
+
   // ==============================================================================================
   // BUILD 07: SALES / POS STATE
   // ==============================================================================================
@@ -472,6 +538,10 @@ export default function App() {
 
   // Active POS Cart
   const [posBarcode, setPosBarcode] = useState("");
+  const [posSearchResults, setPosSearchResults] = useState<ProductForSale[]>([]);
+  const [posSearching, setPosSearching] = useState(false);
+  const [posSearchError, setPosSearchError] = useState<string | null>(null);
+  const posSearchSeqRef = useRef(0);
   const [posCart, setPosCart] = useState<LocalSaleItem[]>([]);
   const [posSettlementMode, setPosSettlementMode] = useState<"PAID" | "CREDIT">("PAID");
   const [posPaymentMethod, setPosPaymentMethod] = useState<PaymentMethod>("CASH");
@@ -499,6 +569,10 @@ export default function App() {
   // Active Purchase Form
   const [selectedSupplierId, setSelectedSupplierId] = useState<string>("");
   const [purchaseBarcode, setPurchaseBarcode] = useState("");
+  const [purchaseSearchResults, setPurchaseSearchResults] = useState<ProductForPurchase[]>([]);
+  const [purchaseSearching, setPurchaseSearching] = useState(false);
+  const [purchaseSearchError, setPurchaseSearchError] = useState<string | null>(null);
+  const purchaseSearchSeqRef = useRef(0);
   const [purchaseItems, setPurchaseItems] = useState<LocalPurchaseItem[]>([]);
   const [paidAmountRupees, setPaidAmountRupees] = useState("0");
   const [purchasePaymentMethod, setPurchasePaymentMethod] = useState<PaymentMethod>("CASH");
@@ -615,6 +689,7 @@ export default function App() {
   // Orders Form Data (customers & products for order creation/editing)
   const [ordersFormData, setOrdersFormData] = useState<CustomerOrdersFormData | null>(null);
   const [loadingOrdersFormData, setLoadingOrdersFormData] = useState(false);
+  const [isWhatsAppModalOpen, setIsWhatsAppModalOpen] = useState(false);
 
   // Create / Edit Order Modal
   const [showOrderModal, setShowOrderModal] = useState(false);
@@ -724,7 +799,7 @@ export default function App() {
     try {
       setLoadingDashboard(true);
       setDashboardError(null);
-      const dashData = await invoke<DashboardSummaryDto>("get_dashboard_summary");
+      const dashData = await dashboardService.getDashboardSummary();
       setDashboardSummary(dashData);
     } catch (dashErr: any) {
       const msg = typeof dashErr === "string" ? dashErr : dashErr.message || "Failed to load dashboard summary";
@@ -734,15 +809,9 @@ export default function App() {
     }
   }, []);
 
-  // --- PACKAGE C - FEATURE 3: 11 PM DAILY REPORT STATE & ACTIONS ---
+  // --- PACKAGE C - FEATURE 3: 11 PM DAILY REPORT / DAILY SALES SUMMARY ---
   const [showDailyReportModal, setShowDailyReportModal] = useState(false);
-  const [dailyReportDate, setDailyReportDate] = useState(() => {
-    const now = new Date();
-    const yyyy = now.getFullYear();
-    const mm = String(now.getMonth() + 1).padStart(2, "0");
-    const dd = String(now.getDate()).padStart(2, "0");
-    return `${yyyy}-${mm}-${dd}`;
-  });
+  const [dailyReportDate, setDailyReportDate] = useState(() => toLocalDateKey(new Date()));
   const [dailyReportData, setDailyReportData] = useState<DailyReportDto | null>(null);
   const [loadingDailyReport, setLoadingDailyReport] = useState(false);
   const [dailyReportError, setDailyReportError] = useState<string | null>(null);
@@ -754,7 +823,7 @@ export default function App() {
       setDailyReportError(null);
       try {
         if (isTauri) {
-          const data = await invoke<DailyReportDto>("get_daily_report", { targetDate });
+          const data = await reportsService.getDailyReport(targetDate);
           setDailyReportData(data);
         } else {
           setDailyReportData({
@@ -765,6 +834,21 @@ export default function App() {
             paidAmountCents: 40000,
             creditAmountCents: 14000,
             creditTransactionCount: 1,
+            completedSalesCount: 2,
+            totalItemsSoldMillie: 5000,
+            averageTransactionValueCents: 27000,
+            grossMarginPercentage: 35.19,
+            hasReliableCost: true,
+            cashReceivedCents: 25000,
+            upiReceivedCents: 15000,
+            bankCardReceivedCents: 0,
+            otherPaymentsCents: 0,
+            totalCollectedCents: 40000,
+            creditSettlementsCollectedCents: 0,
+            customerReturnsCount: 0,
+            customerReturnsCents: 0,
+            customerRefundsCents: 0,
+            netSalesCents: 54000,
             topSoldProducts: [
               {
                 productId: "mock_prod_1",
@@ -772,6 +856,10 @@ export default function App() {
                 unit: "kg",
                 quantitySoldMillie: 2000,
                 totalSellingCents: 30000,
+                unitSellingPriceCents: 15000,
+                totalCostCents: 20000,
+                hasReliableCost: true,
+                marginPercentage: 33.33,
               },
               {
                 productId: "mock_prod_2",
@@ -779,6 +867,10 @@ export default function App() {
                 unit: "kg",
                 quantitySoldMillie: 3000,
                 totalSellingCents: 24000,
+                unitSellingPriceCents: 8000,
+                totalCostCents: 15000,
+                hasReliableCost: true,
+                marginPercentage: 37.5,
               },
             ],
             creditTransactions: [
@@ -795,7 +887,7 @@ export default function App() {
           });
         }
       } catch (err: any) {
-        const msg = typeof err === "string" ? err : err?.message || "Failed to load daily report";
+        const msg = typeof err === "string" ? err : err?.message || "Failed to load daily summary";
         setDailyReportError(msg);
       } finally {
         setLoadingDailyReport(false);
@@ -803,6 +895,13 @@ export default function App() {
     },
     [isTauri]
   );
+
+  const navigateDailyReportDate = (nextDate: string) => {
+    setDailyReportDate(nextDate);
+    if (nextDate) {
+      void fetchDailyReport(nextDate);
+    }
+  };
 
   const handleOpenDailyReport = () => {
     setShowDailyReportModal(true);
@@ -815,8 +914,9 @@ export default function App() {
     try {
       setLoadingCatalog(true);
       setCatalogError(null);
-      const prods = await invoke<ProductCatalogItemDto[]>("get_catalog_products");
+      const prods = await catalogService.getCatalogProducts();
       setCatalogProducts(prods);
+      setSelectedProduct((prev) => (prev ? prods.find((p) => p.id === prev.id) ?? prev : null));
     } catch (err: any) {
       const msg = typeof err === "string" ? err : err.message || "Failed to load product catalog";
       setCatalogError(msg);
@@ -878,7 +978,7 @@ export default function App() {
       });
 
       const input: CreateProductsBatchInput = { products: drafts };
-      const created = await invoke<ProductCatalogItemDto[]>("create_product_batch", { input });
+      const created = await catalogService.createProductBatch(input);
       showNotification(`Successfully created ${created.length} product(s)!`, "success");
       setShowAddProductsModal(false);
       setDraftRows([createEmptyDraftRow()]);
@@ -888,8 +988,8 @@ export default function App() {
       // Refresh Sales & Purchases product lookups
       try {
         const [salesData, purchaseData] = await Promise.all([
-          invoke<SalesFormData>("get_sales_form_data"),
-          invoke<PurchaseFormData>("get_purchase_form_data"),
+          salesService.getSalesFormData(),
+          purchasesService.getPurchaseFormData(),
         ]);
         setPosProducts(salesData.products);
         setPurchaseProducts(purchaseData.products);
@@ -951,7 +1051,7 @@ export default function App() {
         minStockLevelMillie: Math.round(minStock * 1000),
       };
 
-      const updated = await invoke<ProductCatalogItemDto>("update_product_catalog", { input });
+      const updated = await catalogService.updateProductCatalog(input);
       showNotification(`Product "${updated.name}" updated successfully!`, "success");
       setSelectedProduct(updated);
       setIsEditingProduct(false);
@@ -961,8 +1061,8 @@ export default function App() {
       // Refresh Sales & Purchases product lookups
       try {
         const [salesData, purchaseData] = await Promise.all([
-          invoke<SalesFormData>("get_sales_form_data"),
-          invoke<PurchaseFormData>("get_purchase_form_data"),
+          salesService.getSalesFormData(),
+          purchasesService.getPurchaseFormData(),
         ]);
         setPosProducts(salesData.products);
         setPurchaseProducts(purchaseData.products);
@@ -977,70 +1077,125 @@ export default function App() {
     }
   };
 
+  const activeConfirmTokensRef = useRef<Set<string>>(new Set());
+
+  const loadPosProducts = useCallback(async () => {
+    setPosLoading(true);
+    try {
+      const salesData = await salesService.getSalesFormData();
+      setPosCustomers(salesData.customers);
+      setPosProducts(salesData.products);
+      const freshById = new Map(salesData.products.map((p) => [p.id, p]));
+      setPosCart((prev) =>
+        prev.length === 0
+          ? prev
+          : prev.map((item) => {
+            const fresh = freshById.get(item.productId);
+            return fresh
+              ? {
+                ...item,
+                productName: fresh.name,
+                unit: fresh.unit,
+                sellingPriceCents: fresh.sellingPriceCents,
+                availableStockMillie: fresh.currentQuantity,
+              }
+              : item;
+          })
+      );
+    } catch {
+      // Caller may lack SALES permission or be in preview mode
+    } finally {
+      setPosLoading(false);
+    }
+  }, []);
+
+  const loadPurchaseProducts = useCallback(async () => {
+    setLoadingPurchases(true);
+    try {
+      const purchaseData = await purchasesService.getPurchaseFormData();
+      setSuppliers(purchaseData.suppliers);
+      setPurchaseProducts(purchaseData.products);
+      setSelectedSupplierId((prev) =>
+        prev && purchaseData.suppliers.some((s) => s.id === prev)
+          ? prev
+          : purchaseData.suppliers[0]?.id ?? ""
+      );
+    } catch {
+      // Caller may lack PURCHASES permission or be in preview mode
+    } finally {
+      setLoadingPurchases(false);
+    }
+  }, []);
+
   // --- Initial Data Loader ---
   const loadInitialData = useCallback(async () => {
     try {
-      const statusRes = await invoke<SystemStatus>("get_system_status");
+      const statusRes = await systemService.getSystemStatus();
       setSystemStatus(statusRes);
       setIsTauri(true);
 
-      // 0. Fetch Dashboard Summary
+      // Refresh each permission-gated workspace independently so partial employee permissions
+      // never abort sibling inventory refreshes or trigger preview mock fallbacks.
       void loadDashboardSummary();
-
-      // 0.1 Fetch Product Catalog
+      void loadNotifications();
       void loadCatalogProducts();
+      void loadPosProducts();
+      void loadPurchaseProducts();
 
-      // 1. Fetch Sales Form Data
-      setPosLoading(true);
-      const salesData = await invoke<SalesFormData>("get_sales_form_data");
-      setPosCustomers(salesData.customers);
-      setPosProducts(salesData.products);
-
-      // 2. Fetch Purchases Form Data
-      setLoadingPurchases(true);
-      const purchaseData = await invoke<PurchaseFormData>("get_purchase_form_data");
-      setSuppliers(purchaseData.suppliers);
-      setPurchaseProducts(purchaseData.products);
-      if (purchaseData.suppliers.length > 0) {
-        setSelectedSupplierId(purchaseData.suppliers[0]!.id);
-      }
-
-      // 3. Fetch Customer Credits Summary
       setLoadingCredits(true);
-      const creditsData = await invoke<CustomerCreditsSummary>("get_customer_credits_summary");
-      setCreditCustomers(creditsData.customers);
-      setTotalOutstandingCents(creditsData.totalOutstandingCents);
+      void creditsService
+        .getCustomerCreditsSummary()
+        .then((creditsData) => {
+          setCreditCustomers(creditsData.customers);
+          setTotalOutstandingCents(creditsData.totalOutstandingCents);
+        })
+        .catch(() => { })
+        .finally(() => setLoadingCredits(false));
 
-      // 4. Fetch Customer Orders Summary
       setOrdersLoading(true);
-      const ordersData = await invoke<CustomerOrderSummaryItem[]>("get_customer_orders_summary", {
-        statusFilter: null,
-      });
-      setOrdersSummary(ordersData);
+      void ordersService
+        .getCustomerOrdersSummary(null)
+        .then((ordersData) => setOrdersSummary(ordersData))
+        .catch(() => { })
+        .finally(() => setOrdersLoading(false));
 
-      // 5. Fetch Returns Summary
       setReturnsLoading(true);
-      const returnsData = await invoke<ReturnSummaryItem[]>("get_returns_summary", {
-        typeFilter: null,
-      });
-      setReturnsSummary(returnsData);
+      void returnsService
+        .getReturnsSummary(null)
+        .then((returnsData) => setReturnsSummary(returnsData))
+        .catch(() => { })
+        .finally(() => setReturnsLoading(false));
 
-      // 6. Fetch Stock Corrections Data (BUILD 11)
       setLoadingCorrections(true);
-      const corrData = await invoke<StockCorrectionsFormData>("get_stock_corrections_form_data");
-      setCorrectionProducts(corrData.products);
-      const corrSummary = await invoke<StockCorrectionsSummary>("get_stock_corrections_summary");
-      setCorrectionHistory(corrSummary.corrections);
+      void Promise.all([
+        stockCorrectionsService.getStockCorrectionsFormData(),
+        stockCorrectionsService.getStockCorrectionsSummary(),
+      ])
+        .then(([corrData, corrSummary]) => {
+          setCorrectionProducts(corrData.products);
+          setCorrectionHistory(corrSummary.corrections);
+        })
+        .catch(() => { })
+        .finally(() => setLoadingCorrections(false));
 
-      // 7. Fetch Offline Sync & Backup Status (BUILD 12)
       setLoadingBackups(true);
-      const backupData = await invoke<BackupStatusDto>("get_backup_status");
-      setBackupSettings(backupData.settings);
-      setBackupsList(backupData.backups);
+      void backupService
+        .getBackupStatus()
+        .then((backupData) => {
+          setBackupSettings(backupData.settings);
+          setBackupsList(backupData.backups);
+        })
+        .catch(() => { })
+        .finally(() => setLoadingBackups(false));
     } catch (err: any) {
+      const hasTauriRuntime = typeof window !== "undefined" && "__TAURI_INTERNALS__" in window;
+      if (hasTauriRuntime) {
+        console.warn("Failed to load initial desktop status:", err);
+        return;
+      }
       console.warn("Operating in web preview mode or IPC unavailable:", err);
       setIsTauri(false);
-      // Fallback mock data for web browser preview
+      // Fallback mock data for web browser preview only
       const mockCustomers: CustomerSummary[] = [
         { id: "cust_1", name: "Ramesh Sharma", phone: "+919811100001", currentBalanceCents: 45000 },
         { id: "cust_2", name: "Sunita Verma", phone: "+919822200002", currentBalanceCents: 0 },
@@ -1102,33 +1257,115 @@ export default function App() {
         manualBackupsCount: 0,
       });
       setBackupsList([]);
-    } finally {
-      setPosLoading(false);
-      setLoadingPurchases(false);
-      setLoadingCredits(false);
-      setOrdersLoading(false);
-      setReturnsLoading(false);
-      setLoadingBackups(false);
     }
-  }, []);
+  }, [loadCatalogProducts, loadDashboardSummary, loadNotifications, loadPosProducts, loadPurchaseProducts]);
+
+  // --- TASK 2: Mandatory Subscription Selection Gate Evaluator ---
+  const evaluateSubscriptionGate = useCallback(async () => {
+    try {
+      setLoadingSubscription(true);
+      setOnboardingSubError(null);
+      const overview = await subscriptionService.getSubscriptionOverview("");
+      setSubscriptionOverview(overview);
+
+      const canAccess = overview.canAccess ?? (overview as any).can_access;
+      const status = overview.effectiveSubscriptionStatus ?? (overview as any).effective_subscription_status;
+
+      if (canAccess) {
+        setSubscriptionGateStatus("UNLOCKED");
+        setActiveTab("dashboard");
+        await loadInitialData();
+      } else {
+        if (status === "EXPIRED") {
+          setSubscriptionGateStatus("EXPIRED");
+        } else {
+          setSubscriptionGateStatus("SELECTION_REQUIRED");
+        }
+        try {
+          const plans = await subscriptionService.listSubscriptionPlans(true);
+          setSubscriptionPlansList(plans || []);
+        } catch (planErr) {
+          console.error("Failed to load subscription plans for onboarding gate:", planErr);
+        }
+      }
+    } catch (err: any) {
+      console.warn("Failed to evaluate subscription gate:", err);
+      const hasTauriRuntime = typeof window !== "undefined" && "__TAURI_INTERNALS__" in window;
+      const rawMsg = typeof err === "string" ? err : err?.message || "";
+      const isNonTauriInvokeError =
+        !hasTauriRuntime &&
+        (!rawMsg || rawMsg.includes("invoke") || err instanceof TypeError);
+      const msg = isNonTauriInvokeError
+        ? "Desktop runtime bridge is unavailable in standalone browser preview. Launch via the Tauri desktop runner to verify local subscription status."
+        : rawMsg || "Failed to verify subscription and local database schema";
+      setOnboardingSubError(msg);
+      if (hasTauriRuntime) {
+        setSubscriptionGateStatus("ERROR");
+      } else {
+        setSubscriptionGateStatus("SELECTION_REQUIRED");
+        try {
+          const plans = await subscriptionService.listSubscriptionPlans(true);
+          setSubscriptionPlansList(plans || []);
+        } catch { }
+      }
+    } finally {
+      setLoadingSubscription(false);
+    }
+  }, [loadInitialData]);
+
+  const handleOnboardingActivatePlan = async (planCode: string) => {
+    try {
+      setIsActivatingOnboardingSub(true);
+      setOnboardingSubError(null);
+      const savedToken = localStorage.getItem("merchant_session_token") || "";
+
+      if (planCode === "TRIAL") {
+        await subscriptionService.startSubscriptionTrial({
+          sessionToken: savedToken,
+          durationDays: 14,
+        });
+        showNotification("14-Day Free Trial activated! Welcome to Merchant OS.", "success");
+      } else if (planCode === "FREE") {
+        await subscriptionService.activateSubscription({
+          sessionToken: savedToken,
+          planCodeOrId: "FREE",
+          durationDays: undefined,
+        });
+        showNotification("Free Sovereign Plan activated! Welcome to Merchant OS.", "success");
+      } else {
+        setOnboardingSubError(`Plan "${planCode}" is a commercial tier. Please activate the 14-day Free Trial for instant access, or import a signed license key.`);
+        return;
+      }
+
+      await evaluateSubscriptionGate();
+    } catch (err: any) {
+      const msg = typeof err === "string" ? err : err.message || "Failed to activate subscription plan";
+      setOnboardingSubError(msg);
+      showNotification(msg, "error");
+    } finally {
+      setIsActivatingOnboardingSub(false);
+    }
+  };
 
   // --- BUILD 15 & 16: Auth & Business Profile Initialization & Lifecycle ---
   const checkAuthAndInit = useCallback(async () => {
     try {
-      const state = await invoke<AuthStateDto>("get_auth_state");
+      setAuthInitError(null);
+      const state = await authService.getAuthState();
       if (state.status === "FIRST_RUN_ADMIN_SETUP") {
         setAuthState("FIRST_RUN_ADMIN_SETUP");
         setCurrentUser(null);
         setBusinessProfile(null);
         setShowBusinessOnboarding(false);
+        setSubscriptionGateStatus("CHECKING");
       } else if (state.status === "AUTHENTICATED") {
         setAuthState("AUTHENTICATED");
         setCurrentUser(state.user);
         try {
-          const perms = await invoke<string[]>("get_current_user_permissions");
+          const perms = await authService.getCurrentUserPermissions();
           setCurrentUserPermissions(perms || []);
           if (state.user?.role === "ADMIN") {
-            const emps = await invoke<EmployeeSummaryDto[]>("get_employees");
+            const emps = await staffService.getEmployees();
             setEmployeesList(emps || []);
             if (emps && emps.length > 0 && emps[0] && !selectedEmployeeId) {
               setSelectedEmployeeId(emps[0].id);
@@ -1140,29 +1377,82 @@ export default function App() {
         if (state.business) {
           setBusinessProfile(state.business);
           setShowBusinessOnboarding(false);
-          setActiveTab("dashboard");
-          await loadInitialData();
+          await evaluateSubscriptionGate();
         } else {
           setBusinessProfile(null);
           setShowBusinessOnboarding(true);
+          setSubscriptionGateStatus("CHECKING");
         }
 
       } else {
-        setAuthState("UNAUTHENTICATED");
-        setCurrentUser(null);
-        setBusinessProfile(state.business ?? null);
-        setShowBusinessOnboarding(false);
+        const savedToken = localStorage.getItem("merchant_session_token");
+        let validatedCtx = null;
+        if (savedToken) {
+          try {
+            const ctx = await authService.validateSession({ sessionToken: savedToken });
+            if (ctx && ctx.status === "ACTIVE") {
+              validatedCtx = ctx;
+            }
+          } catch {
+            localStorage.removeItem("merchant_session_token");
+          }
+        }
+
+        if (validatedCtx) {
+          const userObj: AuthenticatedIdentity = {
+            userId: validatedCtx.userId || validatedCtx.merchantAccountId,
+            username: validatedCtx.userId || "Merchant Owner",
+            role: validatedCtx.role === "EMPLOYEE" ? "EMPLOYEE" : "ADMIN",
+          };
+          setAuthState("AUTHENTICATED");
+          setCurrentUser(userObj);
+          setCurrentUserPermissions(validatedCtx.permissions || []);
+          if (state.business) {
+            setBusinessProfile(state.business);
+            setShowBusinessOnboarding(false);
+            await evaluateSubscriptionGate();
+          } else {
+            setBusinessProfile(null);
+            setShowBusinessOnboarding(true);
+            setSubscriptionGateStatus("CHECKING");
+          }
+        } else {
+          setAuthState("UNAUTHENTICATED");
+          setCurrentUser(null);
+          setBusinessProfile(state.business ?? null);
+          setShowBusinessOnboarding(false);
+          setSubscriptionGateStatus("CHECKING");
+        }
       }
     } catch (err: any) {
+      const hasTauriRuntime = typeof window !== "undefined" && "__TAURI_INTERNALS__" in window;
+      if (hasTauriRuntime) {
+        const msg = typeof err === "string" ? err : err?.message || "Failed to initialize authentication and local database schema";
+        console.error("Auth initialization failed in desktop runtime:", msg);
+        setAuthInitError(msg);
+        setAuthState("ERROR");
+        return;
+      }
       console.warn("Failed to check auth state, defaulting to preview:", err);
       setAuthState("AUTHENTICATED");
-      await loadInitialData();
+      await evaluateSubscriptionGate();
     }
-  }, [loadInitialData]);
+  }, [evaluateSubscriptionGate]);
 
   useEffect(() => {
     void checkAuthAndInit();
   }, [checkAuthAndInit]);
+
+  useEffect(() => {
+    if (currentUser) {
+      void loadNotifications();
+      const interval = setInterval(() => {
+        void loadNotifications();
+      }, 10000);
+      return () => clearInterval(interval);
+    }
+    return undefined;
+  }, [currentUser, loadNotifications]);
 
   const handleCreateInitialAdmin = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -1189,9 +1479,7 @@ export default function App() {
         password: adminPassword,
         confirmPassword: adminConfirmPassword,
       };
-      const user = await invoke<AuthenticatedIdentity>("create_initial_admin", {
-        input: payload,
-      });
+      const user = await authService.createInitialAdmin(payload);
       setCurrentUser(user);
       setAuthState("AUTHENTICATED");
       // Required flow: No Admin -> Admin Setup -> authenticated session -> Business Profile onboarding
@@ -1225,17 +1513,15 @@ export default function App() {
         username: trimmedUser,
         password: loginPassword,
       };
-      const user = await invoke<AuthenticatedIdentity>("login", {
-        input: payload,
-      });
+      const user = await authService.login(payload);
       setCurrentUser(user);
       setAuthState("AUTHENTICATED");
 
       try {
-        const perms = await invoke<string[]>("get_current_user_permissions");
+        const perms = await authService.getCurrentUserPermissions();
         setCurrentUserPermissions(perms || []);
         if (user.role === "ADMIN") {
-          const emps = await invoke<EmployeeSummaryDto[]>("get_employees");
+          const emps = await staffService.getEmployees();
           setEmployeesList(emps || []);
           if (emps && emps.length > 0 && emps[0] && !selectedEmployeeId) {
             setSelectedEmployeeId(emps[0].id);
@@ -1246,17 +1532,17 @@ export default function App() {
       }
 
       // Check if valid business profile exists
-      const profile = await invoke<BusinessProfileDto | null>("get_business_profile");
+      const profile = await businessProfileService.getBusinessProfile();
       if (profile) {
         setBusinessProfile(profile);
         setShowBusinessOnboarding(false);
-        setActiveTab("dashboard");
         showNotification(`Welcome back, ${user.username}!`, "success");
-        await loadInitialData();
+        await evaluateSubscriptionGate();
       } else {
         // Admin exists + no valid business profile -> Business Profile onboarding
         setBusinessProfile(null);
         setShowBusinessOnboarding(true);
+        setSubscriptionGateStatus("CHECKING");
       }
     } catch (err: any) {
       const msg = typeof err === "string" ? err : err.message || "Invalid username or password";
@@ -1268,7 +1554,16 @@ export default function App() {
 
   const handleLogout = async () => {
     try {
-      await invoke("logout");
+      const savedToken = localStorage.getItem("merchant_session_token");
+      if (savedToken) {
+        try {
+          await authService.revokeSession({ sessionId: savedToken });
+        } catch (revokeErr) {
+          console.warn("Failed to revoke session on server:", revokeErr);
+        }
+        localStorage.removeItem("merchant_session_token");
+      }
+      await authService.logout();
     } catch (e) {
       console.warn("Logout error:", e);
     }
@@ -1278,9 +1573,124 @@ export default function App() {
     setSelectedEmployeeId(null);
     setAuthState("UNAUTHENTICATED");
     setLoginPassword("");
+    setOtpStep("mobile");
+    setOtpCodeInput("");
+    setOtpError(null);
+    setOtpSuccessMsg(null);
     setShowBusinessOnboarding(false);
     setShowEditProfileModal(false);
+    setSubscriptionGateStatus("CHECKING");
+    setSubscriptionOverview(null);
+    setOnboardingSubError(null);
     showNotification("Logged out successfully", "info");
+  };
+
+  // OTP Resend Cooldown Timer
+  useEffect(() => {
+    if (otpCooldown <= 0) return;
+    const timer = setInterval(() => {
+      setOtpCooldown((prev) => (prev > 0 ? prev - 1 : 0));
+    }, 1000);
+    return () => clearInterval(timer);
+  }, [otpCooldown]);
+
+  const handleRequestOtp = async (e?: React.FormEvent) => {
+    if (e) e.preventDefault();
+    const cleanMobile = mobileInput.trim();
+    if (!cleanMobile) {
+      setOtpError("Mobile number cannot be empty");
+      return;
+    }
+    setOtpLoading(true);
+    setOtpError(null);
+    setOtpSuccessMsg(null);
+    try {
+      const res = await authService.requestOtp({
+        mobileNumber: cleanMobile,
+        deviceId: "desktop-main",
+      });
+      setOtpStep("code");
+      setOtpCooldown(res.cooldownSeconds || 60);
+      setOtpSuccessMsg(
+        res.testOtp
+          ? `Verification code sent! (Test OTP: ${res.testOtp})`
+          : `Verification code sent to ${res.mobileNumber}`
+      );
+    } catch (err: any) {
+      const msg = typeof err === "string" ? err : err.message || "Failed to send verification code";
+      setOtpError(msg);
+    } finally {
+      setOtpLoading(false);
+    }
+  };
+
+  const handleVerifyOtp = async (e?: React.FormEvent) => {
+    if (e) e.preventDefault();
+    const cleanOtp = otpCodeInput.trim();
+    if (!cleanOtp) {
+      setOtpError("Please enter the 6-digit code");
+      return;
+    }
+    setOtpLoading(true);
+    setOtpError(null);
+    try {
+      let targetDeviceId = "desktop-main";
+      try {
+        const ks = await invoke<{ deviceId?: string; isEnrolled?: boolean }>("keystore_get_status");
+        if (ks && ks.deviceId) {
+          targetDeviceId = ks.deviceId;
+        }
+      } catch {
+        // Fallback to desktop-main which backend keystore resolves
+      }
+
+      const ctx = await authService.verifyOtp({
+        mobileNumber: mobileInput.trim(),
+        otp: cleanOtp,
+        deviceId: targetDeviceId,
+      });
+      if (ctx.sessionToken) {
+        localStorage.setItem("merchant_session_token", ctx.sessionToken);
+      }
+      const userObj: AuthenticatedIdentity = {
+        userId: ctx.userId || ctx.merchantAccountId,
+        username: ctx.userId || mobileInput.trim(),
+        role: ctx.role === "EMPLOYEE" ? "EMPLOYEE" : "ADMIN",
+      };
+      setCurrentUser(userObj);
+      setAuthState("AUTHENTICATED");
+      setCurrentUserPermissions(ctx.permissions || []);
+
+      if (userObj.role === "ADMIN") {
+        try {
+          const emps = await staffService.getEmployees();
+          setEmployeesList(emps || []);
+          if (emps && emps.length > 0 && emps[0] && !selectedEmployeeId) {
+            setSelectedEmployeeId(emps[0].id);
+          }
+        } catch {
+          // ignore
+        }
+      }
+
+      // Check business profile
+      const profile = await businessProfileService.getBusinessProfile();
+      if (profile) {
+        setBusinessProfile(profile);
+        setShowBusinessOnboarding(false);
+        showNotification("Welcome back!", "success");
+        await evaluateSubscriptionGate();
+      } else {
+        setBusinessProfile(null);
+        setShowBusinessOnboarding(true);
+        setSubscriptionGateStatus("CHECKING");
+      }
+    } catch (err: any) {
+      const msg = typeof err === "string" ? err : err.message || "Failed to verify code";
+      setOtpError(msg);
+    } finally {
+      setOtpLoading(false);
+    }
   };
 
   // --- Feature 3: Staff & Permission Handlers ---
@@ -1297,7 +1707,7 @@ export default function App() {
     if (currentUser?.role !== "ADMIN") return;
     setLoadingEmployees(true);
     try {
-      const res = await invoke<EmployeeSummaryDto[]>("get_employees");
+      const res = await staffService.getEmployees();
       setEmployeesList(res || []);
       if (res && res.length > 0 && res[0] && !selectedEmployeeId) {
         setSelectedEmployeeId(res[0].id);
@@ -1339,7 +1749,7 @@ export default function App() {
         password: newEmployeePassword,
         confirmPassword: newEmployeeConfirmPassword,
       };
-      const created = await invoke<EmployeeSummaryDto>("create_employee", { input: payload });
+      const created = await staffService.createEmployee(payload);
       setEmployeesList((prev) => [...prev, created]);
       setSelectedEmployeeId(created.id);
       setShowAddEmployeeModal(false);
@@ -1361,7 +1771,7 @@ export default function App() {
         employeeId: emp.id,
         isActive: true,
       };
-      const updated = await invoke<EmployeeSummaryDto>("set_employee_status", { input: payload });
+      const updated = await staffService.setEmployeeStatus(payload);
       setEmployeesList((prev) => prev.map((item) => (item.id === updated.id ? updated : item)));
       showNotification(`Employee "${updated.username}" account enabled.`, "success");
     } catch (err: any) {
@@ -1378,7 +1788,7 @@ export default function App() {
         employeeId: deactivatingEmployee.id,
         isActive: false,
       };
-      const updated = await invoke<EmployeeSummaryDto>("set_employee_status", { input: payload });
+      const updated = await staffService.setEmployeeStatus(payload);
       setEmployeesList((prev) => prev.map((item) => (item.id === updated.id ? updated : item)));
       setDeactivatingEmployee(null);
       showNotification(`Employee "${updated.username}" account suspended.`, "info");
@@ -1395,16 +1805,10 @@ export default function App() {
       setPermissionActionLoading(permissionKey);
       let updated: EmployeeSummaryDto;
       if (currentlyGranted) {
-        updated = await invoke<EmployeeSummaryDto>("revoke_permission", {
-          employeeId,
-          permissionKey,
-        });
+        updated = await staffService.revokePermission(employeeId, permissionKey);
         showNotification(`Permission "${permissionKey}" revoked.`, "info");
       } else {
-        updated = await invoke<EmployeeSummaryDto>("grant_permission", {
-          employeeId,
-          permissionKey,
-        });
+        updated = await staffService.grantPermission(employeeId, permissionKey);
         showNotification(`Permission "${permissionKey}" granted.`, "success");
       }
       setEmployeesList((prev) => prev.map((item) => (item.id === updated.id ? updated : item)));
@@ -1413,6 +1817,220 @@ export default function App() {
       showNotification(msg, "error");
     } finally {
       setPermissionActionLoading(null);
+    }
+  };
+
+  // --- BUILD 03: Device Authorization & Entitlement Handlers ---
+  const loadDevices = useCallback(async () => {
+    try {
+      setLoadingDevices(true);
+      setDevicesError(null);
+      const devs = await devicePairingService.listMerchantDevices({ merchantAccountId: "" });
+      setDevicesList(devs || []);
+    } catch (err: any) {
+      const msg = typeof err === "string" ? err : err.message || "Failed to load devices";
+      setDevicesError(msg);
+    } finally {
+      setLoadingDevices(false);
+    }
+  }, []);
+
+  const handleCreatePairingRequest = async () => {
+    if (!pairDeviceName.trim()) {
+      showNotification("Please provide a device name", "info");
+      return;
+    }
+    try {
+      setIsCreatingPairing(true);
+      setPairingActionMsg(null);
+      const res = await devicePairingService.createPairingRequest({
+        merchantAccountId: "",
+        targetDeviceName: pairDeviceName.trim(),
+        targetDeviceType: pairDeviceType,
+      });
+      setActivePairingResult(res);
+      showNotification("Pairing request initiated successfully!", "success");
+    } catch (err: any) {
+      const msg = typeof err === "string" ? err : err.message || "Failed to initiate pairing request";
+      showNotification(msg, "error");
+    } finally {
+      setIsCreatingPairing(false);
+    }
+  };
+
+  const handleApprovePairing = async (pairingRequestId: string, pin: string) => {
+    try {
+      setApprovingPairingId(pairingRequestId);
+      await devicePairingService.approvePairingRequest({
+        sessionToken: "",
+        pairingRequestId,
+        pairingPin: pin || undefined,
+      });
+      showNotification("Device pairing request approved!", "success");
+      setPairingActionMsg("Pairing request is now APPROVED. Target device can now complete activation.");
+      void loadDevices();
+    } catch (err: any) {
+      const msg = typeof err === "string" ? err : err.message || "Failed to approve pairing";
+      showNotification(msg, "error");
+    } finally {
+      setApprovingPairingId(null);
+    }
+  };
+
+  const handleRevokeDevice = async (deviceId: string, deviceName: string) => {
+    if (!window.confirm(`Are you sure you want to revoke authorization for "${deviceName}"?\n\nThis will immediately disconnect all active sessions on this device.`)) {
+      return;
+    }
+    try {
+      await devicePairingService.revokeDevice({
+        sessionToken: "",
+        deviceId,
+      });
+      showNotification(`Device "${deviceName}" has been revoked.`, "info");
+      void loadDevices();
+    } catch (err: any) {
+      const msg = typeof err === "string" ? err : err.message || "Failed to revoke device";
+      showNotification(msg, "error");
+    }
+  };
+
+  // --- BUILD 04: Subscription & Entitlement Handlers ---
+  const loadSubscriptionOverview = useCallback(async () => {
+    try {
+      setLoadingSubscription(true);
+      setSubscriptionError(null);
+      const overview = await subscriptionService.getSubscriptionOverview("");
+      setSubscriptionOverview(overview);
+
+      const plans = await subscriptionService.listSubscriptionPlans(true);
+      setSubscriptionPlansList(plans || []);
+    } catch (err: any) {
+      const msg = typeof err === "string" ? err : err.message || "Failed to load subscription details";
+      setSubscriptionError(msg);
+    } finally {
+      setLoadingSubscription(false);
+    }
+  }, []);
+
+  const handleActivatePlan = async (planCode: string) => {
+    try {
+      setLoadingSubscription(true);
+      const savedToken = localStorage.getItem("merchant_session_token") || "";
+      await subscriptionService.activateSubscription({
+        sessionToken: savedToken,
+        planCodeOrId: planCode,
+        durationDays: 365,
+      });
+      showNotification(`Activated ${planCode} plan successfully!`, "success");
+      void loadSubscriptionOverview();
+      void loadDevices();
+    } catch (err: any) {
+      const msg = typeof err === "string" ? err : err.message || "Failed to activate plan";
+      showNotification(msg, "error");
+    } finally {
+      setLoadingSubscription(false);
+    }
+  };
+
+  const handleStartTrial = async () => {
+    try {
+      setLoadingSubscription(true);
+      const savedToken = localStorage.getItem("merchant_session_token") || "";
+      await subscriptionService.startSubscriptionTrial({
+        sessionToken: savedToken,
+        durationDays: 14,
+      });
+      showNotification("14-Day Trial activated successfully!", "success");
+      void loadSubscriptionOverview();
+      void loadDevices();
+    } catch (err: any) {
+      const msg = typeof err === "string" ? err : err.message || "Failed to start trial";
+      showNotification(msg, "error");
+    } finally {
+      setLoadingSubscription(false);
+    }
+  };
+
+  const handleCancelSubscription = async () => {
+    if (!window.confirm("Are you sure you want to cancel the active subscription?\n\nThis will immediately revoke account entitlement and terminate operational access.")) {
+      return;
+    }
+    try {
+      setLoadingSubscription(true);
+      const savedToken = localStorage.getItem("merchant_session_token") || "";
+      await subscriptionService.cancelSubscription({
+        sessionToken: savedToken,
+        reason: "Voluntary administrative cancellation",
+      });
+      showNotification("Subscription cancelled.", "info");
+      void loadSubscriptionOverview();
+      void loadDevices();
+    } catch (err: any) {
+      const msg = typeof err === "string" ? err : err.message || "Failed to cancel subscription";
+      showNotification(msg, "error");
+    } finally {
+      setLoadingSubscription(false);
+    }
+  };
+
+  // --- BUILD 05: License & Offline Activation Handlers ---
+  const loadLicenseOverview = useCallback(async () => {
+    try {
+      setLoadingLicense(true);
+      setLicenseError(null);
+      const overview = await licenseService.getLicenseOverview(null, null);
+      setLicenseOverview(overview);
+    } catch (err: any) {
+      const msg = typeof err === "string" ? err : err.message || "Failed to load license details";
+      setLicenseError(msg);
+    } finally {
+      setLoadingLicense(false);
+    }
+  }, []);
+
+  const handleImportLicense = async () => {
+    if (!licenseInputText.trim()) {
+      showNotification("Please paste a valid signed license JSON or token.", "error");
+      return;
+    }
+    try {
+      setIsImportingLicense(true);
+      const savedToken = localStorage.getItem("merchant_session_token") || "";
+      await licenseService.importLicense({
+        sessionToken: savedToken,
+        licenseTokenOrJson: licenseInputText.trim(),
+      });
+      showNotification("Cryptographic license imported and verified successfully!", "success");
+      setShowImportLicenseModal(false);
+      setLicenseInputText("");
+      void loadLicenseOverview();
+      if (subscriptionGateStatus !== "UNLOCKED") {
+        await evaluateSubscriptionGate();
+      }
+    } catch (err: any) {
+      const msg = typeof err === "string" ? err : err.message || "License verification failed";
+      showNotification(`License import rejected: ${msg}`, "error");
+    } finally {
+      setIsImportingLicense(false);
+    }
+  };
+
+  const handleActivateThisDevice = async () => {
+    try {
+      setLoadingLicense(true);
+      const savedToken = localStorage.getItem("merchant_session_token") || "";
+      await licenseService.activateLicenseDevice({
+        sessionToken: savedToken,
+        licenseGrantId: licenseOverview?.license?.id || undefined,
+        deviceId: undefined,
+      });
+      showNotification("Physical device seat activated locally!", "success");
+      void loadLicenseOverview();
+    } catch (err: any) {
+      const msg = typeof err === "string" ? err : err.message || "Device activation failed";
+      showNotification(`Device activation failed: ${msg}`, "error");
+    } finally {
+      setLoadingLicense(false);
     }
   };
 
@@ -1455,20 +2073,20 @@ export default function App() {
         | "backups"
         | "ai"
       > = [
-        "dashboard",
-        "products",
-        "pos",
-        "purchases",
-        "suppliers",
-        "expenses",
-        "transactions",
-        "credits",
-        "orders",
-        "returns",
-        "corrections",
-        "backups",
-        "ai",
-      ];
+          "dashboard",
+          "products",
+          "pos",
+          "purchases",
+          "suppliers",
+          "expenses",
+          "transactions",
+          "credits",
+          "orders",
+          "returns",
+          "corrections",
+          "backups",
+          "ai",
+        ];
       const nextTab = candidateTabs.find((t) => {
         const perm = tabPermMap[t];
         return Boolean(perm && currentUserPermissions.includes(perm));
@@ -1507,15 +2125,12 @@ export default function App() {
         phone: trimmedPhone,
         address: trimmedAddress,
       };
-      const profile = await invoke<BusinessProfileDto>("save_business_profile", {
-        input: payload,
-      });
+      const profile = await businessProfileService.saveBusinessProfile(payload);
       setBusinessProfile(profile);
       setShowBusinessOnboarding(false);
       setShowEditProfileModal(false);
-      setActiveTab("dashboard");
       showNotification(`Business profile "${profile.name}" saved successfully!`, "success");
-      await loadInitialData();
+      await evaluateSubscriptionGate();
     } catch (err: any) {
       const msg = typeof err === "string" ? err : err.message || "Failed to save business profile";
       setBizProfileError(msg);
@@ -1528,66 +2143,143 @@ export default function App() {
   // BUILD 07: POS WORKFLOW HANDLERS
   // ==============================================================================================
 
-  const addProductToPos = (prod: ProductForSale) => {
-    if (prod.currentQuantity <= 0) {
-      showNotification(`"${prod.name}" is out of stock!`, "error");
-      return;
-    }
+  const runPosProductSearch = useCallback(
+    async (rawQuery: string) => {
+      const trimmed = rawQuery.trim();
+      const requestSeq = ++posSearchSeqRef.current;
 
-    const existingIndex = posCart.findIndex((i) => i.productId === prod.id);
-    if (existingIndex >= 0) {
-      const updated = [...posCart];
-      const current = updated[existingIndex]!;
-      const step = prod.productType === "LOOSE" ? 500 : 1000;
-      const newQty = current.quantityMillie + step;
-
-      if (newQty > current.availableStockMillie) {
-        showNotification(`Cannot exceed available stock of ${(current.availableStockMillie / 1000).toFixed(prod.productType === "LOOSE" ? 3 : 0)} ${prod.unit}`, "error");
+      if (!trimmed) {
+        setPosSearchResults([]);
+        setPosSearching(false);
+        setPosSearchError(null);
         return;
       }
 
-      updated[existingIndex] = {
-        ...current,
-        quantityMillie: newQty,
-        quantityDisplay: (newQty / 1000).toString(),
-      };
-      setPosCart(updated);
-    } else {
-      const defaultQty = prod.productType === "LOOSE" ? 1000 : 1000;
-      const newItem: LocalSaleItem = {
-        id: `pos_row_${Date.now()}_${Math.random().toString(36).substring(2, 5)}`,
-        productId: prod.id,
-        productName: prod.name,
-        productType: prod.productType,
-        unit: prod.unit,
-        quantityDisplay: (defaultQty / 1000).toString(),
-        quantityMillie: defaultQty,
-        sellingPriceCents: prod.sellingPriceCents,
-        availableStockMillie: prod.currentQuantity,
-      };
-      setPosCart((prev) => [...prev, newItem]);
+      if (!isTauri) {
+        setPosSearchResults(filterProductsForPosLocal(posProducts, trimmed, 50));
+        setPosSearching(false);
+        setPosSearchError(null);
+        return;
+      }
+
+      setPosSearching(true);
+      setPosSearchError(null);
+      try {
+        const matches = await salesService.searchProductsForSale(trimmed, 50);
+        if (posSearchSeqRef.current === requestSeq) {
+          setPosSearchResults(matches);
+        }
+      } catch (err: any) {
+        if (posSearchSeqRef.current === requestSeq) {
+          setPosSearchResults([]);
+          setPosSearchError(err?.toString() || "Failed to search products");
+        }
+      } finally {
+        if (posSearchSeqRef.current === requestSeq) {
+          setPosSearching(false);
+        }
+      }
+    },
+    [isTauri, posProducts]
+  );
+
+  useEffect(() => {
+    const trimmed = posBarcode.trim();
+    if (!trimmed) {
+      posSearchSeqRef.current += 1;
+      setPosSearchResults([]);
+      setPosSearching(false);
+      setPosSearchError(null);
+      return;
     }
-    showNotification(`Added ${prod.name} to cart`, "info");
+
+    const timer = window.setTimeout(() => {
+      void runPosProductSearch(trimmed);
+    }, 120);
+
+    return () => {
+      window.clearTimeout(timer);
+    };
+  }, [posBarcode, runPosProductSearch]);
+
+  const addProductToPos = (prod: ProductForSale) => {
+    const result = addProductToPosCart(posCart, prod);
+    if (!result.ok) {
+      showNotification(result.error, "error");
+      return;
+    }
+    setPosCart(result.cart);
+    showNotification(result.message, "info");
   };
 
   const handlePosBarcodeSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
-    const barcode = posBarcode.trim();
-    if (!barcode) return;
+    const query = posBarcode.trim();
+    if (!query) return;
+
+    const submitSeq = ++posSearchSeqRef.current;
+    setPosSearchError(null);
 
     try {
-      let matchedProduct: ProductForSale;
       if (isTauri) {
-        matchedProduct = await invoke<ProductForSale>("resolve_barcode_for_sale", { barcode });
+        try {
+          const exactBarcodeMatch = await salesService.resolveBarcodeForSale(query);
+          if (posSearchSeqRef.current !== submitSeq) return;
+          addProductToPos(exactBarcodeMatch);
+          setPosBarcode("");
+          return;
+        } catch {
+          // Fall back to case-insensitive name or partial barcode search
+        }
+
+        setPosSearching(true);
+        const matches = await salesService.searchProductsForSale(query, 50);
+        if (posSearchSeqRef.current !== submitSeq) return;
+        setPosSearchResults(matches);
+
+        if (matches.length === 1) {
+          addProductToPos(matches[0]!);
+          setPosBarcode("");
+        } else if (matches.length > 1) {
+          showNotification(
+            `${matches.length} products match "${query}". Select the exact item below.`,
+            "info"
+          );
+        } else {
+          showNotification(`No active product found matching "${query}"`, "error");
+        }
       } else {
-        const found = posProducts.find((p) => p.name.toLowerCase().includes(barcode.toLowerCase()));
-        if (!found) throw new Error(`Barcode ${barcode} not found`);
-        matchedProduct = found;
+        const matches = filterProductsForPosLocal(posProducts, query, 50);
+        setPosSearchResults(matches);
+        const exactBarcodeMatch = matches.find((p) => (p.barcode ?? "").trim() === query);
+        if (exactBarcodeMatch) {
+          addProductToPos(exactBarcodeMatch);
+          setPosBarcode("");
+          return;
+        }
+
+        if (matches.length === 1) {
+          addProductToPos(matches[0]!);
+          setPosBarcode("");
+        } else if (matches.length > 1) {
+          showNotification(
+            `${matches.length} products match "${query}". Select the exact item below.`,
+            "info"
+          );
+        } else {
+          showNotification(`No active product found matching "${query}"`, "error");
+        }
       }
-      addProductToPos(matchedProduct);
-      setPosBarcode("");
     } catch (err: any) {
-      showNotification(err?.toString() || `Barcode '${barcode}' not found in catalog`, "error");
+      if (posSearchSeqRef.current === submitSeq) {
+        const msg = err?.toString() || `Failed to search products for "${query}"`;
+        setPosSearchError(msg);
+        showNotification(msg, "error");
+      }
+    } finally {
+      if (posSearchSeqRef.current === submitSeq) {
+        setPosSearching(false);
+      }
     }
   };
 
@@ -1630,7 +2322,10 @@ export default function App() {
         return;
       }
       if (item.quantityMillie > item.availableStockMillie) {
-        showNotification(`Stock exceeded for "${item.productName}": requesting ${(item.quantityMillie / 1000).toFixed(2)}, available ${(item.availableStockMillie / 1000).toFixed(2)} ${item.unit}.`, "error");
+        showNotification(
+          `Stock exceeded for "${item.productName}": requesting ${formatStockWithUnit(item.quantityMillie, item.unit)}, available ${formatStockWithUnit(item.availableStockMillie, item.unit)}.`,
+          "error"
+        );
         return;
       }
     }
@@ -1654,7 +2349,7 @@ export default function App() {
 
     try {
       if (isTauri) {
-        const quote = await invoke<PreparedSaleQuote>("prepare_sale", { input });
+        const quote = await salesService.prepareSale(input);
         setPreparedSaleQuote(quote);
       } else {
         // Mock Quote
@@ -1690,13 +2385,16 @@ export default function App() {
 
   // POS Confirm Sale
   const handleConfirmSale = async () => {
-    if (!preparedSaleQuote) return;
+    if (!preparedSaleQuote || confirmingSale) return;
+    const token = preparedSaleQuote.preparationToken;
+    if (activeConfirmTokensRef.current.has(token)) return;
+    activeConfirmTokensRef.current.add(token);
     setConfirmingSale(true);
 
     try {
       if (isTauri) {
-        const receipt = await invoke<SaleReceipt>("confirm_sale", {
-          input: { preparationToken: preparedSaleQuote.preparationToken },
+        const receipt = await salesService.confirmSale({
+          preparationToken: token,
         });
         setCompletedSaleReceipt(receipt);
       } else {
@@ -1733,6 +2431,7 @@ export default function App() {
     } catch (err: any) {
       showNotification(err?.toString() || "Failed to confirm sale", "error");
     } finally {
+      activeConfirmTokensRef.current.delete(token);
       setConfirmingSale(false);
     }
   };
@@ -1755,7 +2454,7 @@ export default function App() {
     try {
       let created: CustomerSummary;
       if (isTauri) {
-        created = await invoke<CustomerSummary>("create_customer_for_sale", { request: input });
+        created = await salesService.createCustomerForSale(input);
       } else {
         created = {
           id: `cust_${Date.now()}`,
@@ -1794,54 +2493,139 @@ export default function App() {
   // BUILD 06: PURCHASES WORKFLOW HANDLERS
   // ==============================================================================================
 
-  const addProductToPurchase = (prod: ProductForPurchase) => {
-    const existingIndex = purchaseItems.findIndex((i) => i.productId === prod.id);
-    if (existingIndex >= 0) {
-      const updated = [...purchaseItems];
-      const current = updated[existingIndex]!;
-      const newQty = current.quantityMillie + 1000;
-      updated[existingIndex] = {
-        ...current,
-        quantityMillie: newQty,
-        quantityDisplay: (newQty / 1000).toString(),
-      };
-      setPurchaseItems(updated);
-    } else {
-      const defaultQtyMillie = 1000;
-      const newItem: LocalPurchaseItem = {
-        id: `pur_row_${Date.now()}_${Math.random().toString(36).substring(2, 5)}`,
-        productId: prod.id,
-        productName: prod.name,
-        productType: prod.productType,
-        unit: prod.unit,
-        quantityDisplay: (defaultQtyMillie / 1000).toString(),
-        quantityMillie: defaultQtyMillie,
-        unitCostRupees: (prod.costPriceCents / 100).toFixed(2),
-        unitCostCents: prod.costPriceCents,
-      };
-      setPurchaseItems((prev) => [...prev, newItem]);
+  const runPurchaseProductSearch = useCallback(
+    async (rawQuery: string) => {
+      const trimmed = rawQuery.trim();
+      const requestSeq = ++purchaseSearchSeqRef.current;
+
+      if (!trimmed) {
+        setPurchaseSearchResults([]);
+        setPurchaseSearching(false);
+        setPurchaseSearchError(null);
+        return;
+      }
+
+      if (!isTauri) {
+        setPurchaseSearchResults(filterProductsForPosLocal(purchaseProducts, trimmed, 50));
+        setPurchaseSearching(false);
+        setPurchaseSearchError(null);
+        return;
+      }
+
+      setPurchaseSearching(true);
+      setPurchaseSearchError(null);
+      try {
+        const matches = await purchasesService.searchProductsForPurchase(trimmed, 50);
+        if (purchaseSearchSeqRef.current === requestSeq) {
+          setPurchaseSearchResults(matches);
+        }
+      } catch (err: any) {
+        if (purchaseSearchSeqRef.current === requestSeq) {
+          setPurchaseSearchResults([]);
+          setPurchaseSearchError(err?.toString() || "Failed to search products");
+        }
+      } finally {
+        if (purchaseSearchSeqRef.current === requestSeq) {
+          setPurchaseSearching(false);
+        }
+      }
+    },
+    [isTauri, purchaseProducts]
+  );
+
+  useEffect(() => {
+    const trimmed = purchaseBarcode.trim();
+    if (!trimmed) {
+      purchaseSearchSeqRef.current += 1;
+      setPurchaseSearchResults([]);
+      setPurchaseSearching(false);
+      setPurchaseSearchError(null);
+      return;
     }
-    showNotification(`Added ${prod.name} to purchase`, "info");
+
+    const timer = window.setTimeout(() => {
+      void runPurchaseProductSearch(trimmed);
+    }, 120);
+
+    return () => {
+      window.clearTimeout(timer);
+    };
+  }, [purchaseBarcode, runPurchaseProductSearch]);
+
+  const addProductToPurchase = (prod: ProductForPurchase) => {
+    const result = addProductToPurchaseCart(purchaseItems, prod);
+    setPurchaseItems(result.cart);
+    showNotification(result.message, "info");
   };
 
   const handlePurchaseBarcodeSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
-    const barcode = purchaseBarcode.trim();
-    if (!barcode) return;
+    const query = purchaseBarcode.trim();
+    if (!query) return;
+
+    const submitSeq = ++purchaseSearchSeqRef.current;
+    setPurchaseSearchError(null);
 
     try {
-      let matchedProduct: ProductForPurchase;
       if (isTauri) {
-        matchedProduct = await invoke<ProductForPurchase>("resolve_barcode_for_purchase", { barcode });
+        try {
+          const exactBarcodeMatch = await purchasesService.resolveBarcodeForPurchase(query);
+          if (purchaseSearchSeqRef.current !== submitSeq) return;
+          addProductToPurchase(exactBarcodeMatch);
+          setPurchaseBarcode("");
+          return;
+        } catch {
+          // Fall back to case-insensitive partial name or partial barcode search
+        }
+
+        setPurchaseSearching(true);
+        const matches = await purchasesService.searchProductsForPurchase(query, 50);
+        if (purchaseSearchSeqRef.current !== submitSeq) return;
+        setPurchaseSearchResults(matches);
+
+        if (matches.length === 1) {
+          addProductToPurchase(matches[0]!);
+          setPurchaseBarcode("");
+        } else if (matches.length > 1) {
+          showNotification(
+            `${matches.length} products match "${query}". Select the exact item below.`,
+            "info"
+          );
+        } else {
+          showNotification(`No active product found matching "${query}"`, "error");
+        }
       } else {
-        const found = purchaseProducts.find((p) => p.name.toLowerCase().includes(barcode.toLowerCase()));
-        if (!found) throw new Error(`Barcode ${barcode} not found`);
-        matchedProduct = found;
+        const matches = filterProductsForPosLocal(purchaseProducts, query, 50);
+        setPurchaseSearchResults(matches);
+        const exactBarcodeMatch = matches.find((p) => (p.barcode ?? "").trim() === query);
+        if (exactBarcodeMatch) {
+          addProductToPurchase(exactBarcodeMatch);
+          setPurchaseBarcode("");
+          return;
+        }
+
+        if (matches.length === 1) {
+          addProductToPurchase(matches[0]!);
+          setPurchaseBarcode("");
+        } else if (matches.length > 1) {
+          showNotification(
+            `${matches.length} products match "${query}". Select the exact item below.`,
+            "info"
+          );
+        } else {
+          showNotification(`No active product found matching "${query}"`, "error");
+        }
       }
-      addProductToPurchase(matchedProduct);
-      setPurchaseBarcode("");
     } catch (err: any) {
-      showNotification(err?.toString() || `Barcode '${barcode}' not found in catalog`, "error");
+      if (purchaseSearchSeqRef.current === submitSeq) {
+        const msg = err?.toString() || `Failed to search products for "${query}"`;
+        setPurchaseSearchError(msg);
+        showNotification(msg, "error");
+      }
+    } finally {
+      if (purchaseSearchSeqRef.current === submitSeq) {
+        setPurchaseSearching(false);
+      }
     }
   };
 
@@ -1911,7 +2695,7 @@ export default function App() {
 
     try {
       if (isTauri) {
-        const quote = await invoke<PreparedPurchaseQuote>("prepare_purchase", { input });
+        const quote = await purchasesService.preparePurchase(input);
         setPreparedPurchaseQuote(quote);
       } else {
         const quote: PreparedPurchaseQuote = {
@@ -1946,13 +2730,16 @@ export default function App() {
   };
 
   const handleConfirmPurchase = async () => {
-    if (!preparedPurchaseQuote) return;
+    if (!preparedPurchaseQuote || confirmingPurchase) return;
+    const token = preparedPurchaseQuote.preparationToken;
+    if (activeConfirmTokensRef.current.has(token)) return;
+    activeConfirmTokensRef.current.add(token);
     setConfirmingPurchase(true);
 
     try {
       if (isTauri) {
-        const receipt = await invoke<PurchaseReceipt>("confirm_purchase", {
-          input: { preparationToken: preparedPurchaseQuote.preparationToken },
+        const receipt = await purchasesService.confirmPurchase({
+          preparationToken: token,
         });
         setCompletedPurchaseReceipt(receipt);
       } else {
@@ -1989,6 +2776,7 @@ export default function App() {
     } catch (err: any) {
       showNotification(err?.toString() || "Failed to confirm purchase", "error");
     } finally {
+      activeConfirmTokensRef.current.delete(token);
       setConfirmingPurchase(false);
     }
   };
@@ -2010,7 +2798,7 @@ export default function App() {
     try {
       let created: SupplierSummary;
       if (isTauri) {
-        created = await invoke<SupplierSummary>("create_supplier_for_purchase", { request: input });
+        created = await purchasesService.createSupplierForPurchase(input);
       } else {
         created = {
           id: `supp_${Date.now()}`,
@@ -2042,7 +2830,7 @@ export default function App() {
     setLoadingCredits(true);
     try {
       if (isTauri) {
-        const summary = await invoke<CustomerCreditsSummary>("get_customer_credits_summary");
+        const summary = await creditsService.getCustomerCreditsSummary();
         setCreditCustomers(summary.customers);
         setTotalOutstandingCents(summary.totalOutstandingCents);
         if (selectedCreditCustomer) {
@@ -2061,7 +2849,7 @@ export default function App() {
     setLoadingLedger(true);
     try {
       if (isTauri) {
-        const history = await invoke<CustomerLedgerHistory>("get_customer_ledger_history", { customerId });
+        const history = await creditsService.getCustomerLedgerHistory(customerId);
         setSelectedCreditCustomer(history.customer);
         setCustomerLedgerHistory(history.entries);
       } else {
@@ -2121,7 +2909,7 @@ export default function App() {
     const amountCents = Math.round(parsedRupees * 100);
     if (amountCents > selectedCreditCustomer.currentCreditCents) {
       showNotification(
-        `Payment amount (₹${parsedRupees.toFixed(2)}) cannot exceed outstanding due (₹${(selectedCreditCustomer.currentCreditCents / 100).toFixed(2)})`,
+        `Payment amount (${formatRupeesInr(parsedRupees)}) cannot exceed outstanding due (${formatCurrencyInr(selectedCreditCustomer.currentCreditCents)})`,
         "error"
       );
       return;
@@ -2130,13 +2918,11 @@ export default function App() {
     setPreparingPayment(true);
     try {
       if (isTauri) {
-        const quote = await invoke<PreparedCustomerPaymentQuote>("prepare_customer_payment", {
-          input: {
-            customerId: selectedCreditCustomer.id,
-            amountCents,
-            paymentMethod,
-            notes: paymentNotes.trim() ? paymentNotes.trim() : null,
-          } as PrepareCustomerPaymentIpcInput,
+        const quote = await creditsService.prepareCustomerPayment({
+          customerId: selectedCreditCustomer.id,
+          amountCents,
+          paymentMethod,
+          notes: paymentNotes.trim() ? paymentNotes.trim() : null,
         });
         setPreparedCustomerPaymentQuote(quote);
         setShowRecordPaymentModal(false);
@@ -2170,14 +2956,12 @@ export default function App() {
     setConfirmingPayment(true);
     try {
       if (isTauri) {
-        const receipt = await invoke<CustomerPaymentReceipt>("confirm_customer_payment", {
-          input: {
-            preparationToken: preparedCustomerPaymentQuote.preparationToken,
-          } as ConfirmCustomerPaymentIpcInput,
+        const receipt = await creditsService.confirmCustomerPayment({
+          preparationToken: preparedCustomerPaymentQuote.preparationToken,
         });
         setCompletedCustomerPaymentReceipt(receipt);
         setPreparedCustomerPaymentQuote(null);
-        showNotification(`Payment of ₹${(receipt.amountCents / 100).toFixed(2)} recorded and settled!`, "success");
+        showNotification(`Payment of ${formatCurrencyInr(receipt.amountCents)} recorded and settled!`, "success");
         void loadCustomerCredits();
         void loadCustomerHistory(receipt.customerId);
       } else {
@@ -2213,7 +2997,7 @@ export default function App() {
     setLoadingSuppliers(true);
     try {
       if (isTauri) {
-        const summary = await invoke<SuppliersSummary>("get_suppliers_summary");
+        const summary = await supplierPaymentsService.getSuppliersSummary();
         setSuppliersSummary(summary);
         if (summary.suppliers.length > 0) {
           setSelectedSupplier((prev) => {
@@ -2254,9 +3038,7 @@ export default function App() {
     setLoadingSupplierLedger(true);
     try {
       if (isTauri) {
-        const history = await invoke<SupplierLedgerHistory>("get_supplier_ledger_history", {
-          supplierId,
-        });
+        const history = await supplierPaymentsService.getSupplierLedgerHistory(supplierId);
         setSupplierLedgerHistory(history.entries);
         setSelectedSupplier(history.supplier);
       } else {
@@ -2315,7 +3097,7 @@ export default function App() {
     const amountCents = Math.round(parsedRupees * 100);
     if (amountCents > selectedSupplier.currentOutstandingCents) {
       showNotification(
-        `Payment amount (₹${parsedRupees.toFixed(2)}) cannot exceed outstanding due (₹${(selectedSupplier.currentOutstandingCents / 100).toFixed(2)})`,
+        `Payment amount (${formatRupeesInr(parsedRupees)}) cannot exceed outstanding due (${formatCurrencyInr(selectedSupplier.currentOutstandingCents)})`,
         "error"
       );
       return;
@@ -2324,13 +3106,11 @@ export default function App() {
     setPreparingSupplierPayment(true);
     try {
       if (isTauri) {
-        const quote = await invoke<PreparedSupplierPaymentQuote>("prepare_supplier_payment", {
-          input: {
-            supplierId: selectedSupplier.id,
-            amountCents,
-            paymentMethod: supplierPaymentMethod,
-            notes: supplierPaymentNotes.trim() ? supplierPaymentNotes.trim() : null,
-          } as PrepareSupplierPaymentIpcInput,
+        const quote = await supplierPaymentsService.prepareSupplierPayment({
+          supplierId: selectedSupplier.id,
+          amountCents,
+          paymentMethod: supplierPaymentMethod,
+          notes: supplierPaymentNotes.trim() ? supplierPaymentNotes.trim() : null,
         });
         setPreparedSupplierPaymentQuote(quote);
         setShowRecordSupplierPaymentModal(false);
@@ -2364,14 +3144,12 @@ export default function App() {
     setConfirmingSupplierPayment(true);
     try {
       if (isTauri) {
-        const receipt = await invoke<SupplierPaymentReceipt>("confirm_supplier_payment", {
-          input: {
-            preparationToken: preparedSupplierPaymentQuote.preparationToken,
-          } as ConfirmSupplierPaymentIpcInput,
+        const receipt = await supplierPaymentsService.confirmSupplierPayment({
+          preparationToken: preparedSupplierPaymentQuote.preparationToken,
         });
         setCompletedSupplierPaymentReceipt(receipt);
         setPreparedSupplierPaymentQuote(null);
-        showNotification(`Payment of ₹${(receipt.amountCents / 100).toFixed(2)} recorded and settled!`, "success");
+        showNotification(`Payment of ${formatCurrencyInr(receipt.amountCents)} recorded and settled!`, "success");
         void loadSuppliersDirectory();
         void loadSupplierLedger(receipt.supplierId);
       } else {
@@ -2407,7 +3185,7 @@ export default function App() {
     setLoadingExpenses(true);
     try {
       if (isTauri) {
-        const summary = await invoke<ExpensesSummary>("get_expenses_summary");
+        const summary = await expensesService.getExpensesSummary();
         setExpensesSummary(summary);
       } else {
         setExpensesSummary({
@@ -2488,15 +3266,13 @@ export default function App() {
     setPreparingExpense(true);
     try {
       if (isTauri) {
-        const quote = await invoke<PreparedExpenseQuote>("prepare_expense", {
-          input: {
-            expenseName: trimmedName,
-            amountCents,
-            category: expenseCategoryInput,
-            expenseDate: expenseDateInput,
-            expenseTime: expenseTimeInput,
-            notes: expenseNotesInput.trim() ? expenseNotesInput.trim() : null,
-          } as PrepareExpenseIpcInput,
+        const quote = await expensesService.prepareExpense({
+          expenseName: trimmedName,
+          amountCents,
+          category: expenseCategoryInput,
+          expenseDate: expenseDateInput,
+          expenseTime: expenseTimeInput,
+          notes: expenseNotesInput.trim() ? expenseNotesInput.trim() : null,
         });
         setPreparedExpenseQuote(quote);
         setShowAddExpenseModal(false);
@@ -2526,14 +3302,12 @@ export default function App() {
     setConfirmingExpense(true);
     try {
       if (isTauri) {
-        const receipt = await invoke<ExpenseReceipt>("confirm_expense", {
-          input: {
-            preparationToken: preparedExpenseQuote.preparationToken,
-          } as ConfirmExpenseIpcInput,
+        const receipt = await expensesService.confirmExpense({
+          preparationToken: preparedExpenseQuote.preparationToken,
         });
         setCompletedExpenseReceipt(receipt);
         setPreparedExpenseQuote(null);
-        showNotification(`Expense "${receipt.expenseName}" for ₹${(receipt.amountCents / 100).toFixed(2)} recorded successfully!`, "success");
+        showNotification(`Expense "${receipt.expenseName}" for ${formatCurrencyInr(receipt.amountCents)} recorded successfully!`, "success");
         void loadExpensesSummary();
       } else {
         const receipt: ExpenseReceipt = {
@@ -2567,7 +3341,7 @@ export default function App() {
     setLoadingHistory(true);
     try {
       if (isTauri) {
-        const summary = await invoke<UnifiedHistorySummary>("get_unified_transactions");
+        const summary = await unifiedHistoryService.getUnifiedTransactions();
         setUnifiedHistorySummary(summary);
       } else {
         setUnifiedHistorySummary({
@@ -2597,13 +3371,13 @@ export default function App() {
     try {
       if (isTauri) {
         if (item.transactionType === "SALE") {
-          const detail = await invoke<SaleDetail>("get_sale_detail", { saleId: item.id });
+          const detail = await salesService.getSaleDetail(item.id);
           setSelectedSaleDetail(detail);
         } else if (item.transactionType === "PURCHASE") {
-          const detail = await invoke<PurchaseDetail>("get_purchase_detail", { purchaseId: item.id });
+          const detail = await purchasesService.getPurchaseDetail(item.id);
           setSelectedPurchaseDetail(detail);
         } else if (item.transactionType === "CUSTOMER_RETURN" || item.transactionType === "SUPPLIER_RETURN") {
-          const detail = await invoke<ReturnDetail>("get_return_detail", { returnId: item.id });
+          const detail = await returnsService.getReturnDetail(item.id);
           setSelectedHistoryReturnDetail(detail);
         }
       }
@@ -2617,55 +3391,51 @@ export default function App() {
   const filteredHistoryTransactions = useMemo(() => {
     if (!unifiedHistorySummary?.transactions) return [];
 
-    return unifiedHistorySummary.transactions.filter((tx) => {
-      // Type Filter
-      if (historyTypeFilter === "SALES" && tx.transactionType !== "SALE") return false;
-      if (historyTypeFilter === "PURCHASES" && tx.transactionType !== "PURCHASE") return false;
-      if (historyTypeFilter === "EXPENSES" && tx.transactionType !== "EXPENSE") return false;
-      if (historyTypeFilter === "RETURNS" && tx.transactionType !== "CUSTOMER_RETURN" && tx.transactionType !== "SUPPLIER_RETURN") return false;
+    return unifiedHistorySummary.transactions
+      .filter((tx) => {
+        // Type Filter
+        if (historyTypeFilter === "SALES" && tx.transactionType !== "SALE") return false;
+        if (historyTypeFilter === "PURCHASES" && tx.transactionType !== "PURCHASE") return false;
+        if (historyTypeFilter === "EXPENSES" && tx.transactionType !== "EXPENSE") return false;
+        if (historyTypeFilter === "RETURNS" && tx.transactionType !== "CUSTOMER_RETURN" && tx.transactionType !== "SUPPLIER_RETURN") return false;
 
-      // Date Filter
-      if (historyDateFilter !== "ALL") {
-        const txDate = new Date(tx.createdAt);
-        const now = new Date();
-        if (historyDateFilter === "TODAY") {
-          const todayStr = now.toISOString().slice(0, 10);
-          if (!tx.createdAt.startsWith(todayStr)) return false;
-        } else if (historyDateFilter === "YESTERDAY") {
-          const yesterday = new Date(now);
-          yesterday.setDate(yesterday.getDate() - 1);
-          const yestStr = yesterday.toISOString().slice(0, 10);
-          if (!tx.createdAt.startsWith(yestStr)) return false;
-        } else if (historyDateFilter === "LAST_7_DAYS") {
-          const past7 = new Date(now);
-          past7.setDate(past7.getDate() - 7);
-          if (txDate < past7) return false;
-        } else if (historyDateFilter === "LAST_30_DAYS") {
-          const past30 = new Date(now);
-          past30.setDate(past30.getDate() - 30);
-          if (txDate < past30) return false;
-        } else if (historyDateFilter === "CUSTOM") {
-          if (historyCustomStartDate && tx.createdAt < historyCustomStartDate) return false;
-          if (historyCustomEndDate && tx.createdAt > `${historyCustomEndDate}T23:59:59.999Z`) return false;
-        }
-      }
-
-      // Search Query
-      if (historySearchQuery.trim()) {
-        const q = historySearchQuery.toLowerCase().trim();
-        const matchRef = tx.referenceNumber.toLowerCase().includes(q);
-        const matchEntity = tx.entityName?.toLowerCase().includes(q) ?? false;
-        const matchCounterparty = tx.counterpartyName?.toLowerCase().includes(q) ?? false;
-        const matchUser = tx.userName?.toLowerCase().includes(q) ?? false;
-        const matchPaymentMethod = tx.paymentMethod?.toLowerCase().includes(q) ?? false;
-        const matchStatus = tx.paymentStatus?.toLowerCase().includes(q) ?? false;
-        if (!matchRef && !matchEntity && !matchCounterparty && !matchUser && !matchPaymentMethod && !matchStatus) {
+        // Date Filter (evaluated in merchant's local timezone around midnight boundaries)
+        const txTimestamp = resolveHistoryTimestamp(tx.createdAt, tx.transactionDate);
+        if (
+          !matchesHistoryDateFilter(
+            txTimestamp,
+            historyDateFilter,
+            historyCustomStartDate,
+            historyCustomEndDate
+          )
+        ) {
           return false;
         }
-      }
 
-      return true;
-    });
+        // Search Query
+        if (historySearchQuery.trim()) {
+          const q = historySearchQuery.toLowerCase().trim();
+          const matchRef = tx.referenceNumber.toLowerCase().includes(q);
+          const matchEntity = tx.entityName?.toLowerCase().includes(q) ?? false;
+          const matchCounterparty = tx.counterpartyName?.toLowerCase().includes(q) ?? false;
+          const matchUser = tx.userName?.toLowerCase().includes(q) ?? false;
+          const matchPaymentMethod = tx.paymentMethod?.toLowerCase().includes(q) ?? false;
+          const matchStatus = tx.paymentStatus?.toLowerCase().includes(q) ?? false;
+          if (!matchRef && !matchEntity && !matchCounterparty && !matchUser && !matchPaymentMethod && !matchStatus) {
+            return false;
+          }
+        }
+
+        return true;
+      })
+      .sort((a, b) =>
+        compareHistoryTimestampsDesc(
+          resolveHistoryTimestamp(a.createdAt, a.transactionDate),
+          resolveHistoryTimestamp(b.createdAt, b.transactionDate),
+          a.id,
+          b.id
+        )
+      );
   }, [
     unifiedHistorySummary,
     historyTypeFilter,
@@ -2684,10 +3454,9 @@ export default function App() {
     try {
       if (isTauri) {
         const filterVal = (filter || ordersFilter) === "ALL" ? null : (filter || ordersFilter);
-        const data = await invoke<CustomerOrderSummaryItem[]>("get_customer_orders_summary", {
-          statusFilter: filterVal,
-        });
+        const data = await ordersService.getCustomerOrdersSummary(filterVal);
         setOrdersSummary(data);
+        void loadNotifications();
       }
     } catch (err: any) {
       showNotification(err?.toString() || "Failed to load orders summary", "error");
@@ -2700,7 +3469,7 @@ export default function App() {
     setLoadingOrderDetail(true);
     try {
       if (isTauri) {
-        const detail = await invoke<CustomerOrderDetail>("get_customer_order_detail", { orderId });
+        const detail = await ordersService.getCustomerOrderDetail(orderId);
         setSelectedOrderDetail(detail);
       }
     } catch (err: any) {
@@ -2714,7 +3483,7 @@ export default function App() {
     setLoadingOrdersFormData(true);
     try {
       if (isTauri) {
-        const data = await invoke<CustomerOrdersFormData>("get_customer_orders_form_data");
+        const data = await ordersService.getCustomerOrdersFormData();
         setOrdersFormData(data);
       }
     } catch (err: any) {
@@ -2762,10 +3531,10 @@ export default function App() {
         return prev.map((x) =>
           x.productId === productId
             ? {
-                ...x,
-                quantityMillie: x.quantityMillie + 1000,
-                quantityDisplay: ((x.quantityMillie + 1000) / 1000).toString(),
-              }
+              ...x,
+              quantityMillie: x.quantityMillie + 1000,
+              quantityDisplay: ((x.quantityMillie + 1000) / 1000).toString(),
+            }
             : x
         );
       }
@@ -2807,23 +3576,19 @@ export default function App() {
         }));
 
         if (editingOrderId) {
-          const updated = await invoke<CustomerOrderDetail>("update_customer_order", {
-            input: {
-              orderId: editingOrderId,
-              customerId: orderFormCustomerId.trim() ? orderFormCustomerId.trim() : null,
-              items: payloadItems,
-              notes: orderFormNotes.trim() ? orderFormNotes.trim() : null,
-            } as UpdateCustomerOrderIpcInput,
+          const updated = await ordersService.updateCustomerOrder({
+            orderId: editingOrderId,
+            customerId: orderFormCustomerId.trim() ? orderFormCustomerId.trim() : null,
+            items: payloadItems,
+            notes: orderFormNotes.trim() ? orderFormNotes.trim() : null,
           });
           setSelectedOrderDetail(updated);
           showNotification(`Order ${updated.orderNumber} updated successfully!`, "success");
         } else {
-          const created = await invoke<CustomerOrderDetail>("create_customer_order", {
-            input: {
-              customerId: orderFormCustomerId.trim() ? orderFormCustomerId.trim() : null,
-              items: payloadItems,
-              notes: orderFormNotes.trim() ? orderFormNotes.trim() : null,
-            } as CreateCustomerOrderIpcInput,
+          const created = await ordersService.createCustomerOrder({
+            customerId: orderFormCustomerId.trim() ? orderFormCustomerId.trim() : null,
+            items: payloadItems,
+            notes: orderFormNotes.trim() ? orderFormNotes.trim() : null,
           });
           setSelectedOrderId(created.id);
           setSelectedOrderDetail(created);
@@ -2845,7 +3610,7 @@ export default function App() {
     }
     try {
       if (isTauri) {
-        await invoke("cancel_customer_order", { orderId });
+        await ordersService.cancelCustomerOrder(orderId);
         showNotification("Order cancelled successfully.", "info");
         void loadCustomerOrders();
         void loadOrderDetail(orderId);
@@ -2875,12 +3640,10 @@ export default function App() {
     setPreparingConversion(true);
     try {
       if (isTauri) {
-        const quote = await invoke<PreparedOrderConversionQuote>("prepare_order_conversion", {
-          input: {
-            orderId: convertOrderTarget.id,
-            settlementMode: convertSettlementMode,
-            paymentMethod: convertSettlementMode === "PAID" ? convertPaymentMethod : null,
-          } as PrepareOrderConversionIpcInput,
+        const quote = await ordersService.prepareOrderConversion({
+          orderId: convertOrderTarget.id,
+          settlementMode: convertSettlementMode,
+          paymentMethod: convertSettlementMode === "PAID" ? convertPaymentMethod : null,
         });
         setPreparedOrderConversionQuote(quote);
         setShowConvertOrderModal(false);
@@ -2893,14 +3656,15 @@ export default function App() {
   };
 
   const handleConfirmConversion = async () => {
-    if (!preparedOrderConversionQuote) return;
+    if (!preparedOrderConversionQuote || confirmingConversion) return;
+    const token = preparedOrderConversionQuote.preparationToken;
+    if (activeConfirmTokensRef.current.has(token)) return;
+    activeConfirmTokensRef.current.add(token);
     setConfirmingConversion(true);
     try {
       if (isTauri) {
-        const receipt = await invoke<SaleReceipt>("confirm_order_conversion", {
-          input: {
-            preparationToken: preparedOrderConversionQuote.preparationToken,
-          } as ConfirmOrderConversionIpcInput,
+        const receipt = await ordersService.confirmOrderConversion({
+          preparationToken: token,
         });
         setCompletedSaleReceipt(receipt);
         setPreparedOrderConversionQuote(null);
@@ -2909,10 +3673,12 @@ export default function App() {
         if (selectedOrderId) {
           void loadOrderDetail(selectedOrderId);
         }
+        void loadInitialData();
       }
     } catch (err: any) {
       showNotification(err?.toString() || "Order conversion failed", "error");
     } finally {
+      activeConfirmTokensRef.current.delete(token);
       setConfirmingConversion(false);
     }
   };
@@ -2938,9 +3704,9 @@ export default function App() {
     setReturnsLoading(true);
     try {
       if (isTauri) {
-        const data = await invoke<ReturnSummaryItem[]>("get_returns_summary", {
-          typeFilter: filterType === "CUSTOMER_RETURN" ? "CUSTOMER" : filterType === "SUPPLIER_RETURN" ? "SUPPLIER" : null,
-        });
+        const data = await returnsService.getReturnsSummary(
+          filterType === "CUSTOMER_RETURN" ? "CUSTOMER" : filterType === "SUPPLIER_RETURN" ? "SUPPLIER" : null
+        );
         setReturnsSummary(data);
       }
     } catch (err: any) {
@@ -2955,7 +3721,7 @@ export default function App() {
     setLoadingReturnDetail(true);
     try {
       if (isTauri) {
-        const detail = await invoke<ReturnDetail>("get_return_detail", { returnId });
+        const detail = await returnsService.getReturnDetail(returnId);
         setSelectedReturnDetail(detail);
       }
     } catch (err: any) {
@@ -2969,7 +3735,7 @@ export default function App() {
   const fetchReturnsFormData = async () => {
     try {
       if (isTauri) {
-        const data = await invoke<ReturnsFormData>("get_returns_form_data");
+        const data = await returnsService.getReturnsFormData();
         setReturnsFormData(data);
         return data;
       }
@@ -3063,7 +3829,7 @@ export default function App() {
           reason: "Customer goods return",
           refundPaymentMethod: custReturnRefundMethod,
         };
-        const quote = await invoke<PreparedCustomerReturnQuote>("prepare_customer_return", { input });
+        const quote = await returnsService.prepareCustomerReturn(input);
         setPreparedCustomerReturnQuote(quote);
         setShowCustomerReturnModal(false);
       }
@@ -3075,24 +3841,27 @@ export default function App() {
   };
 
   const handleConfirmCustomerReturn = async () => {
-    if (!preparedCustomerReturnQuote) return;
+    if (!preparedCustomerReturnQuote || confirmingCustReturn) return;
+    const token = preparedCustomerReturnQuote.preparationToken;
+    if (activeConfirmTokensRef.current.has(token)) return;
+    activeConfirmTokensRef.current.add(token);
     setConfirmingCustReturn(true);
     try {
       if (isTauri) {
-        const receipt = await invoke<CustomerReturnReceipt>("confirm_customer_return", {
-          input: {
-            preparationToken: preparedCustomerReturnQuote.preparationToken,
-          } as ConfirmCustomerReturnIpcInput,
+        const receipt = await returnsService.confirmCustomerReturn({
+          preparationToken: token,
         });
         setCompletedCustomerReturnReceipt(receipt);
         setPreparedCustomerReturnQuote(null);
         showNotification(`Customer return confirmed! Receipt #${receipt.returnNumber}`, "success");
         void loadReturnsData(returnsFilter === "ALL" ? null : returnsFilter);
+        void fetchReturnsFormData();
         void loadInitialData();
       }
     } catch (err: any) {
       showNotification(err?.toString() || "Customer return confirmation failed", "error");
     } finally {
+      activeConfirmTokensRef.current.delete(token);
       setConfirmingCustReturn(false);
     }
   };
@@ -3126,7 +3895,7 @@ export default function App() {
       const it = updated[existingIdx]!;
       const step = it.productType === "LOOSE" ? 500 : 1000;
       if (it.quantityMillie + step > prod.currentQuantity) {
-        showNotification(`Cannot exceed current stock (${(prod.currentQuantity / 1000).toFixed(prod.productType === "LOOSE" ? 2 : 0)} ${prod.unit})`, "error");
+        showNotification(`Cannot exceed current stock (${formatStockWithUnit(prod.currentQuantity, prod.unit)})`, "error");
         return;
       }
       it.quantityMillie += step;
@@ -3184,7 +3953,7 @@ export default function App() {
         return;
       }
       if (item.quantityMillie > item.availableStockMillie) {
-        showNotification(`Requested return for "${item.productName}" exceeds available inventory (${(item.availableStockMillie / 1000).toFixed(item.productType === "LOOSE" ? 2 : 0)} ${item.unit}).`, "error");
+        showNotification(`Requested return for "${item.productName}" exceeds available inventory (${formatStockWithUnit(item.availableStockMillie, item.unit)}).`, "error");
         return;
       }
     }
@@ -3200,7 +3969,7 @@ export default function App() {
           })),
           reason: suppReturnReason.trim() ? suppReturnReason.trim() : "Supplier goods return",
         };
-        const quote = await invoke<PreparedSupplierReturnQuote>("prepare_supplier_return", { input });
+        const quote = await returnsService.prepareSupplierReturn(input);
         setPreparedSupplierReturnQuote(quote);
         setShowSupplierReturnModal(false);
       }
@@ -3212,24 +3981,27 @@ export default function App() {
   };
 
   const handleConfirmSupplierReturn = async () => {
-    if (!preparedSupplierReturnQuote) return;
+    if (!preparedSupplierReturnQuote || confirmingSuppReturn) return;
+    const token = preparedSupplierReturnQuote.preparationToken;
+    if (activeConfirmTokensRef.current.has(token)) return;
+    activeConfirmTokensRef.current.add(token);
     setConfirmingSuppReturn(true);
     try {
       if (isTauri) {
-        const receipt = await invoke<SupplierReturnReceipt>("confirm_supplier_return", {
-          input: {
-            preparationToken: preparedSupplierReturnQuote.preparationToken,
-          } as ConfirmSupplierReturnIpcInput,
+        const receipt = await returnsService.confirmSupplierReturn({
+          preparationToken: token,
         });
         setCompletedSupplierReturnReceipt(receipt);
         setPreparedSupplierReturnQuote(null);
         showNotification(`Supplier return confirmed! Receipt #${receipt.returnNumber}`, "success");
         void loadReturnsData(returnsFilter === "ALL" ? null : returnsFilter);
+        void fetchReturnsFormData();
         void loadInitialData();
       }
     } catch (err: any) {
       showNotification(err?.toString() || "Supplier return confirmation failed", "error");
     } finally {
+      activeConfirmTokensRef.current.delete(token);
       setConfirmingSuppReturn(false);
     }
   };
@@ -3254,9 +4026,9 @@ export default function App() {
     setLoadingCorrections(true);
     try {
       if (isTauri) {
-        const formData = await invoke<StockCorrectionsFormData>("get_stock_corrections_form_data");
+        const formData = await stockCorrectionsService.getStockCorrectionsFormData();
         setCorrectionProducts(formData.products);
-        const summary = await invoke<StockCorrectionsSummary>("get_stock_corrections_summary");
+        const summary = await stockCorrectionsService.getStockCorrectionsSummary();
         setCorrectionHistory(summary.corrections);
       }
     } catch (err: any) {
@@ -3300,7 +4072,7 @@ export default function App() {
 
     if (product.currentQuantity + deltaMillie < 0) {
       showNotification(
-        `Adjustment would cause negative inventory (${((product.currentQuantity + deltaMillie) / 1000).toFixed(3)}). Minimum possible stock is 0.`,
+        `Adjustment would cause negative inventory (${formatStockWithUnit(product.currentQuantity + deltaMillie, product.unit)}). Minimum possible stock is 0.`,
         "error"
       );
       return;
@@ -3320,7 +4092,7 @@ export default function App() {
           reason: correctionReason,
           note: correctionNote.trim(),
         };
-        const quote = await invoke<PreparedStockCorrectionQuote>("prepare_stock_correction", { input: payload });
+        const quote = await stockCorrectionsService.prepareStockCorrection(payload);
         setPreparedCorrectionQuote(quote);
       }
     } catch (err: any) {
@@ -3331,14 +4103,17 @@ export default function App() {
   };
 
   const handleConfirmStockCorrection = async () => {
-    if (!preparedCorrectionQuote) return;
+    if (!preparedCorrectionQuote || confirmingCorrection) return;
+    const token = preparedCorrectionQuote.preparationToken;
+    if (activeConfirmTokensRef.current.has(token)) return;
+    activeConfirmTokensRef.current.add(token);
     setConfirmingCorrection(true);
     try {
       if (isTauri) {
         const payload: ConfirmStockCorrectionIpcInput = {
-          preparationToken: preparedCorrectionQuote.preparationToken,
+          preparationToken: token,
         };
-        const receipt = await invoke<StockCorrectionReceipt>("confirm_stock_correction", { input: payload });
+        const receipt = await stockCorrectionsService.confirmStockCorrection(payload);
         setCompletedCorrectionReceipt(receipt);
         setPreparedCorrectionQuote(null);
         setSelectedCorrectionProductId("");
@@ -3352,6 +4127,7 @@ export default function App() {
     } catch (err: any) {
       showNotification(err?.toString() || "Stock correction confirmation failed", "error");
     } finally {
+      activeConfirmTokensRef.current.delete(token);
       setConfirmingCorrection(false);
     }
   };
@@ -3375,7 +4151,7 @@ export default function App() {
     setLoadingBackups(true);
     try {
       if (isTauri) {
-        const res = await invoke<BackupStatusDto>("get_backup_status");
+        const res = await backupService.getBackupStatus();
         setBackupSettings(res.settings);
         setBackupsList(res.backups);
       }
@@ -3390,9 +4166,7 @@ export default function App() {
     setTogglingAutoBackup(true);
     try {
       if (isTauri) {
-        const updated = await invoke<BackupSettings>("toggle_auto_backup", {
-          input: { enabled: newEnabled } as ToggleAutoBackupInput,
-        });
+        const updated = await backupService.toggleAutoBackup({ enabled: newEnabled });
         setBackupSettings(updated);
         showNotification(
           `Auto-backup ${updated.autoBackupEnabled ? "enabled (retains 7 latest backups)" : "disabled"}`,
@@ -3413,8 +4187,8 @@ export default function App() {
     setCreatingBackup(true);
     try {
       if (isTauri) {
-        const meta = await invoke<BackupMetadata>("create_manual_backup", {
-          input: { note: manualBackupNote.trim() || undefined } as CreateManualBackupInput,
+        const meta = await backupService.createManualBackup({
+          note: manualBackupNote.trim() || undefined,
         });
         showNotification(`Manual backup snapshot created: ${meta.fileName}`, "success");
         setShowCreateBackupModal(false);
@@ -3439,8 +4213,8 @@ export default function App() {
     setShowValidationModal(true);
     try {
       if (isTauri) {
-        const report = await invoke<BackupValidationResult>("validate_backup", {
-          input: { fileName: backup.fileName } as ValidateBackupInput,
+        const report = await backupService.validateBackup({
+          fileName: backup.fileName,
         });
         setValidationReport(report);
       } else {
@@ -3471,8 +4245,8 @@ export default function App() {
     setRestoreValidationReport(null);
     try {
       if (isTauri) {
-        const report = await invoke<BackupValidationResult>("validate_backup", {
-          input: { fileName: backup.fileName } as ValidateBackupInput,
+        const report = await backupService.validateBackup({
+          fileName: backup.fileName,
         });
         setRestoreValidationReport(report);
       } else {
@@ -3504,8 +4278,8 @@ export default function App() {
     setRestoringBackup(true);
     try {
       if (isTauri) {
-        const res = await invoke<RestoreBackupResult>("restore_backup", {
-          input: { fileName: restoreCandidate.fileName } as RestoreBackupInput,
+        const res = await backupService.restoreBackup({
+          fileName: restoreCandidate.fileName,
         });
         showNotification(
           `Database restored successfully! Verified ${res.totalRecords} records across all tables.`,
@@ -3543,9 +4317,100 @@ export default function App() {
     );
   });
 
+  const renderImportLicenseModal = () =>
+    showImportLicenseModal ? (
+      <div className="modal-backdrop">
+        <div className="modal-content" style={{ maxWidth: "560px", width: "90%" }}>
+          <div className="modal-header">
+            <h3 style={{ margin: 0, fontSize: "1.1rem" }}>Import Cryptographic License</h3>
+            <button
+              type="button"
+              className="btn-icon"
+              aria-label="Close modal"
+              onClick={() => {
+                setShowImportLicenseModal(false);
+                setLicenseInputText("");
+              }}
+            >
+              ✕
+            </button>
+          </div>
+          <div className="modal-body" style={{ display: "flex", flexDirection: "column", gap: "1rem" }}>
+            <p style={{ margin: 0, fontSize: "0.85rem", color: "var(--text-secondary)", lineHeight: 1.5 }}>
+              Paste the signed JSON license grant or compact license token issued for this merchant account. The license will be verified offline using the embedded Ed25519 public key.
+            </p>
+            <textarea
+              value={licenseInputText}
+              onChange={(e) => setLicenseInputText(e.target.value)}
+              placeholder='{"license_id":"lic_...","merchant_account_id":"...","signature":"..."}'
+              rows={8}
+              style={{
+                width: "100%",
+                fontFamily: "var(--font-mono)",
+                fontSize: "0.8rem",
+                padding: "0.75rem",
+                borderRadius: "6px",
+                border: "1px solid var(--border-medium)",
+                background: "var(--bg-input)",
+                color: "var(--text-primary)",
+                resize: "vertical",
+              }}
+            />
+          </div>
+          <div className="modal-footer" style={{ display: "flex", justifyContent: "flex-end", gap: "0.6rem" }}>
+            <button
+              type="button"
+              className="btn btn-secondary"
+              disabled={isImportingLicense}
+              onClick={() => {
+                setShowImportLicenseModal(false);
+                setLicenseInputText("");
+              }}
+            >
+              Cancel
+            </button>
+            <button
+              type="button"
+              className="btn btn-primary"
+              disabled={isImportingLicense || !licenseInputText.trim()}
+              onClick={() => void handleImportLicense()}
+            >
+              {isImportingLicense ? "Verifying..." : "Verify & Activate License"}
+            </button>
+          </div>
+        </div>
+      </div>
+    ) : null;
+
   // ==============================================================================================
   // RENDER UI
   // ==============================================================================================
+
+  if (surfaceView === "control_center") {
+    return (
+      <ErrorBoundary
+        scopeLabel="Platform Control Center"
+        resetKeys={[surfaceView]}
+        onReturnToSafeWorkspace={() => setSurfaceView("shop")}
+        safeWorkspaceLabel="Return to Store Workspace"
+      >
+        <ControlCenterWorkspace onExitControlCenter={() => setSurfaceView("shop")} />
+      </ErrorBoundary>
+    );
+  }
+
+  if (surfaceView === "sync_dashboard") {
+    return (
+      <ErrorBoundary
+        scopeLabel="Sync Dashboard"
+        resetKeys={[surfaceView]}
+        onReturnToSafeWorkspace={() => setSurfaceView("shop")}
+        safeWorkspaceLabel="Return to Store Workspace"
+      >
+        <SyncDashboard onClose={() => setSurfaceView("shop")} />
+      </ErrorBoundary>
+    );
+  }
 
   if (authState === "INITIALIZING") {
     return (
@@ -3559,6 +4424,41 @@ export default function App() {
           </div>
           <div className="onboarding-title">Merchant OS</div>
           <div className="onboarding-subtitle">Initializing sovereign database...</div>
+        </div>
+      </div>
+    );
+  }
+
+  if (authState === "ERROR") {
+    return (
+      <div className="viewport-container onboarding-center">
+        <div className="ambient-grid" />
+        <div className="onboarding-card" style={{ maxWidth: "520px" }}>
+          <div className="onboarding-header">
+            <div className="onboarding-badge" style={{ background: "rgba(239, 68, 68, 0.15)", color: "var(--accent-rose)" }}>
+              STARTUP ERROR
+            </div>
+            <h1 className="onboarding-title">Unable to Initialize Store</h1>
+            <p className="onboarding-subtitle">
+              Merchant OS could not verify the local database or authentication state. Access remains locked to protect store integrity.
+            </p>
+          </div>
+          {authInitError && (
+            <div className="onboarding-error-alert">
+              <span>⚠️</span>
+              <span>{authInitError}</span>
+            </div>
+          )}
+          <button
+            type="button"
+            className="onboarding-submit-btn"
+            onClick={() => {
+              setAuthState("INITIALIZING");
+              void checkAuthAndInit();
+            }}
+          >
+            Retry Initialization
+          </button>
         </div>
       </div>
     );
@@ -3639,52 +4539,215 @@ export default function App() {
         <div className="ambient-grid" />
         <div className="onboarding-card">
           <div className="onboarding-header">
-            <div className="onboarding-badge">LOGIN</div>
-            <h1 className="onboarding-title">Welcome Back</h1>
-            <p className="onboarding-subtitle">Sign in to your Merchant OS administrator account.</p>
+            <div className="onboarding-badge">MERCHANT OS</div>
+            <h1 className="onboarding-title">Welcome</h1>
+            <p className="onboarding-subtitle">Sign in to your merchant terminal.</p>
           </div>
 
-          {loginError && (
-            <div className="onboarding-error-alert">
-              <span>⚠️</span>
-              <span>{loginError}</span>
+          {/* Mode Switcher Tabs */}
+          <div className="onboarding-nav-tabs">
+            <button
+              type="button"
+              className={`onboarding-nav-tab ${loginMode === "otp" ? "active" : ""}`}
+              onClick={() => {
+                setLoginMode("otp");
+                setLoginError(null);
+                setOtpError(null);
+              }}
+            >
+              📱 Mobile OTP
+            </button>
+            <button
+              type="button"
+              className={`onboarding-nav-tab ${loginMode === "password" ? "active" : ""}`}
+              onClick={() => {
+                setLoginMode("password");
+                setLoginError(null);
+                setOtpError(null);
+              }}
+            >
+              🔑 Password
+            </button>
+          </div>
+
+          {loginMode === "otp" ? (
+            <div>
+              {otpError && (
+                <div className="onboarding-error-alert">
+                  <span>⚠️</span>
+                  <span>{otpError}</span>
+                </div>
+              )}
+              {otpSuccessMsg && (
+                <div className="onboarding-success-alert">
+                  <span>✉️</span>
+                  <span>{otpSuccessMsg}</span>
+                </div>
+              )}
+
+              {otpStep === "mobile" ? (
+                <form onSubmit={handleRequestOtp}>
+                  <div className="onboarding-field">
+                    <label htmlFor="login-mobile">Registered Mobile Number</label>
+                    <input
+                      id="login-mobile"
+                      type="tel"
+                      value={mobileInput}
+                      onChange={(e) => setMobileInput(e.target.value)}
+                      placeholder="+91 98765 43210"
+                      autoFocus
+                      disabled={otpLoading}
+                    />
+                    <small style={{ color: "#94a3b8", fontSize: "11px", marginTop: "4px", display: "block" }}>
+                      Supports Indian 10-digit mobile or international format (+E.164).
+                    </small>
+                  </div>
+
+                  <button
+                    type="submit"
+                    className="onboarding-submit-btn"
+                    disabled={otpLoading || !mobileInput.trim()}
+                  >
+                    {otpLoading ? "Sending OTP..." : "Send Verification Code"}
+                  </button>
+                </form>
+              ) : (
+                <form onSubmit={handleVerifyOtp}>
+                  <div className="onboarding-field">
+                    <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: "6px" }}>
+                      <label htmlFor="login-otp">6-Digit Code</label>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setOtpStep("mobile");
+                          setOtpCodeInput("");
+                          setOtpError(null);
+                          setOtpSuccessMsg(null);
+                        }}
+                        style={{
+                          background: "none",
+                          border: "none",
+                          color: "#2563eb",
+                          fontSize: "12px",
+                          cursor: "pointer",
+                          padding: 0,
+                          fontWeight: 500,
+                        }}
+                      >
+                        Change Number
+                      </button>
+                    </div>
+                    <input
+                      id="login-otp"
+                      type="text"
+                      maxLength={6}
+                      value={otpCodeInput}
+                      onChange={(e) => setOtpCodeInput(e.target.value.replace(/\D/g, "").slice(0, 6))}
+                      placeholder="• • • • • •"
+                      className="otp-code-input"
+                      autoFocus
+                      disabled={otpLoading}
+                      autoComplete="one-time-code"
+                    />
+                  </div>
+
+                  <div className="onboarding-resend-row">
+                    {otpCooldown > 0 ? (
+                      <span style={{ color: "#94a3b8", fontSize: "12px" }}>
+                        Resend code in {otpCooldown}s
+                      </span>
+                    ) : (
+                      <button
+                        type="button"
+                        onClick={handleRequestOtp}
+                        disabled={otpLoading}
+                        style={{
+                          background: "none",
+                          border: "none",
+                          color: "#2563eb",
+                          fontSize: "12px",
+                          cursor: "pointer",
+                          padding: 0,
+                          fontWeight: 600,
+                        }}
+                      >
+                        Resend Code
+                      </button>
+                    )}
+                  </div>
+
+                  <button
+                    type="submit"
+                    className="onboarding-submit-btn"
+                    disabled={otpLoading || otpCodeInput.trim().length !== 6}
+                  >
+                    {otpLoading ? "Verifying..." : "Verify & Sign In"}
+                  </button>
+                </form>
+              )}
+            </div>
+          ) : (
+            <div>
+              {loginError && (
+                <div className="onboarding-error-alert">
+                  <span>⚠️</span>
+                  <span>{loginError}</span>
+                </div>
+              )}
+
+              <form onSubmit={handleLogin}>
+                <div className="onboarding-field">
+                  <label htmlFor="login-username">Username</label>
+                  <input
+                    id="login-username"
+                    type="text"
+                    value={loginUsername}
+                    onChange={(e) => setLoginUsername(e.target.value)}
+                    placeholder="Username"
+                    autoFocus
+                    disabled={loggingIn}
+                  />
+                </div>
+
+                <div className="onboarding-field">
+                  <label htmlFor="login-password">Password</label>
+                  <input
+                    id="login-password"
+                    type="password"
+                    value={loginPassword}
+                    onChange={(e) => setLoginPassword(e.target.value)}
+                    placeholder="Password"
+                    disabled={loggingIn}
+                  />
+                </div>
+
+                <button
+                  type="submit"
+                  className="onboarding-submit-btn"
+                  disabled={loggingIn}
+                >
+                  {loggingIn ? "Signing In..." : "Sign In"}
+                </button>
+              </form>
             </div>
           )}
 
-          <form onSubmit={handleLogin}>
-            <div className="onboarding-field">
-              <label htmlFor="login-username">Username</label>
-              <input
-                id="login-username"
-                type="text"
-                value={loginUsername}
-                onChange={(e) => setLoginUsername(e.target.value)}
-                placeholder="Username"
-                autoFocus
-                disabled={loggingIn}
-              />
-            </div>
-
-            <div className="onboarding-field">
-              <label htmlFor="login-password">Password</label>
-              <input
-                id="login-password"
-                type="password"
-                value={loginPassword}
-                onChange={(e) => setLoginPassword(e.target.value)}
-                placeholder="Password"
-                disabled={loggingIn}
-              />
-            </div>
-
+          <div style={{ marginTop: "16px", textAlign: "center" }}>
             <button
-              type="submit"
-              className="onboarding-submit-btn"
-              disabled={loggingIn}
+              type="button"
+              onClick={() => setSurfaceView("control_center")}
+              style={{
+                background: "none",
+                border: "none",
+                color: "#94a3b8",
+                fontSize: "12px",
+                cursor: "pointer",
+                textDecoration: "underline",
+              }}
             >
-              {loggingIn ? "Signing In..." : "Sign In"}
+              🛡️ Platform Control Center Access
             </button>
-          </form>
+          </div>
         </div>
       </div>
     );
@@ -3760,6 +4823,285 @@ export default function App() {
     );
   }
 
+  // --- TASK 2: Mandatory Subscription Selection Onboarding Gate ---
+  if (authState === "AUTHENTICATED" && !showBusinessOnboarding && subscriptionGateStatus !== "UNLOCKED") {
+    const isEmployee = currentUser?.role === "EMPLOYEE";
+    const isExpired = subscriptionGateStatus === "EXPIRED";
+    const isGateError = subscriptionGateStatus === "ERROR";
+    const isTrialEligible = subscriptionOverview?.isTrialEligible !== false;
+
+    return (
+      <div className="viewport-container onboarding-center" style={{ minHeight: "100vh", overflowY: "auto", padding: "2rem 1rem" }}>
+        <div className="ambient-grid" />
+        <div className="onboarding-card" style={{ maxWidth: "820px", width: "100%", margin: "auto" }}>
+
+          <div className="onboarding-header" style={{ marginBottom: "1.5rem" }}>
+            <div className="onboarding-badge" style={{ background: (isExpired || isGateError) ? "rgba(239, 68, 68, 0.15)" : "rgba(16, 185, 129, 0.15)", color: (isExpired || isGateError) ? "var(--accent-rose)" : "var(--accent-emerald)" }}>
+              {isGateError ? "VERIFICATION ERROR" : isExpired ? "SUBSCRIPTION EXPIRED" : "STEP 3 OF 3: SUBSCRIPTION MANDATORY"}
+            </div>
+            <h1 className="onboarding-title" style={{ fontSize: "1.6rem", marginTop: "0.5rem" }}>
+              {isGateError ? "Unable to Verify Store License" : isExpired ? "Renew Store Subscription" : "Choose Your Store Plan"}
+            </h1>
+            <p className="onboarding-subtitle" style={{ maxWidth: "600px", margin: "0.5rem auto 0" }}>
+              {isGateError
+                ? "A local database or backend error prevented entitlement verification. Resolve or retry verification below to continue safely."
+                : isExpired
+                  ? "Your active subscription period has concluded. Select an available plan, activate the Free offline tier, or import an authorized license to restore store operations."
+                  : "A plan or evaluation trial selection is required before accessing the Merchant OS terminal dashboard. Choose your preferred plan below to complete store onboarding."}
+            </p>
+          </div>
+
+          {onboardingSubError && (
+            <div className="onboarding-error-alert" style={{ marginBottom: "1.25rem" }}>
+              <span>⚠️</span>
+              <span>{onboardingSubError}</span>
+            </div>
+          )}
+
+          {isGateError ? (
+            <div style={{ textAlign: "center", padding: "1.5rem", background: "var(--bg-secondary)", borderRadius: "8px", border: "1px solid var(--border-subtle)", display: "flex", justifyContent: "center", gap: "0.75rem", flexWrap: "wrap" }}>
+              <button
+                type="button"
+                className="btn btn-primary"
+                disabled={loadingSubscription}
+                onClick={() => void evaluateSubscriptionGate()}
+                style={{ padding: "0.65rem 1.5rem", fontWeight: 600 }}
+              >
+                {loadingSubscription ? "Retrying..." : "Retry Verification"}
+              </button>
+              <button
+                type="button"
+                className="btn btn-secondary"
+                onClick={() => void handleLogout()}
+                style={{ padding: "0.65rem 1.5rem" }}
+              >
+                Sign Out
+              </button>
+            </div>
+          ) : isEmployee ? (
+            <div style={{ textAlign: "center", padding: "2rem 1.5rem", background: "var(--bg-secondary)", borderRadius: "8px", border: "1px solid var(--border-subtle)" }}>
+              <div style={{ fontSize: "2.5rem", marginBottom: "0.75rem" }}>🔒</div>
+              <h3 style={{ margin: "0 0 0.5rem 0", color: "var(--text-primary)" }}>Terminal Access Restricted</h3>
+              <p style={{ margin: "0 0 1.5rem 0", color: "var(--text-secondary)", fontSize: "0.9rem", lineHeight: 1.5 }}>
+                Your merchant account currently requires active subscription selection or renewal.
+                As an employee, subscription management is reserved for the store administrator or business owner.
+                Please contact your store owner to complete plan selection.
+              </p>
+              <button
+                type="button"
+                className="btn btn-secondary"
+                onClick={() => void handleLogout()}
+                style={{ padding: "0.6rem 1.5rem", fontSize: "0.9rem" }}
+              >
+                Sign Out & Switch Account
+              </button>
+            </div>
+          ) : (
+            <div>
+              {/* Store Summary Banner */}
+              <div style={{
+                display: "flex",
+                justifyContent: "space-between",
+                alignItems: "center",
+                padding: "0.75rem 1rem",
+                background: "var(--bg-secondary)",
+                borderRadius: "6px",
+                border: "1px solid var(--border-subtle)",
+                marginBottom: "1.5rem",
+                fontSize: "0.85rem",
+              }}>
+                <div>
+                  <span style={{ color: "var(--text-secondary)" }}>Configured Store: </span>
+                  <span style={{ fontWeight: 600, color: "var(--text-primary)" }}>{businessProfile?.name || "Local Retail Store"}</span>
+                </div>
+                <div>
+                  <span style={{ color: "var(--text-secondary)" }}>Administrator: </span>
+                  <span style={{ fontWeight: 600, color: "var(--text-primary)" }}>{currentUser?.username || "Admin"}</span>
+                </div>
+              </div>
+
+              {/* Plans Grid */}
+              <div style={{
+                display: "grid",
+                gridTemplateColumns: "repeat(auto-fit, minmax(230px, 1fr))",
+                gap: "1.25rem",
+                marginBottom: "1.5rem",
+              }}>
+                {/* 1. Free Sovereign Plan */}
+                <div style={{
+                  background: "var(--bg-secondary)",
+                  border: "1px solid var(--border-subtle)",
+                  borderRadius: "8px",
+                  padding: "1.25rem",
+                  display: "flex",
+                  flexDirection: "column",
+                  justifyContent: "space-between",
+                }}>
+                  <div>
+                    <div style={{ fontSize: "0.75rem", fontWeight: 700, color: "var(--text-secondary)", textTransform: "uppercase", letterSpacing: "0.05em" }}>
+                      SOVEREIGN CORE
+                    </div>
+                    <h3 style={{ margin: "0.3rem 0 0.5rem", fontSize: "1.2rem", color: "var(--text-primary)" }}>Free Plan</h3>
+                    <div style={{ fontSize: "1.4rem", fontWeight: 700, color: "var(--accent-emerald)", marginBottom: "0.75rem" }}>
+                      ₹0 <span style={{ fontSize: "0.8rem", fontWeight: 400, color: "var(--text-secondary)" }}>/ Forever</span>
+                    </div>
+                    <ul style={{ margin: "0 0 1.25rem 0", paddingLeft: "1.1rem", fontSize: "0.82rem", color: "var(--text-secondary)", lineHeight: 1.6 }}>
+                      <li>Full sovereign offline POS</li>
+                      <li>Local inventory & catalog</li>
+                      <li>Customer ledger & credit</li>
+                      <li>Local encrypted backups</li>
+                    </ul>
+                  </div>
+                  <button
+                    type="button"
+                    className="btn btn-secondary"
+                    disabled={isActivatingOnboardingSub}
+                    onClick={() => void handleOnboardingActivatePlan("FREE")}
+                    style={{ width: "100%", padding: "0.65rem", fontWeight: 600 }}
+                  >
+                    {isActivatingOnboardingSub ? "Activating..." : "Activate Free Tier"}
+                  </button>
+                </div>
+
+                {/* 2. 14-Day Free Trial (Recommended) */}
+                <div style={{
+                  background: "linear-gradient(180deg, rgba(16, 185, 129, 0.08) 0%, var(--bg-secondary) 100%)",
+                  border: "2px solid var(--accent-emerald)",
+                  borderRadius: "8px",
+                  padding: "1.25rem",
+                  display: "flex",
+                  flexDirection: "column",
+                  justifyContent: "space-between",
+                  position: "relative",
+                }}>
+                  <div style={{
+                    position: "absolute",
+                    top: "-11px",
+                    right: "12px",
+                    background: "var(--accent-emerald)",
+                    color: "#0f172a",
+                    fontWeight: 800,
+                    fontSize: "0.7rem",
+                    padding: "2px 8px",
+                    borderRadius: "4px",
+                    letterSpacing: "0.05em",
+                    textTransform: "uppercase",
+                  }}>
+                    RECOMMENDED
+                  </div>
+                  <div>
+                    <div style={{ fontSize: "0.75rem", fontWeight: 700, color: "var(--accent-emerald)", textTransform: "uppercase", letterSpacing: "0.05em" }}>
+                      FULL ACCESS EVALUATION
+                    </div>
+                    <h3 style={{ margin: "0.3rem 0 0.5rem", fontSize: "1.2rem", color: "var(--text-primary)" }}>14-Day Free Trial</h3>
+                    <div style={{ fontSize: "1.4rem", fontWeight: 700, color: "var(--text-primary)", marginBottom: "0.75rem" }}>
+                      Free <span style={{ fontSize: "0.8rem", fontWeight: 400, color: "var(--text-secondary)" }}>/ 14 Days</span>
+                    </div>
+                    <ul style={{ margin: "0 0 1.25rem 0", paddingLeft: "1.1rem", fontSize: "0.82rem", color: "var(--text-secondary)", lineHeight: 1.6 }}>
+                      <li>Everything in Free tier</li>
+                      <li>Multi-device terminal pairing</li>
+                      <li>Offline cloud sync engine</li>
+                      <li>No payment method required</li>
+                    </ul>
+                  </div>
+                  {isTrialEligible ? (
+                    <button
+                      type="button"
+                      className="btn btn-primary"
+                      disabled={isActivatingOnboardingSub}
+                      onClick={() => void handleOnboardingActivatePlan("TRIAL")}
+                      style={{ width: "100%", padding: "0.65rem", fontWeight: 600 }}
+                    >
+                      {isActivatingOnboardingSub ? "Starting Trial..." : "🚀 Start 14-Day Free Trial"}
+                    </button>
+                  ) : (
+                    <button
+                      type="button"
+                      className="btn btn-secondary"
+                      disabled
+                      style={{ width: "100%", padding: "0.65rem", opacity: 0.6 }}
+                    >
+                      Trial Already Utilized
+                    </button>
+                  )}
+                </div>
+
+                {/* 3. Professional Commercial Tier */}
+                <div style={{
+                  background: "var(--bg-secondary)",
+                  border: "1px solid var(--border-subtle)",
+                  borderRadius: "8px",
+                  padding: "1.25rem",
+                  display: "flex",
+                  flexDirection: "column",
+                  justifyContent: "space-between",
+                }}>
+                  <div>
+                    <div style={{ fontSize: "0.75rem", fontWeight: 700, color: "var(--text-secondary)", textTransform: "uppercase", letterSpacing: "0.05em" }}>
+                      HIGH-THROUGHPUT
+                    </div>
+                    <h3 style={{ margin: "0.3rem 0 0.5rem", fontSize: "1.2rem", color: "var(--text-primary)" }}>Pro Plan</h3>
+                    <div style={{ fontSize: "1.4rem", fontWeight: 700, color: "var(--text-primary)", marginBottom: "0.75rem" }}>
+                      ₹999 <span style={{ fontSize: "0.8rem", fontWeight: 400, color: "var(--text-secondary)" }}>/ Month</span>
+                    </div>
+                    <ul style={{ margin: "0 0 1.25rem 0", paddingLeft: "1.1rem", fontSize: "0.82rem", color: "var(--text-secondary)", lineHeight: 1.6 }}>
+                      <li>Advanced stock intelligence</li>
+                      <li>Multi-workstation sync</li>
+                      <li>Control Center access</li>
+                      <li>Priority cloud backups</li>
+                    </ul>
+                  </div>
+                  <button
+                    type="button"
+                    className="btn btn-secondary"
+                    disabled={isActivatingOnboardingSub}
+                    onClick={() => void handleOnboardingActivatePlan("PRO")}
+                    style={{ width: "100%", padding: "0.65rem" }}
+                  >
+                    Select Pro Plan
+                  </button>
+                </div>
+              </div>
+
+              {/* License Import and Alternate Options */}
+              <div style={{
+                textAlign: "center",
+                padding: "0.75rem",
+                borderTop: "1px solid var(--border-subtle)",
+                fontSize: "0.85rem",
+                color: "var(--text-secondary)",
+                display: "flex",
+                justifyContent: "space-between",
+                alignItems: "center",
+                flexWrap: "wrap",
+                gap: "0.75rem",
+              }}>
+                <div>
+                  Already have a cryptographically signed license?{" "}
+                  <button
+                    type="button"
+                    onClick={() => setShowImportLicenseModal(true)}
+                    style={{ background: "none", border: "none", color: "var(--accent-emerald)", cursor: "pointer", fontWeight: 600, textDecoration: "underline" }}
+                  >
+                    Import License Key
+                  </button>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => void handleLogout()}
+                  style={{ background: "none", border: "none", color: "var(--text-secondary)", cursor: "pointer", fontSize: "0.8rem" }}
+                >
+                  Log Out
+                </button>
+              </div>
+            </div>
+          )}
+        </div>
+        {renderImportLicenseModal()}
+      </div>
+    );
+  }
+
   return (
     <div className="viewport-container">
       <div className="ambient-grid" />
@@ -3779,7 +5121,7 @@ export default function App() {
               <path strokeLinecap="round" strokeLinejoin="round" d="M13 10V3L4 14h7v7l9-11h-7z" />
             </svg>
           </div>
-          <div>
+          <div className="header-brand-text">
             <div className="header-title">Merchant OS</div>
             <div className="header-subtitle">Local Sovereign POS & Business Engine</div>
           </div>
@@ -3824,7 +5166,10 @@ export default function App() {
           {isPermitted("SALES") && (
             <button
               className={`nav-tab-btn ${activeTab === "pos" ? "active" : ""}`}
-              onClick={() => setActiveTab("pos")}
+              onClick={() => {
+                setActiveTab("pos");
+                void loadPosProducts();
+              }}
             >
               <span>Sales / POS</span>
               <span className="tab-badge">{posLoading ? "..." : "F2"}</span>
@@ -3834,7 +5179,10 @@ export default function App() {
           {isPermitted("PURCHASES") && (
             <button
               className={`nav-tab-btn ${activeTab === "purchases" ? "active" : ""}`}
-              onClick={() => setActiveTab("purchases")}
+              onClick={() => {
+                setActiveTab("purchases");
+                void loadPurchaseProducts();
+              }}
             >
               <span>Purchases</span>
               {loadingPurchases && <span className="tab-badge">...</span>}
@@ -4017,6 +5365,33 @@ export default function App() {
                   18
                 </span>
               </button>
+
+              <button
+                className={`nav-tab-btn ${activeTab === "devices" ? "active" : ""}`}
+                onClick={() => {
+                  setActiveTab("devices");
+                  void loadDevices();
+                }}
+              >
+                <span>Devices</span>
+                <span className="tab-badge" style={{ background: "rgba(59, 130, 246, 0.2)", color: "#60a5fa" }}>
+                  {devicesList.length}
+                </span>
+              </button>
+
+              <button
+                className={`nav-tab-btn ${activeTab === "subscription" ? "active" : ""}`}
+                onClick={() => {
+                  setActiveTab("subscription");
+                  void loadSubscriptionOverview();
+                  void loadLicenseOverview();
+                }}
+              >
+                <span>Subscription</span>
+                <span className="tab-badge" style={{ background: "rgba(16, 185, 129, 0.2)", color: "#34d399" }}>
+                  {subscriptionOverview?.effectiveSubscriptionStatus || "PRO"}
+                </span>
+              </button>
             </>
           )}
         </div>
@@ -4046,11 +5421,94 @@ export default function App() {
             </div>
           )}
           <div className="build-badge">Merchant OS v0.1.0</div>
-          <div className="status-pill status-pill-sqlite">
-            <span className="pulse-dot" />
-            <span>{systemStatus.database}</span>
-          </div>
-          <div className="status-pill status-pill-offline">
+          <button
+            type="button"
+            onClick={() => setSurfaceView("sync_dashboard")}
+            className="header-action-btn"
+            title="Open Cloud Sync Engine & Health Dashboard"
+          >
+            <svg
+              className="header-action-icon"
+              viewBox="0 0 24 24"
+              fill="none"
+              stroke="currentColor"
+              strokeWidth="2"
+              strokeLinecap="round"
+              strokeLinejoin="round"
+              aria-hidden="true"
+            >
+              <path d="M21 12a9 9 0 0 0-9-9 9.75 9.75 0 0 0-6.74 2.74L3 8" />
+              <path d="M3 3v5h5" />
+              <path d="M3 12a9 9 0 0 0 9 9 9.75 9.75 0 0 0 6.74-2.74L21 16" />
+              <path d="M16 16h5v5" />
+            </svg>
+            <span>Sync Dashboard</span>
+          </button>
+          <button
+            type="button"
+            onClick={() => setSurfaceView("control_center")}
+            className="header-action-btn"
+            title="Switch to Merchant OS Platform Control Center (Platform Admins Only)"
+          >
+            <svg
+              className="header-action-icon"
+              viewBox="0 0 24 24"
+              fill="none"
+              stroke="currentColor"
+              strokeWidth="2"
+              strokeLinecap="round"
+              strokeLinejoin="round"
+              aria-hidden="true"
+            >
+              <path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z" />
+            </svg>
+            <span>Platform Control Center</span>
+          </button>
+          <button
+            type="button"
+            onClick={() => {
+              setIsNotificationCenterOpen(true);
+              void loadNotifications();
+            }}
+            className="header-action-btn"
+            title="Customer Order Notifications (Customer Orders arrived via WhatsApp or Local Store)"
+          >
+            <svg
+              className="header-action-icon"
+              viewBox="0 0 24 24"
+              fill="none"
+              stroke="currentColor"
+              strokeWidth="2"
+              strokeLinecap="round"
+              strokeLinejoin="round"
+              aria-hidden="true"
+            >
+              <path d="M18 8a6 6 0 0 0-12 0c0 7-3 9-3 9h18s-3-2-3-9" />
+              <path d="M13.73 21a2 2 0 0 1-3.46 0" />
+            </svg>
+            <span>Notifications</span>
+            {unreadNotificationsCount > 0 && (
+              <span className="header-notify-count">
+                {unreadNotificationsCount}
+              </span>
+            )}
+          </button>
+          {(() => {
+            const dbStatus = formatDatabaseStatusDisplay(systemStatus.database);
+            return (
+              <div
+                className={`status-pill ${dbStatus.isReady ? "status-pill-sqlite" : "status-pill-error"}`}
+                title={dbStatus.tooltip}
+              >
+                <span className="pulse-dot" />
+                <span>{dbStatus.label}</span>
+              </div>
+            );
+          })()}
+          <div
+            className="status-pill status-pill-offline"
+            title="Merchant OS works offline-first using local shop storage without requiring an internet connection"
+          >
             <span>OFFLINE-FIRST</span>
           </div>
           {currentUser && (
@@ -4072,6 +5530,19 @@ export default function App() {
       {/* ======================================================================================== */}
       {/* FEATURE 1: DASHBOARD WORKSPACE */}
       {/* ======================================================================================== */}
+      <ErrorBoundary
+        scopeLabel="Store Workspace"
+        resetKeys={[activeTab]}
+        onReturnToSafeWorkspace={() => {
+          const fallbackTab = isPermitted("DASHBOARD")
+            ? "dashboard"
+            : isPermitted("SALES")
+              ? "pos"
+              : "products";
+          setActiveTab(fallbackTab);
+        }}
+        safeWorkspaceLabel="Return to Safe Workspace"
+      >
       {activeTab === "dashboard" && (
         <main className="dashboard-workspace">
           {/* Header Bar */}
@@ -4219,17 +5690,24 @@ export default function App() {
                 <div className="kpi-meta-row">
                   <span className="kpi-meta-item">{dashboardSummary.todaySales.totalSalesCount} order{dashboardSummary.todaySales.totalSalesCount === 1 ? "" : "s"}</span>
                   <span className="kpi-meta-sep">•</span>
-                  <span className="kpi-meta-item text-emerald">₹{(dashboardSummary.todaySales.paidAmountCents / 100).toFixed(0)} paid</span>
+                  <span className="kpi-meta-item text-emerald">{formatDashboardSubRupeeAmount(dashboardSummary.todaySales.paidAmountCents)} paid</span>
                   {dashboardSummary.todaySales.creditAmountCents > 0 && (
                     <>
                       <span className="kpi-meta-sep">•</span>
-                      <span className="kpi-meta-item text-amber">₹{(dashboardSummary.todaySales.creditAmountCents / 100).toFixed(0)} credit</span>
+                      <span className="kpi-meta-item text-amber">{formatDashboardSubRupeeAmount(dashboardSummary.todaySales.creditAmountCents)} credit</span>
                     </>
                   )}
                 </div>
-                <button type="button" className="kpi-quick-link" onClick={() => setActiveTab("pos")}>
-                  Open Register &rarr;
-                </button>
+                <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: "0.5rem", flexWrap: "wrap" }}>
+                  <button type="button" className="kpi-quick-link" onClick={() => setActiveTab("pos")}>
+                    Open Register &rarr;
+                  </button>
+                  {isPermitted("REPORTS") && (
+                    <button type="button" className="kpi-quick-link" onClick={handleOpenDailyReport}>
+                      Daily Summary &rarr;
+                    </button>
+                  )}
+                </div>
               </div>
 
               {/* Card 2: Stock Alerts */}
@@ -4283,8 +5761,12 @@ export default function App() {
                   <div className="kpi-icon-pill icon-amber">💳</div>
                 </div>
                 <div className="kpi-primary-val text-amber">
-                  ₹{(dashboardSummary.moneyDue.customerOutstandingCents / 100).toLocaleString("en-IN", { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
-                  <span className="kpi-unit-label" style={{ fontSize: "0.75rem", color: "var(--text-muted)" }}> Due from Customers</span>
+                  <span>
+                    ₹{(dashboardSummary.moneyDue.customerOutstandingCents / 100).toLocaleString("en-IN", { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
+                  </span>
+                  <span className="kpi-unit-label" style={{ fontSize: "0.75rem", color: "var(--text-muted)" }}>
+                    Due from Customers
+                  </span>
                 </div>
                 <div className="kpi-meta-row">
                   <span className="kpi-meta-item">
@@ -4314,7 +5796,7 @@ export default function App() {
                       <h2 className="panel-title">Morning Stock Alert</h2>
                       <p className="panel-desc">Top 5 urgent products ranked by time until stockout</p>
                     </div>
-                    <span className="tab-badge" style={{ background: "rgba(245, 158, 11, 0.15)", color: "#fbbf24" }}>
+                    <span className="dashboard-top-badge">
                       Top {dashboardSummary.urgentStock.length}
                     </span>
                   </div>
@@ -4327,21 +5809,21 @@ export default function App() {
                     </div>
                   ) : (
                     <div className="table-responsive-container" style={{ maxHeight: "280px" }}>
-                      <table className="data-table">
+                      <table className="data-table morning-stock-table">
                         <thead>
                           <tr>
-                            <th>Product</th>
-                            <th style={{ textAlign: "right" }}>Current</th>
-                            <th style={{ textAlign: "right" }}>Min Stock</th>
-                            <th style={{ textAlign: "center" }}>Days Left</th>
-                            <th style={{ textAlign: "right" }}>Reorder</th>
-                            <th style={{ textAlign: "center" }}>Action</th>
+                            <th className="col-product">Product</th>
+                            <th className="col-num" style={{ textAlign: "right" }}>Current</th>
+                            <th className="col-num" style={{ textAlign: "right" }}>Min Stock</th>
+                            <th className="col-days" style={{ textAlign: "center" }}>Days Left</th>
+                            <th className="col-num" style={{ textAlign: "right" }}>Reorder</th>
+                            <th className="col-action" style={{ textAlign: "center" }}>Action</th>
                           </tr>
                         </thead>
                         <tbody>
                           {dashboardSummary.urgentStock.map((rec) => (
                             <tr key={rec.productId}>
-                              <td>
+                              <td className="col-product">
                                 <div style={{ fontWeight: 600, color: "var(--text-primary)" }}>{rec.productName}</div>
                                 {rec.suggestedSupplierName && (
                                   <div style={{ fontSize: "0.72rem", color: "var(--text-muted)" }}>
@@ -4349,29 +5831,28 @@ export default function App() {
                                   </div>
                                 )}
                               </td>
-                              <td style={{ textAlign: "right", fontFamily: "var(--font-mono)", color: rec.currentStockMillie <= 0 ? "var(--accent-rose)" : "var(--accent-amber)", fontWeight: 600 }}>
-                                {(rec.currentStockMillie / 1000).toFixed(rec.unit === "pcs" ? 0 : 2)} {rec.unit}
+                              <td className="col-num" style={{ textAlign: "right", fontFamily: "var(--font-mono)", color: rec.currentStockMillie <= 0 ? "var(--accent-rose)" : "var(--accent-amber)", fontWeight: 600 }}>
+                                {formatUrgentStockValue(rec.currentStockMillie, rec.unit)}
                               </td>
-                              <td style={{ textAlign: "right", fontFamily: "var(--font-mono)", color: "var(--text-secondary)" }}>
-                                {(rec.minStockLevelMillie / 1000).toFixed(rec.unit === "pcs" ? 0 : 2)} {rec.unit}
+                              <td className="col-num" style={{ textAlign: "right", fontFamily: "var(--font-mono)", color: "var(--text-secondary)" }}>
+                                {formatUrgentStockValue(rec.minStockLevelMillie, rec.unit)}
                               </td>
-                              <td style={{ textAlign: "center" }}>
+                              <td className="col-days" style={{ textAlign: "center" }}>
                                 {rec.estimatedDaysToStockout !== null ? (
-                                  <span className={`status-pill ${rec.estimatedDaysToStockout <= 1 ? "status-pill-offline" : "status-pill-sqlite"}`} style={{ fontSize: "0.7rem", padding: "2px 6px" }}>
+                                  <span className={`status-pill ${rec.estimatedDaysToStockout <= 1 ? "status-pill-offline" : "status-pill-sqlite"}`}>
                                     {rec.estimatedDaysToStockout === 0 ? "Today" : `${rec.estimatedDaysToStockout}d`}
                                   </span>
                                 ) : (
                                   <span style={{ fontSize: "0.75rem", color: "var(--text-muted)" }}>—</span>
                                 )}
                               </td>
-                              <td style={{ textAlign: "right", fontFamily: "var(--font-mono)", color: "var(--accent-cyan)", fontWeight: 600 }}>
-                                {(rec.recommendedReorderMillie / 1000).toFixed(rec.unit === "pcs" ? 0 : 2)} {rec.unit}
+                              <td className="col-num" style={{ textAlign: "right", fontFamily: "var(--font-mono)", color: "var(--accent-cyan)", fontWeight: 600 }}>
+                                {formatUrgentStockValue(rec.recommendedReorderMillie, rec.unit)}
                               </td>
-                              <td style={{ textAlign: "center" }}>
+                              <td className="col-action" style={{ textAlign: "center" }}>
                                 <button
                                   type="button"
-                                  className="btn btn-secondary"
-                                  style={{ padding: "3px 8px", fontSize: "0.72rem" }}
+                                  className="btn btn-secondary morning-restock-btn"
                                   onClick={() => {
                                     if (rec.suggestedSupplierId) {
                                       setSelectedSupplierId(rec.suggestedSupplierId);
@@ -4542,7 +6023,7 @@ export default function App() {
               </div>
               <div className="kpi-card-value">{catalogProducts.length}</div>
               <div className="kpi-card-meta">
-                <span className="kpi-meta-item">SKUs in database</span>
+                <span className="kpi-meta-item">products in catalog</span>
               </div>
             </div>
 
@@ -4734,10 +6215,16 @@ export default function App() {
                         return true;
                       })
                       .map((p) => {
-                        const stockQty = p.currentStockMillie / 1000;
-                        const minQty = p.minStockLevelMillie / 1000;
-                        const qtyFormatted = stockQty.toFixed(p.productType === "LOOSE" ? 2 : 0);
-                        const minFormatted = minQty.toFixed(p.productType === "LOOSE" ? 2 : 0);
+                        const qtyFormatted = formatCatalogStockValue(
+                          p.currentStockMillie,
+                          p.productType,
+                          p.unit
+                        );
+                        const minFormatted = formatCatalogStockValue(
+                          p.minStockLevelMillie,
+                          p.productType,
+                          p.unit
+                        );
 
                         return (
                           <tr key={p.id} className="catalog-row">
@@ -4747,7 +6234,7 @@ export default function App() {
                                 {p.productType}
                               </span>
                             </td>
-                            <td>{p.unit}</td>
+                            <td>{formatProductUnitCell(p.unit)}</td>
                             <td>
                               {p.barcode ? (
                                 <span className="barcode-badge">{p.barcode}</span>
@@ -4755,25 +6242,24 @@ export default function App() {
                                 <span style={{ color: "var(--text-muted)", fontSize: "0.75rem" }}>—</span>
                               )}
                             </td>
-                            <td style={{ fontFamily: "var(--font-mono)" }}>₹{(p.costPriceCents / 100).toFixed(2)}</td>
+                            <td style={{ fontFamily: "var(--font-mono)" }}>{formatCurrencyInr(p.costPriceCents)}</td>
                             <td style={{ fontFamily: "var(--font-mono)", fontWeight: 600, color: "var(--accent-cyan)" }}>
-                              ₹{(p.sellingPriceCents / 100).toFixed(2)}
+                              {formatCurrencyInr(p.sellingPriceCents)}
                             </td>
                             <td style={{ fontFamily: "var(--font-mono)", fontWeight: 600 }}>
-                              {qtyFormatted} {p.unit}
+                              {qtyFormatted}
                             </td>
                             <td style={{ fontFamily: "var(--font-mono)", color: "var(--text-muted)" }}>
-                              {minFormatted} {p.unit}
+                              {minFormatted}
                             </td>
                             <td>
                               <span
-                                className={`stock-badge ${
-                                  p.stockStatus === "NORMAL"
-                                    ? "badge-normal"
-                                    : p.stockStatus === "LOW_STOCK"
+                                className={`stock-badge ${p.stockStatus === "NORMAL"
+                                  ? "badge-normal"
+                                  : p.stockStatus === "LOW_STOCK"
                                     ? "badge-low"
                                     : "badge-out"
-                                }`}
+                                  }`}
                               >
                                 {p.stockStatus}
                               </span>
@@ -4829,6 +6315,12 @@ export default function App() {
                   placeholder="Scan barcode or type product name... [Enter to add]"
                   value={posBarcode}
                   onChange={(e) => setPosBarcode(e.target.value)}
+                  onKeyDown={(e) => {
+                    if (e.key === "Escape" && posBarcode) {
+                      e.preventDefault();
+                      setPosBarcode("");
+                    }
+                  }}
                   className="input-field barcode-input"
                   autoFocus
                 />
@@ -4837,38 +6329,116 @@ export default function App() {
                 </button>
               </form>
 
-              {/* Quick Products Shelf Chips */}
-              <div className="catalog-shelf-container">
-                {posProducts.map((p) => {
-                  const stockDisplay = (p.currentQuantity / 1000).toFixed(p.productType === "LOOSE" ? 2 : 0);
-                  const isLow = p.currentQuantity <= 5000;
-                  const isOut = p.currentQuantity <= 0;
-                  return (
-                    <div
-                      key={p.id}
-                      className="catalog-chip"
-                      onClick={() => addProductToPos(p)}
-                      title={`Add ${p.name}`}
-                    >
-                      <span className="chip-title">{p.name}</span>
-                      <div className="chip-meta">
-                        <span className="chip-price">₹{(p.sellingPriceCents / 100).toFixed(2)}</span>
-                        <span className={`chip-stock ${isOut ? "stock-out" : isLow ? "stock-low" : "stock-in"}`}>
-                          {isOut ? "OUT" : `${stockDisplay} ${p.unit}`}
+              {(() => {
+                const hasPosQuery = posBarcode.trim().length > 0;
+                const livePosProductMap = new Map(posProducts.map((prod) => [prod.id, prod]));
+                const visiblePosProducts = (hasPosQuery ? posSearchResults : posProducts.slice(0, 50)).map(
+                  (prod) => livePosProductMap.get(prod.id) ?? prod
+                );
+
+                return (
+                  <>
+                    {hasPosQuery && (
+                      <div
+                        style={{
+                          display: "flex",
+                          alignItems: "center",
+                          justifyContent: "space-between",
+                          gap: "0.5rem",
+                          marginBottom: "0.5rem",
+                          fontSize: "0.82rem",
+                          color: posSearchError ? "#b91c1c" : "#64748b",
+                        }}
+                      >
+                        <span>
+                          {posSearching
+                            ? "Searching products..."
+                            : posSearchError
+                              ? `Search failed: ${posSearchError}`
+                              : posSearchResults.length === 0
+                                ? `No active products found for "${posBarcode.trim()}".`
+                                : `${posSearchResults.length} matching ${posSearchResults.length === 1 ? "product" : "products"
+                                } (click to add)`}
                         </span>
+                        <div style={{ display: "flex", gap: "0.5rem" }}>
+                          {posSearchError && (
+                            <button
+                              type="button"
+                              className="btn btn-secondary"
+                              style={{ padding: "0.15rem 0.5rem", fontSize: "0.75rem" }}
+                              onClick={() => void runPosProductSearch(posBarcode)}
+                            >
+                              Retry
+                            </button>
+                          )}
+                          <button
+                            type="button"
+                            className="btn btn-secondary"
+                            style={{ padding: "0.15rem 0.5rem", fontSize: "0.75rem" }}
+                            onClick={() => setPosBarcode("")}
+                          >
+                            Clear
+                          </button>
+                        </div>
                       </div>
+                    )}
+
+                    {!hasPosQuery && posProducts.length > 50 && (
+                      <div style={{ marginBottom: "0.4rem", fontSize: "0.78rem", color: "#64748b" }}>
+                        Showing first 50 of {posProducts.length} active products. Type a name or barcode to search all items.
+                      </div>
+                    )}
+
+                    {/* Quick Products Shelf Chips */}
+                    <div className="catalog-shelf-container">
+                      {visiblePosProducts.length === 0 ? (
+                        <div style={{ padding: "0.75rem", color: "#64748b", fontSize: "0.85rem" }}>
+                          {hasPosQuery
+                            ? posSearching
+                              ? "Searching catalog..."
+                              : posSearchError
+                                ? "Unable to load matching products."
+                                : "No matching products found."
+                            : posLoading
+                              ? "Loading products..."
+                              : "No active products available."}
+                        </div>
+                      ) : (
+                        visiblePosProducts.map((p) => {
+                          const isLow = p.currentQuantity <= 5000;
+                          const isOut = p.currentQuantity <= 0;
+                          return (
+                            <div
+                              key={p.id}
+                              className="catalog-chip pos-catalog-chip"
+                              onClick={() => addProductToPos(p)}
+                              title={`Add ${p.name}`}
+                            >
+                              <span className="chip-title">{p.name}</span>
+                              <div className="chip-meta pos-chip-meta">
+                                <span className={`chip-stock ${isOut ? "stock-out" : isLow ? "stock-low" : "stock-in"}`}>
+                                  {formatPosCardStockLabel(p.currentQuantity, p.unit)}
+                                </span>
+                                <span className="chip-price">
+                                  {formatPosSellingPriceLabel(p.sellingPriceCents, p.productType, p.unit)}
+                                </span>
+                              </div>
+                            </div>
+                          );
+                        })
+                      )}
                     </div>
-                  );
-                })}
-              </div>
+                  </>
+                );
+              })()}
 
               {/* POS Cart Items Table */}
               <div className="items-table-container">
                 <table className="items-table">
                   <thead>
                     <tr>
-                      <th style={{ width: "42%" }}>Product & Stock</th>
-                      <th style={{ width: "20%" }}>Quantity</th>
+                      <th style={{ width: "38%" }}>Product &amp; Stock</th>
+                      <th style={{ width: "24%" }}>Quantity</th>
                       <th style={{ width: "18%" }}>Price (₹)</th>
                       <th style={{ width: "14%" }}>Total (₹)</th>
                       <th style={{ width: "6%", textAlign: "center" }}></th>
@@ -4884,8 +6454,9 @@ export default function App() {
                       </tr>
                     ) : (
                       posCart.map((item) => {
-                        const lineTotal = ((item.quantityMillie * item.sellingPriceCents) / 100000).toFixed(2);
-                        const stockAvailableDisplay = (item.availableStockMillie / 1000).toFixed(item.productType === "LOOSE" ? 2 : 0);
+                        const lineTotal = formatLineTotalInr(item.quantityMillie, item.sellingPriceCents);
+                        const availableStockText = formatStockWithUnit(item.availableStockMillie, item.unit);
+                        const unitSuffix = getPosCartUnitSuffix(item.unit);
                         const isExceeded = item.quantityMillie > item.availableStockMillie;
 
                         return (
@@ -4896,31 +6467,36 @@ export default function App() {
                                 <div className="item-badges">
                                   <span className="type-badge">{item.productType}</span>
                                   <span className={`stock-badge ${isExceeded ? "badge-danger" : ""}`}>
-                                    Stock: {stockAvailableDisplay} {item.unit}
+                                    Stock: {availableStockText}
                                   </span>
                                 </div>
                               </div>
                             </td>
                             <td>
-                              <div className="qty-input-group">
-                                <input
-                                  type="number"
-                                  step={item.productType === "LOOSE" ? "0.05" : "1"}
-                                  min="0"
-                                  value={item.quantityDisplay}
-                                  onChange={(e) => handlePosQuantityChange(item.id, e.target.value)}
-                                  className={`qty-input ${isExceeded ? "input-error" : ""}`}
-                                />
-                                <span className="qty-unit">{item.unit}</span>
+                              <div className="pos-qty-cell">
+                                <div className="qty-input-group">
+                                  <input
+                                    type="number"
+                                    step={item.productType === "LOOSE" ? "0.05" : "1"}
+                                    min="0"
+                                    value={item.quantityDisplay}
+                                    onChange={(e) => handlePosQuantityChange(item.id, e.target.value)}
+                                    className={`qty-input ${isExceeded ? "input-error" : ""}`}
+                                  />
+                                  {unitSuffix && <span className="qty-unit">{unitSuffix}</span>}
+                                </div>
+                                <span className={`pos-qty-avail ${isExceeded ? "is-exceeded" : ""}`}>
+                                  Available: {availableStockText}
+                                </span>
                               </div>
                             </td>
                             <td>
                               <span className="readonly-price">
-                                ₹{(item.sellingPriceCents / 100).toFixed(2)}
+                                {formatCurrencyInr(item.sellingPriceCents)}
                               </span>
                             </td>
                             <td>
-                              <span className="line-total">₹{lineTotal}</span>
+                              <span className="line-total">{lineTotal}</span>
                             </td>
                             <td style={{ textAlign: "center" }}>
                               <button
@@ -4953,7 +6529,7 @@ export default function App() {
               {/* Big Cart Total */}
               <div className="total-display-banner" style={{ marginBottom: "1.25rem" }}>
                 <span className="total-caption">Total Cart Amount</span>
-                <span className="total-figure">₹{(posCartTotalCents / 100).toFixed(2)}</span>
+                <span className="total-figure">{formatCurrencyInr(posCartTotalCents)}</span>
                 <span className="total-items-badge">{posCart.length} item{posCart.length === 1 ? "" : "s"} in cart</span>
               </div>
 
@@ -5038,7 +6614,7 @@ export default function App() {
                           <option value="">-- Select Customer for Credit Due --</option>
                           {posCustomers.map((c) => (
                             <option key={c.id} value={c.id}>
-                              {c.name} {c.phone ? `(${c.phone})` : ""} — Due: ₹{(c.currentBalanceCents / 100).toFixed(2)}
+                              {c.name} {c.phone ? `(${c.phone})` : ""} — Due: {formatCurrencyInr(c.currentBalanceCents)}
                             </option>
                           ))}
                         </select>
@@ -5054,7 +6630,7 @@ export default function App() {
                     </div>
 
                     <div className="alert-box-info" style={{ background: "rgba(245, 158, 11, 0.1)", borderColor: "var(--accent-amber)", color: "#fde68a" }}>
-                      <strong>Credit Sale Notice:</strong> ₹{(posCartTotalCents / 100).toFixed(2)} will be debited to the customer's ledger. Payment method is disabled.
+                      <strong>Credit Sale Notice:</strong> {formatCurrencyInr(posCartTotalCents)} will be debited to the customer's ledger. Payment method is disabled.
                     </div>
                   </>
                 )}
@@ -5111,7 +6687,7 @@ export default function App() {
                   >
                     {suppliers.map((s) => (
                       <option key={s.id} value={s.id}>
-                        {s.name} {s.phone ? `(${s.phone})` : ""} — Outstanding: ₹{(s.currentOutstandingCents / 100).toFixed(2)}
+                        {s.name} {s.phone ? `(${s.phone})` : ""} — Outstanding: {formatCurrencyInr(s.currentOutstandingCents)}
                       </option>
                     ))}
                   </select>
@@ -5126,34 +6702,147 @@ export default function App() {
               </div>
 
               {/* Barcode Search Form */}
-              <form onSubmit={handlePurchaseBarcodeSubmit} className="barcode-search-form" style={{ marginBottom: "1rem" }}>
+              <form onSubmit={handlePurchaseBarcodeSubmit} className="purchase-search-form" style={{ marginBottom: "0.75rem" }}>
                 <input
                   type="text"
-                  placeholder="Scan barcode or search product..."
+                  placeholder="Scan barcode or type product name... [Enter to add]"
                   value={purchaseBarcode}
                   onChange={(e) => setPurchaseBarcode(e.target.value)}
-                  className="input-field barcode-input"
+                  onKeyDown={(e) => {
+                    if (e.key === "Escape" && purchaseBarcode) {
+                      e.preventDefault();
+                      setPurchaseBarcode("");
+                    }
+                  }}
+                  className="purchase-search-input"
                 />
                 <button type="submit" className="btn btn-secondary">
                   Add Item
                 </button>
               </form>
 
-              {/* Products Fast Shelf */}
-              <div className="catalog-shelf-container">
-                {purchaseProducts.map((p) => (
-                  <div
-                    key={p.id}
-                    className="catalog-chip"
-                    onClick={() => addProductToPurchase(p)}
-                  >
-                    <span className="chip-title">{p.name}</span>
-                    <div className="chip-meta">
-                      <span className="chip-price">Cost: ₹{(p.costPriceCents / 100).toFixed(2)}</span>
+              {(() => {
+                const hasPurchaseQuery = purchaseBarcode.trim().length > 0;
+                const visiblePurchaseProducts = hasPurchaseQuery
+                  ? purchaseSearchResults
+                  : purchaseProducts.slice(0, 50);
+
+                return (
+                  <>
+                    {hasPurchaseQuery && (
+                      <div
+                        style={{
+                          display: "flex",
+                          alignItems: "center",
+                          justifyContent: "space-between",
+                          gap: "0.5rem",
+                          marginBottom: "0.5rem",
+                          fontSize: "0.82rem",
+                          color: purchaseSearchError ? "#b91c1c" : "#64748b",
+                        }}
+                      >
+                        <span>
+                          {purchaseSearching
+                            ? "Searching products..."
+                            : purchaseSearchError
+                              ? `Search failed: ${purchaseSearchError}`
+                              : purchaseSearchResults.length === 0
+                                ? `No active products found for "${purchaseBarcode.trim()}".`
+                                : `${purchaseSearchResults.length} matching ${purchaseSearchResults.length === 1 ? "product" : "products"
+                                } (click or press Enter to add)`}
+                        </span>
+                        <div style={{ display: "flex", gap: "0.5rem" }}>
+                          {purchaseSearchError && (
+                            <button
+                              type="button"
+                              className="btn btn-secondary"
+                              style={{ padding: "0.15rem 0.5rem", fontSize: "0.75rem" }}
+                              onClick={() => void runPurchaseProductSearch(purchaseBarcode)}
+                            >
+                              Retry
+                            </button>
+                          )}
+                          <button
+                            type="button"
+                            className="btn btn-secondary"
+                            style={{ padding: "0.15rem 0.5rem", fontSize: "0.75rem" }}
+                            onClick={() => setPurchaseBarcode("")}
+                          >
+                            Clear
+                          </button>
+                        </div>
+                      </div>
+                    )}
+
+                    {!hasPurchaseQuery && purchaseProducts.length > 50 && (
+                      <div style={{ marginBottom: "0.4rem", fontSize: "0.78rem", color: "#64748b" }}>
+                        Showing first 50 of {purchaseProducts.length} active products. Type a name or barcode to search all items.
+                      </div>
+                    )}
+
+                    {/* Products Fast Shelf */}
+                    <div className="catalog-shelf-container">
+                      {visiblePurchaseProducts.length === 0 ? (
+                        <div style={{ padding: "0.75rem", color: "#64748b", fontSize: "0.85rem" }}>
+                          {hasPurchaseQuery
+                            ? purchaseSearching
+                              ? "Searching catalog..."
+                              : purchaseSearchError
+                                ? "Unable to load matching products."
+                                : "No matching products found."
+                            : loadingPurchases
+                              ? "Loading products..."
+                              : "No active products available."}
+                        </div>
+                      ) : (
+                        visiblePurchaseProducts.map((p) => {
+                          const stockDisplay = formatStockWithUnit(p.currentQuantity, p.unit);
+                          const isLow = p.currentQuantity <= 5000;
+                          const isOut = p.currentQuantity <= 0;
+                          return (
+                            <div
+                              key={p.id}
+                              role="button"
+                              tabIndex={0}
+                              className="catalog-chip"
+                              onClick={() => addProductToPurchase(p)}
+                              onKeyDown={(e) => {
+                                if (e.key === "Enter" || e.key === " ") {
+                                  e.preventDefault();
+                                  addProductToPurchase(p);
+                                }
+                              }}
+                              title={`Add ${p.name}${p.barcode ? ` (${p.barcode})` : ""}`}
+                            >
+                              <span className="chip-title">{p.name}</span>
+                              {p.barcode && (
+                                <span
+                                  style={{
+                                    fontSize: "0.72rem",
+                                    color: "#64748b",
+                                    fontFamily: "monospace",
+                                    display: "block",
+                                  }}
+                                >
+                                  {p.barcode}
+                                </span>
+                              )}
+                              <div className="chip-meta">
+                                <span className="chip-price">
+                                  Cost: {formatUnitPriceLabel(p.costPriceCents, p.unit, p.productType)}
+                                </span>
+                                <span className={`chip-stock ${isOut ? "stock-out" : isLow ? "stock-low" : "stock-in"}`}>
+                                  {isOut ? "OUT" : stockDisplay}
+                                </span>
+                              </div>
+                            </div>
+                          );
+                        })
+                      )}
                     </div>
-                  </div>
-                ))}
-              </div>
+                  </>
+                );
+              })()}
 
               {/* Purchase Items Table */}
               <div className="items-table-container">
@@ -5177,7 +6866,8 @@ export default function App() {
                       </tr>
                     ) : (
                       purchaseItems.map((item) => {
-                        const lineTotal = ((item.quantityMillie * item.unitCostCents) / 100000).toFixed(2);
+                        const lineTotal = formatLineTotalInr(item.quantityMillie, item.unitCostCents);
+                        const purchaseUnitSuffix = getPosCartUnitSuffix(item.unit);
                         return (
                           <tr key={item.id}>
                             <td>
@@ -5196,7 +6886,7 @@ export default function App() {
                                   onChange={(e) => handlePurchaseQuantityChange(item.id, e.target.value)}
                                   className="qty-input"
                                 />
-                                <span className="qty-unit">{item.unit}</span>
+                                {purchaseUnitSuffix && <span className="qty-unit">{purchaseUnitSuffix}</span>}
                               </div>
                             </td>
                             <td>
@@ -5210,7 +6900,7 @@ export default function App() {
                               />
                             </td>
                             <td>
-                              <span className="line-total">₹{lineTotal}</span>
+                              <span className="line-total">{lineTotal}</span>
                             </td>
                             <td style={{ textAlign: "center" }}>
                               <button
@@ -5242,16 +6932,16 @@ export default function App() {
               <div className="totals-summary-card">
                 <div className="totals-row">
                   <span className="totals-label">Order Subtotal</span>
-                  <span className="totals-value">₹{(estimatedPurchaseSubtotalCents / 100).toFixed(2)}</span>
+                  <span className="totals-value">{formatCurrencyInr(estimatedPurchaseSubtotalCents)}</span>
                 </div>
                 <div className="totals-row">
                   <span className="totals-label">Amount Paid</span>
-                  <span className="totals-value text-emerald">₹{(purchasePaidCents / 100).toFixed(2)}</span>
+                  <span className="totals-value text-emerald">{formatCurrencyInr(purchasePaidCents)}</span>
                 </div>
                 <div className="totals-divider" />
                 <div className="totals-row totals-highlight">
                   <span className="totals-label">Payable Credit Due</span>
-                  <span className="totals-value text-amber">₹{(estimatedPurchaseDueCents / 100).toFixed(2)}</span>
+                  <span className="totals-value text-amber">{formatCurrencyInr(estimatedPurchaseDueCents)}</span>
                 </div>
               </div>
 
@@ -5307,7 +6997,7 @@ export default function App() {
       {/* ======================================================================================== */}
       {activeTab === "suppliers" && (
         <main className="purchase-workspace">
-          <div className="purchase-layout-grid">
+          <div className="master-detail-layout-grid">
             {/* Left Column: Supplier Directory & Search */}
             <section className="panel-card" style={{ display: "flex", flexDirection: "column" }}>
               <div className="panel-header">
@@ -5337,10 +7027,10 @@ export default function App() {
               </div>
 
               {/* Total Store-wide Supplier Outstanding Metric Banner */}
-              <div className="khata-summary-banner" style={{ background: "linear-gradient(135deg, rgba(99, 102, 241, 0.12) 0%, rgba(13, 20, 36, 0.85) 100%)", borderColor: "rgba(99, 102, 241, 0.3)" }}>
+              <div className="khata-summary-banner suppliers-summary-banner">
                 <div className="banner-metric">
-                  <span className="banner-label" style={{ color: "#a5b4fc" }}>Total Supplier Payables Outstanding</span>
-                  <div className="banner-amount" style={{ color: "#818cf8", textShadow: "0 0 12px rgba(99, 102, 241, 0.3)" }}>
+                  <span className="banner-label">Total Supplier Payables Outstanding</span>
+                  <div className="banner-amount">
                     ₹{((suppliersSummary?.totalOutstandingCents ?? 0) / 100).toLocaleString("en-IN", { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
                   </div>
                 </div>
@@ -5361,8 +7051,7 @@ export default function App() {
                   placeholder="Search suppliers by name or phone..."
                   value={supplierSearchQuery}
                   onChange={(e) => setSupplierSearchQuery(e.target.value)}
-                  className="input-field barcode-input"
-                  style={{ width: "100%" }}
+                  className="input-search"
                 />
               </div>
 
@@ -5457,7 +7146,7 @@ export default function App() {
                         className="btn btn-primary"
                         onClick={handleOpenSupplierPaymentModal}
                         disabled={selectedSupplier.currentOutstandingCents <= 0}
-                        style={{ height: "42px", padding: "0 1.25rem" }}
+                        style={{ height: "42px", padding: "0 1.25rem", whiteSpace: "nowrap", flexShrink: 0 }}
                       >
                         + Record Payment
                       </button>
@@ -5468,22 +7157,22 @@ export default function App() {
                   <div style={{ marginTop: "1rem", flex: 1, display: "flex", flexDirection: "column", minHeight: 0 }}>
                     <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: "0.5rem" }}>
                       <span className="form-section-title" style={{ fontSize: "0.85rem", textTransform: "uppercase", letterSpacing: "0.05em", color: "var(--text-secondary)" }}>
-                        Deterministic Supplier Ledger Audit Trail ({supplierLedgerHistory.length} entries)
+                        Deterministic Supplier Ledger Audit Trail ({formatCountLabel(supplierLedgerHistory.length, "entry", "entries")})
                       </span>
                       {loadingSupplierLedger && <span style={{ fontSize: "0.75rem", color: "var(--accent-cyan)" }}>Loading ledger...</span>}
                     </div>
 
                     <div className="items-table-container" style={{ flex: 1, overflowY: "auto" }}>
-                      <table className="items-table">
+                      <table className="items-table ledger-items-table">
                         <thead>
                           <tr>
-                            <th style={{ width: "16%" }}>Date &amp; Time</th>
-                            <th style={{ width: "16%" }}>Type</th>
-                            <th style={{ width: "16%" }}>Reference</th>
-                            <th style={{ width: "12%", textAlign: "right" }}>Payable (+)</th>
-                            <th style={{ width: "12%", textAlign: "right" }}>Settled (-)</th>
-                            <th style={{ width: "14%", textAlign: "right" }}>Balance</th>
-                            <th style={{ width: "14%" }}>Notes / Actor</th>
+                            <th style={{ minWidth: "110px" }}>Date &amp; Time</th>
+                            <th style={{ minWidth: "120px" }}>Type</th>
+                            <th style={{ minWidth: "110px" }}>Reference</th>
+                            <th className="col-num" style={{ textAlign: "right", minWidth: "105px" }}>Payable (+)</th>
+                            <th className="col-num" style={{ textAlign: "right", minWidth: "105px" }}>Settled (-)</th>
+                            <th className="col-num" style={{ textAlign: "right", minWidth: "110px" }}>Balance</th>
+                            <th style={{ minWidth: "170px" }}>Notes / Actor</th>
                           </tr>
                         </thead>
                         <tbody>
@@ -5498,9 +7187,8 @@ export default function App() {
                             supplierLedgerHistory.map((entry) => {
                               const isPayableIncrease = entry.entryType === "PURCHASE_CREDIT";
                               const isPayableReduction = entry.entryType === "PAYMENT_MADE" || entry.entryType === "RETURN_DEBIT";
-                              const dateObj = new Date(entry.createdAt);
-                              const formattedDate = dateObj.toLocaleDateString("en-IN", { month: "short", day: "numeric" });
-                              const formattedTime = dateObj.toLocaleTimeString("en-IN", { hour: "2-digit", minute: "2-digit" });
+                              const formattedDate = formatHistoryDate(entry.createdAt);
+                              const formattedTime = formatHistoryTime(entry.createdAt);
 
                               return (
                                 <tr key={entry.id}>
@@ -5510,20 +7198,19 @@ export default function App() {
                                   </td>
                                   <td>
                                     <span
-                                      className={`badge ${
-                                        entry.entryType === "PAYMENT_MADE"
-                                          ? "badge-success"
-                                          : entry.entryType === "PURCHASE_CREDIT"
+                                      className={`badge ${entry.entryType === "PAYMENT_MADE"
+                                        ? "badge-success"
+                                        : entry.entryType === "PURCHASE_CREDIT"
                                           ? "badge-warning"
                                           : "badge-info"
-                                      }`}
+                                        }`}
                                       style={{ fontSize: "0.7rem", padding: "0.2rem 0.5rem" }}
                                     >
                                       {entry.entryType === "PAYMENT_MADE"
                                         ? "PAYMENT MADE"
                                         : entry.entryType === "PURCHASE_CREDIT"
-                                        ? "PURCHASE INVOICE"
-                                        : "PURCHASE RETURN"}
+                                          ? "PURCHASE INVOICE"
+                                          : "PURCHASE RETURN"}
                                     </span>
                                   </td>
                                   <td>
@@ -5531,21 +7218,21 @@ export default function App() {
                                       {entry.referenceType}: {entry.referenceId.slice(-8)}
                                     </span>
                                   </td>
-                                  <td style={{ textAlign: "right", fontFamily: "var(--font-mono)", color: isPayableIncrease ? "#f87171" : "var(--text-tertiary)" }}>
-                                    {isPayableIncrease ? `+₹${(entry.amountCents / 100).toFixed(2)}` : "—"}
+                                  <td className="col-num" style={{ textAlign: "right", fontFamily: "var(--font-mono)", color: isPayableIncrease ? "#f87171" : "var(--text-tertiary)" }}>
+                                    {isPayableIncrease ? `+${formatCurrencyInr(entry.amountCents)}` : "—"}
                                   </td>
-                                  <td style={{ textAlign: "right", fontFamily: "var(--font-mono)", color: isPayableReduction ? "#34d399" : "var(--text-tertiary)" }}>
-                                    {isPayableReduction ? `-₹${(entry.amountCents / 100).toFixed(2)}` : "—"}
+                                  <td className="col-num" style={{ textAlign: "right", fontFamily: "var(--font-mono)", color: isPayableReduction ? "#34d399" : "var(--text-tertiary)" }}>
+                                    {isPayableReduction ? `-${formatCurrencyInr(entry.amountCents)}` : "—"}
                                   </td>
-                                  <td style={{ textAlign: "right", fontFamily: "var(--font-mono)", fontWeight: 700 }}>
-                                    ₹{(entry.balanceAfterCents / 100).toFixed(2)}
+                                  <td className="col-num" style={{ textAlign: "right", fontFamily: "var(--font-mono)", fontWeight: 700 }}>
+                                    {formatCurrencyInr(entry.balanceAfterCents)}
                                   </td>
                                   <td>
                                     <div style={{ fontSize: "0.8rem", color: "var(--text-primary)" }}>
                                       {entry.notes || <span style={{ color: "var(--text-tertiary)", fontStyle: "italic" }}>No notes</span>}
                                     </div>
-                                    <div style={{ fontSize: "0.7rem", color: "var(--text-secondary)" }}>
-                                      By: {entry.userName || entry.userId.slice(-6)}
+                                    <div style={{ fontSize: "0.7rem", color: "var(--text-secondary)", overflowWrap: "anywhere" }}>
+                                      By: {entry.userName || entry.userId}
                                     </div>
                                   </td>
                                 </tr>
@@ -5567,8 +7254,8 @@ export default function App() {
       {/* PACKAGE B / FEATURE 2: EXPENSES WORKSPACE                                                */}
       {/* ======================================================================================== */}
       {activeTab === "expenses" && (
-        <main className="purchase-workspace">
-          <div style={{ display: "flex", flexDirection: "column", gap: "1.25rem", width: "100%" }}>
+        <main className="purchase-workspace workspace-scrollable">
+          <div style={{ display: "flex", flexDirection: "column", gap: "1.25rem", width: "100%", minWidth: 0 }}>
             {/* Header with Title, Description, and Actions */}
             <div className="panel-card" style={{ marginBottom: 0 }}>
               <div className="panel-header" style={{ marginBottom: 0, paddingBottom: 0, borderBottom: "none" }}>
@@ -5602,24 +7289,18 @@ export default function App() {
             </div>
 
             {/* Metric KPI Banner */}
-            <div
-              className="khata-summary-banner"
-              style={{
-                background: "linear-gradient(135deg, rgba(236, 72, 153, 0.12) 0%, rgba(13, 20, 36, 0.85) 100%)",
-                borderColor: "rgba(236, 72, 153, 0.3)",
-              }}
-            >
+            <div className="khata-summary-banner expenses-summary-banner">
               <div className="banner-metric">
-                <span className="banner-label" style={{ color: "#f472b6" }}>Total Operating Expenses Recorded</span>
-                <div className="banner-amount" style={{ color: "#ec4899", textShadow: "0 0 12px rgba(236, 72, 153, 0.3)" }}>
+                <span className="banner-label">Total Operating Expenses Recorded</span>
+                <div className="banner-amount">
                   ₹{((expensesSummary?.totalAmountCents ?? 0) / 100).toLocaleString("en-IN", { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
                 </div>
               </div>
               <div className="banner-badge-group">
-                <div className="banner-sub-pill" style={{ borderColor: "rgba(236, 72, 153, 0.3)", color: "#fbcfe8" }}>
+                <div className="banner-sub-pill">
                   {expensesSummary?.expenses.length ?? 0} Recorded Vouchers
                 </div>
-                <div className="banner-sub-pill" style={{ borderColor: "rgba(236, 72, 153, 0.3)", color: "#fbcfe8" }}>
+                <div className="banner-sub-pill">
                   {(expensesSummary?.categories ?? []).length} Categories Available
                 </div>
               </div>
@@ -5681,8 +7362,8 @@ export default function App() {
                 <h3 className="panel-title" style={{ fontSize: "1.1rem" }}>Expense Ledger &amp; Audit Trail</h3>
                 <span style={{ fontSize: "0.8rem", color: "var(--text-secondary)" }}>
                   Showing{" "}
-                  {(expensesSummary?.expenses ?? [])
-                    .filter((e) => {
+                  {formatCountLabel(
+                    (expensesSummary?.expenses ?? []).filter((e) => {
                       const matchesCat = expenseCategoryFilter === "ALL" || e.category === expenseCategoryFilter;
                       const q = expenseSearchQuery.toLowerCase().trim();
                       const matchesSearch =
@@ -5691,8 +7372,10 @@ export default function App() {
                         (e.notes && e.notes.toLowerCase().includes(q)) ||
                         (e.userName && e.userName.toLowerCase().includes(q));
                       return matchesCat && matchesSearch;
-                    }).length}{" "}
-                  entries
+                    }).length,
+                    "entry",
+                    "entries"
+                  )}
                 </span>
               </div>
 
@@ -5700,12 +7383,12 @@ export default function App() {
                 <table className="data-table">
                   <thead>
                     <tr>
-                      <th style={{ width: "160px" }}>Date &amp; Time</th>
-                      <th>Expense Name</th>
-                      <th style={{ width: "140px" }}>Category</th>
-                      <th style={{ textAlign: "right", width: "140px" }}>Amount (₹)</th>
-                      <th style={{ width: "140px" }}>Recorded By</th>
-                      <th>Notes / Reference</th>
+                      <th style={{ minWidth: "110px" }}>Date &amp; Time</th>
+                      <th style={{ minWidth: "180px" }}>Expense Name</th>
+                      <th style={{ minWidth: "110px" }}>Category</th>
+                      <th style={{ textAlign: "right", minWidth: "115px" }}>Amount (₹)</th>
+                      <th style={{ minWidth: "135px" }}>Recorded By</th>
+                      <th style={{ minWidth: "220px" }}>Notes / Reference</th>
                     </tr>
                   </thead>
                   <tbody>
@@ -5741,7 +7424,7 @@ export default function App() {
 
                       return filtered.map((item: ExpenseItem) => (
                         <tr key={item.id}>
-                          <td style={{ fontFamily: "var(--font-mono)", fontSize: "0.8rem", color: "var(--text-secondary)" }}>
+                          <td style={{ fontFamily: "var(--font-mono)", fontSize: "0.8rem", color: "var(--text-secondary)", whiteSpace: "nowrap" }}>
                             <div>{item.expenseDate}</div>
                             {item.expenseTime && (
                               <div style={{ fontSize: "0.72rem", color: "var(--text-tertiary)" }}>{item.expenseTime}</div>
@@ -5759,9 +7442,9 @@ export default function App() {
                             <span
                               className="badge"
                               style={{
-                                background: "rgba(236, 72, 153, 0.15)",
-                                color: "#f472b6",
-                                border: "1px solid rgba(236, 72, 153, 0.3)",
+                                background: "#FDF2F8",
+                                color: "#9D174D",
+                                border: "1px solid #FBCFE8",
                                 fontSize: "0.7rem",
                                 padding: "0.2rem 0.5rem",
                               }}
@@ -5769,15 +7452,15 @@ export default function App() {
                               {item.category.replace("_", " ")}
                             </span>
                           </td>
-                          <td style={{ textAlign: "right", fontFamily: "var(--font-mono)", fontSize: "0.95rem", fontWeight: 700, color: "#f472b6" }}>
-                            ₹{(item.amountCents / 100).toFixed(2)}
+                          <td style={{ textAlign: "right", fontFamily: "var(--font-mono)", fontSize: "0.95rem", fontWeight: 700, color: "#BE185D", whiteSpace: "nowrap" }}>
+                            {formatCurrencyInr(item.amountCents)}
                           </td>
                           <td>
-                            <div style={{ fontSize: "0.82rem", color: "var(--text-primary)" }}>
+                            <div style={{ fontSize: "0.82rem", color: "var(--text-primary)", whiteSpace: "nowrap" }}>
                               👤 {item.userName || "Admin"}
                             </div>
-                            <div style={{ fontSize: "0.7rem", color: "var(--text-tertiary)", fontFamily: "var(--font-mono)" }}>
-                              {item.userId.slice(-6)}
+                            <div style={{ fontSize: "0.7rem", color: "var(--text-tertiary)", fontFamily: "var(--font-mono)", overflowWrap: "anywhere" }}>
+                              {item.userId}
                             </div>
                           </td>
                           <td style={{ fontSize: "0.8rem", color: "var(--text-secondary)" }}>
@@ -5802,8 +7485,8 @@ export default function App() {
       {/* PACKAGE B / FEATURE 3: UNIFIED SALES & PURCHASE HISTORY WORKSPACE                       */}
       {/* ======================================================================================== */}
       {activeTab === "transactions" && (
-        <main className="purchase-workspace">
-          <div style={{ display: "flex", flexDirection: "column", gap: "1.25rem", width: "100%" }}>
+        <main className="purchase-workspace workspace-scrollable">
+          <div style={{ display: "flex", flexDirection: "column", gap: "1.25rem", width: "100%", minWidth: 0 }}>
             {/* Header with Title, Description, and Actions */}
             <div className="panel-card" style={{ marginBottom: 0 }}>
               <div className="panel-header" style={{ marginBottom: 0, paddingBottom: 0, borderBottom: "none" }}>
@@ -5842,28 +7525,28 @@ export default function App() {
               <div className="banner-metric">
                 <span className="banner-label" style={{ color: "#34d399" }}>Total Sales</span>
                 <div className="banner-amount" style={{ color: "#10b981", fontSize: "1.25rem" }}>
-                  ₹{((unifiedHistorySummary?.totalSalesCents || 0) / 100).toFixed(2)}
+                  {formatCurrencyInr(unifiedHistorySummary?.totalSalesCents)}
                 </div>
               </div>
 
               <div className="banner-metric">
                 <span className="banner-label" style={{ color: "#60a5fa" }}>Total Purchases</span>
                 <div className="banner-amount" style={{ color: "#3b82f6", fontSize: "1.25rem" }}>
-                  ₹{((unifiedHistorySummary?.totalPurchasesCents || 0) / 100).toFixed(2)}
+                  {formatCurrencyInr(unifiedHistorySummary?.totalPurchasesCents)}
                 </div>
               </div>
 
               <div className="banner-metric">
                 <span className="banner-label" style={{ color: "#f472b6" }}>Total Expenses</span>
                 <div className="banner-amount" style={{ color: "#ec4899", fontSize: "1.25rem" }}>
-                  ₹{((unifiedHistorySummary?.totalExpensesCents || 0) / 100).toFixed(2)}
+                  {formatCurrencyInr(unifiedHistorySummary?.totalExpensesCents)}
                 </div>
               </div>
 
               <div className="banner-metric">
                 <span className="banner-label" style={{ color: "#fbbf24" }}>Total Returns</span>
                 <div className="banner-amount" style={{ color: "#f59e0b", fontSize: "1.25rem" }}>
-                  ₹{((unifiedHistorySummary?.totalReturnsCents || 0) / 100).toFixed(2)}
+                  {formatCurrencyInr(unifiedHistorySummary?.totalReturnsCents)}
                 </div>
               </div>
 
@@ -5878,7 +7561,7 @@ export default function App() {
                     fontSize: "1.25rem",
                   }}
                 >
-                  {(unifiedHistorySummary?.netCashflowCents || 0) >= 0 ? "+" : "-"}₹{(Math.abs(unifiedHistorySummary?.netCashflowCents || 0) / 100).toFixed(2)}
+                  {formatSignedCurrencyInr(unifiedHistorySummary?.netCashflowCents)}
                 </div>
               </div>
             </div>
@@ -5964,7 +7647,7 @@ export default function App() {
                         padding: "0.25rem 0.5rem",
                         fontSize: "0.75rem",
                         background: "rgba(15, 23, 42, 0.6)",
-                        border: "1px solid var(--border-color)",
+                        border: "1px solid var(--border-medium)",
                         borderRadius: "4px",
                         color: "var(--text-primary)",
                       }}
@@ -5981,7 +7664,7 @@ export default function App() {
                         padding: "0.25rem 0.5rem",
                         fontSize: "0.75rem",
                         background: "rgba(15, 23, 42, 0.6)",
-                        border: "1px solid var(--border-color)",
+                        border: "1px solid var(--border-medium)",
                         borderRadius: "4px",
                         color: "var(--text-primary)",
                       }}
@@ -5997,7 +7680,7 @@ export default function App() {
                 <table className="data-table">
                   <thead>
                     <tr>
-                      <th style={{ width: "120px" }}>Date &amp; Time</th>
+                      <th style={{ width: "135px" }}>Date &amp; Time</th>
                       <th style={{ width: "130px" }}>Type</th>
                       <th style={{ width: "130px" }}>Reference #</th>
                       <th>Description</th>
@@ -6056,6 +7739,7 @@ export default function App() {
                           statusColor = "#f59e0b";
                         }
 
+                        const txTimestamp = resolveHistoryTimestamp(tx.createdAt, tx.transactionDate);
                         return (
                           <tr
                             key={`${tx.transactionType}_${tx.id}`}
@@ -6063,9 +7747,9 @@ export default function App() {
                             onClick={() => void handleOpenTransactionDetail(tx)}
                           >
                             <td style={{ fontSize: "0.8rem", whiteSpace: "nowrap" }}>
-                              {new Date(tx.createdAt).toLocaleDateString()}
+                              {formatHistoryDate(txTimestamp)}
                               <span style={{ display: "block", fontSize: "0.7rem", color: "var(--text-tertiary)" }}>
-                                {new Date(tx.createdAt).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })}
+                                {formatHistoryTime(txTimestamp)}
                               </span>
                             </td>
                             <td>
@@ -6098,7 +7782,7 @@ export default function App() {
                               )}
                             </td>
                             <td style={{ textAlign: "right", fontWeight: 700, whiteSpace: "nowrap" }}>
-                              ₹{(tx.totalAmountCents / 100).toFixed(2)}
+                              {formatCurrencyInr(tx.totalAmountCents)}
                             </td>
                             <td style={{ textAlign: "center" }}>
                               <span
@@ -6151,7 +7835,7 @@ export default function App() {
                     justifyContent: "space-between",
                     alignItems: "center",
                     padding: "0.85rem 1rem",
-                    borderTop: "1px solid var(--border-color)",
+                    borderTop: "1px solid var(--border-subtle)",
                     fontSize: "0.85rem",
                     color: "var(--text-secondary)",
                   }}
@@ -6181,7 +7865,7 @@ export default function App() {
       {/* ======================================================================================== */}
       {activeTab === "credits" && (
         <main className="purchase-workspace">
-          <div className="purchase-layout-grid">
+          <div className="master-detail-layout-grid">
             {/* Left Column: Customer Khata Directory & Search */}
             <section className="panel-card" style={{ display: "flex", flexDirection: "column" }}>
               <div className="panel-header">
@@ -6225,8 +7909,7 @@ export default function App() {
                   placeholder="Search customers by name or phone..."
                   value={creditSearchQuery}
                   onChange={(e) => setCreditSearchQuery(e.target.value)}
-                  className="input-field barcode-input"
-                  style={{ width: "100%" }}
+                  className="input-search"
                 />
               </div>
 
@@ -6321,7 +8004,7 @@ export default function App() {
                         className="btn btn-primary"
                         onClick={handleOpenPaymentModal}
                         disabled={selectedCreditCustomer.currentCreditCents <= 0}
-                        style={{ height: "42px", padding: "0 1.25rem" }}
+                        style={{ height: "42px", padding: "0 1.25rem", whiteSpace: "nowrap", flexShrink: 0 }}
                       >
                         + Record Payment
                       </button>
@@ -6332,22 +8015,22 @@ export default function App() {
                   <div style={{ marginTop: "1rem", flex: 1, display: "flex", flexDirection: "column", minHeight: 0 }}>
                     <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: "0.5rem" }}>
                       <span className="form-section-title" style={{ fontSize: "0.85rem", textTransform: "uppercase", letterSpacing: "0.05em", color: "var(--text-secondary)" }}>
-                        Deterministic Ledger Audit Trail ({customerLedgerHistory.length} entries)
+                        Deterministic Ledger Audit Trail ({formatCountLabel(customerLedgerHistory.length, "entry", "entries")})
                       </span>
                       {loadingLedger && <span style={{ fontSize: "0.75rem", color: "var(--accent-cyan)" }}>Loading ledger...</span>}
                     </div>
 
                     <div className="items-table-container" style={{ flex: 1, overflowY: "auto" }}>
-                      <table className="items-table">
+                      <table className="items-table ledger-items-table">
                         <thead>
                           <tr>
-                            <th style={{ width: "16%" }}>Date & Time</th>
-                            <th style={{ width: "14%" }}>Type</th>
-                            <th style={{ width: "16%" }}>Reference</th>
-                            <th style={{ width: "12%", textAlign: "right" }}>Debit (+)</th>
-                            <th style={{ width: "12%", textAlign: "right" }}>Credit (-)</th>
-                            <th style={{ width: "14%", textAlign: "right" }}>Balance</th>
-                            <th style={{ width: "16%" }}>Notes / Actor</th>
+                            <th style={{ minWidth: "110px" }}>Date &amp; Time</th>
+                            <th style={{ minWidth: "100px" }}>Type</th>
+                            <th style={{ minWidth: "120px" }}>Reference</th>
+                            <th className="col-num" style={{ textAlign: "right", minWidth: "105px" }}>Debit (+)</th>
+                            <th className="col-num" style={{ textAlign: "right", minWidth: "105px" }}>Credit (-)</th>
+                            <th className="col-num" style={{ textAlign: "right", minWidth: "110px" }}>Balance</th>
+                            <th style={{ minWidth: "170px" }}>Notes / Actor</th>
                           </tr>
                         </thead>
                         <tbody>
@@ -6362,9 +8045,8 @@ export default function App() {
                             customerLedgerHistory.map((entry) => {
                               const isDebit = entry.entryType === "SALE_CREDIT";
                               const isCredit = entry.entryType === "PAYMENT_RECEIVED";
-                              const dateObj = new Date(entry.createdAt);
-                              const formattedDate = dateObj.toLocaleDateString("en-IN", { month: "short", day: "numeric" });
-                              const formattedTime = dateObj.toLocaleTimeString("en-IN", { hour: "2-digit", minute: "2-digit" });
+                              const formattedDate = formatHistoryDate(entry.createdAt);
+                              const formattedTime = formatHistoryTime(entry.createdAt);
 
                               return (
                                 <tr key={entry.id}>
@@ -6381,27 +8063,27 @@ export default function App() {
                                     <span className="font-mono" style={{ fontSize: "0.78rem" }}>{entry.referenceId}</span>
                                     <div style={{ fontSize: "0.68rem", color: "var(--text-muted)" }}>{entry.referenceType}</div>
                                   </td>
-                                  <td style={{ textAlign: "right" }}>
+                                  <td className="col-num" style={{ textAlign: "right" }}>
                                     {isDebit ? (
                                       <span className="ledger-debit-text">
-                                        +₹{(entry.amountCents / 100).toFixed(2)}
+                                        +{formatCurrencyInr(entry.amountCents)}
                                       </span>
                                     ) : (
                                       <span style={{ color: "var(--text-muted)" }}>—</span>
                                     )}
                                   </td>
-                                  <td style={{ textAlign: "right" }}>
+                                  <td className="col-num" style={{ textAlign: "right" }}>
                                     {isCredit ? (
                                       <span className="ledger-credit-text">
-                                        -₹{(entry.amountCents / 100).toFixed(2)}
+                                        -{formatCurrencyInr(entry.amountCents)}
                                       </span>
                                     ) : (
                                       <span style={{ color: "var(--text-muted)" }}>—</span>
                                     )}
                                   </td>
-                                  <td style={{ textAlign: "right" }}>
+                                  <td className="col-num" style={{ textAlign: "right" }}>
                                     <span className="font-mono" style={{ fontWeight: 600 }}>
-                                      ₹{(entry.balanceAfterCents / 100).toFixed(2)}
+                                      {formatCurrencyInr(entry.balanceAfterCents)}
                                     </span>
                                   </td>
                                   <td>
@@ -6428,7 +8110,7 @@ export default function App() {
       {/* ======================================================================================== */}
       {activeTab === "orders" && (
         <main className="purchase-workspace">
-          <div className="purchase-layout-grid">
+          <div className="master-detail-layout-grid">
             {/* Left Column: Orders List & Filter */}
             <section className="panel-card">
               <div className="panel-header">
@@ -6436,13 +8118,27 @@ export default function App() {
                   <h2 className="panel-title">Customer Orders Management</h2>
                   <p className="panel-desc">Record, edit, and track customer intent before converting to finalized sales.</p>
                 </div>
-                <button
-                  type="button"
-                  className="btn btn-primary"
-                  onClick={openCreateOrderModal}
-                >
-                  + New Order
-                </button>
+                <div style={{ display: "flex", gap: "0.5rem" }}>
+                  <button
+                    type="button"
+                    className="btn btn-whatsapp"
+                    onClick={() => {
+                      if (!ordersFormData) {
+                        void loadOrdersFormData();
+                      }
+                      setIsWhatsAppModalOpen(true);
+                    }}
+                  >
+                    💬 WhatsApp Hub
+                  </button>
+                  <button
+                    type="button"
+                    className="btn btn-primary"
+                    onClick={openCreateOrderModal}
+                  >
+                    + New Order
+                  </button>
+                </div>
               </div>
 
               {/* Status Filter Pills */}
@@ -6506,15 +8202,19 @@ export default function App() {
                         }}
                       >
                         <div className="order-card-header">
-                          <span className="order-number-title">{order.orderNumber}</span>
+                          <div style={{ display: "flex", alignItems: "center", gap: "0.4rem" }}>
+                            <span className="order-number-title">{order.orderNumber}</span>
+                            {order.source === "WHATSAPP" && (
+                              <span className="badge-whatsapp">💬 WA</span>
+                            )}
+                          </div>
                           <span
-                            className={`ledger-type-badge ${
-                              order.status === "DRAFT"
-                                ? "badge-order-draft"
-                                : order.status === "CONVERTED"
+                            className={`ledger-type-badge ${order.status === "DRAFT"
+                              ? "badge-order-draft"
+                              : order.status === "CONVERTED"
                                 ? "badge-order-converted"
                                 : "badge-order-cancelled"
-                            }`}
+                              }`}
                           >
                             {order.status}
                           </span>
@@ -6556,14 +8256,16 @@ export default function App() {
                     <div>
                       <div style={{ display: "flex", alignItems: "center", gap: "0.75rem", marginBottom: "0.25rem" }}>
                         <h2 className="panel-title font-mono">{selectedOrderDetail.orderNumber}</h2>
+                        {selectedOrderDetail.source === "WHATSAPP" && (
+                          <span className="badge-whatsapp">💬 WhatsApp Order</span>
+                        )}
                         <span
-                          className={`ledger-type-badge ${
-                            selectedOrderDetail.status === "DRAFT"
-                              ? "badge-order-draft"
-                              : selectedOrderDetail.status === "CONVERTED"
+                          className={`ledger-type-badge ${selectedOrderDetail.status === "DRAFT"
+                            ? "badge-order-draft"
+                            : selectedOrderDetail.status === "CONVERTED"
                               ? "badge-order-converted"
                               : "badge-order-cancelled"
-                          }`}
+                            }`}
                         >
                           {selectedOrderDetail.status}
                         </span>
@@ -6619,7 +8321,7 @@ export default function App() {
                   </div>
 
                   {/* Customer Information Card */}
-                  <div style={{ margin: "1rem 0", padding: "0.85rem 1rem", background: "var(--bg-card-hover)", borderRadius: "0.5rem", border: "1px solid var(--border-subtle)", display: "flex", justifyContent: "space-between", alignItems: "center" }}>
+                  <div style={{ margin: "1rem 0", padding: "0.85rem 1rem", background: "var(--bg-card-hover)", borderRadius: "0.5rem", border: "1px solid var(--border-subtle)", display: "flex", justifyContent: "space-between", alignItems: "center", flexWrap: "wrap", gap: "0.75rem" }}>
                     <div>
                       <div style={{ fontSize: "0.72rem", textTransform: "uppercase", color: "var(--text-muted)", letterSpacing: "0.05em" }}>Customer Information</div>
                       <div style={{ fontWeight: 600, fontSize: "0.95rem", color: "var(--text-primary)", marginTop: "0.2rem" }}>
@@ -6640,8 +8342,8 @@ export default function App() {
                   </div>
 
                   {/* Order Items Table */}
-                  <div className="khata-ledger-card" style={{ flex: 1 }}>
-                    <div style={{ padding: "0.75rem 1rem", borderBottom: "1px solid var(--border-subtle)", display: "flex", justifyContent: "space-between", alignItems: "center" }}>
+                  <div className="khata-ledger-card" style={{ flex: "1 0 auto", minWidth: 0 }}>
+                    <div style={{ padding: "0.75rem 1rem", borderBottom: "1px solid var(--border-subtle)", display: "flex", justifyContent: "space-between", alignItems: "center", flexWrap: "wrap", gap: "0.5rem" }}>
                       <h3 style={{ margin: 0, fontSize: "0.9rem", fontWeight: 600 }}>Order Items ({selectedOrderDetail.items.length})</h3>
                       <span style={{ fontSize: "0.75rem", color: "var(--text-muted)" }}>Stock levels shown are current catalog inventory</span>
                     </div>
@@ -6658,7 +8360,7 @@ export default function App() {
                         </thead>
                         <tbody>
                           {selectedOrderDetail.items.map((item: CustomerOrderItemDetail) => {
-                            const qtyDisplay = (item.quantity / 1000).toFixed(item.unit === "pcs" ? 0 : 3);
+                            const qtyDisplay = formatStockWithUnit(item.quantity, item.unit);
                             const stockAvailable = item.availableStock;
                             const hasEnoughStock = stockAvailable >= item.quantity;
                             const isOut = stockAvailable <= 0;
@@ -6673,26 +8375,25 @@ export default function App() {
                                 </td>
                                 <td>
                                   <span className="font-mono" style={{ fontWeight: 600 }}>
-                                    {qtyDisplay} {item.unit}
+                                    {qtyDisplay}
                                   </span>
                                 </td>
                                 <td>
                                   <div style={{ display: "flex", flexDirection: "column", gap: "0.2rem" }}>
                                     <span style={{ fontSize: "0.85rem", fontWeight: 600, color: "var(--accent-cyan)" }}>
-                                      ₹{(item.unitPriceCents / 100).toFixed(2)} / {item.unit}
+                                      {formatUnitPriceLabel(item.unitPriceCents, item.unit, item.productType)}
                                     </span>
                                     <span
-                                      className={`stock-badge ${
-                                        isOut
-                                          ? "stock-badge-outstock"
-                                          : !hasEnoughStock
+                                      className={`stock-badge ${isOut
+                                        ? "stock-badge-outstock"
+                                        : !hasEnoughStock
                                           ? "stock-badge-lowstock"
                                           : "stock-badge-instock"
-                                      }`}
+                                        }`}
                                     >
                                       {isOut
                                         ? "Out of Stock"
-                                        : `${(stockAvailable / 1000).toFixed(item.unit === "pcs" ? 0 : 1)} in stock`}
+                                        : formatStockBadgeInStock(stockAvailable, item.unit)}
                                     </span>
                                   </div>
                                 </td>
@@ -6728,7 +8429,7 @@ export default function App() {
       {/* ======================================================================================== */}
       {activeTab === "returns" && (
         <main className="purchase-workspace">
-          <div className="purchase-layout-grid">
+          <div className="master-detail-layout-grid">
             {/* Left Column: Returns List & Actions */}
             <section className="panel-card">
               <div className="panel-header">
@@ -6767,8 +8468,8 @@ export default function App() {
                     filterVal === "ALL"
                       ? "ALL"
                       : filterVal === "CUSTOMER_RETURN"
-                      ? "Customer Returns"
-                      : "Supplier Returns";
+                        ? "Customer Returns"
+                        : "Supplier Returns";
                   return (
                     <button
                       key={filterVal}
@@ -6823,11 +8524,7 @@ export default function App() {
                 ) : (
                   filteredReturns.map((ret) => {
                     const isSelected = selectedReturnId === ret.id;
-                    const dateFormatted = new Date(ret.createdAt).toLocaleDateString("en-IN", {
-                      month: "short",
-                      day: "numeric",
-                      year: "numeric",
-                    });
+                    const dateFormatted = formatHistoryDate(ret.createdAt);
                     const partyName =
                       ret.counterpartyName ||
                       (ret.returnType === "CUSTOMER_RETURN" ? "Walk-in Customer" : "Supplier");
@@ -6864,7 +8561,7 @@ export default function App() {
                             {ret.itemCount} {ret.itemCount === 1 ? "item" : "items"}
                           </span>
                           <span className="font-mono" style={{ fontWeight: 700, color: ret.returnType === "CUSTOMER_RETURN" ? "var(--accent-emerald)" : "var(--accent-amber)" }}>
-                            ₹{(ret.totalAmountCents / 100).toFixed(2)}
+                            {formatCurrencyInr(ret.totalAmountCents)}
                           </span>
                         </div>
                         {ret.reason && (
@@ -6906,7 +8603,7 @@ export default function App() {
                         </span>
                       </div>
                       <p className="panel-desc">
-                        Processed {new Date(selectedReturnDetail.createdAt).toLocaleString()}
+                        Processed {formatHistoryDateTime(selectedReturnDetail.createdAt)}
                         {selectedReturnDetail.reason && (
                           <span> &bull; Reason: <em>{selectedReturnDetail.reason}</em></span>
                         )}
@@ -6915,7 +8612,7 @@ export default function App() {
                   </div>
 
                   {/* Counterparty Information Card */}
-                  <div style={{ margin: "1rem 0", padding: "0.85rem 1rem", background: "var(--bg-card-hover)", borderRadius: "0.5rem", border: "1px solid var(--border-subtle)", display: "flex", justifyContent: "space-between", alignItems: "center" }}>
+                  <div style={{ margin: "1rem 0", padding: "0.85rem 1rem", background: "var(--bg-card-hover)", borderRadius: "0.5rem", border: "1px solid var(--border-subtle)", display: "flex", justifyContent: "space-between", alignItems: "center", flexWrap: "wrap", gap: "0.75rem" }}>
                     <div>
                       <div style={{ fontSize: "0.72rem", textTransform: "uppercase", color: "var(--text-muted)", letterSpacing: "0.05em" }}>
                         {selectedReturnDetail.returnType === "CUSTOMER_RETURN" ? "Customer Information" : "Supplier Information"}
@@ -6944,8 +8641,8 @@ export default function App() {
                   </div>
 
                   {/* Returned Items Table */}
-                  <div className="khata-ledger-card" style={{ flex: 1, marginBottom: "1rem" }}>
-                    <div style={{ padding: "0.75rem 1rem", borderBottom: "1px solid var(--border-subtle)", display: "flex", justifyContent: "space-between", alignItems: "center" }}>
+                  <div className="khata-ledger-card" style={{ flex: "1 0 auto", marginBottom: "1rem", minWidth: 0 }}>
+                    <div style={{ padding: "0.75rem 1rem", borderBottom: "1px solid var(--border-subtle)", display: "flex", justifyContent: "space-between", alignItems: "center", flexWrap: "wrap", gap: "0.5rem" }}>
                       <h3 style={{ margin: 0, fontSize: "0.9rem", fontWeight: 600 }}>Returned Items ({selectedReturnDetail.items.length})</h3>
                       <span style={{ fontSize: "0.75rem", color: "var(--text-muted)" }}>
                         {selectedReturnDetail.returnType === "CUSTOMER_RETURN" ? "Inventory restocked upon return" : "Inventory reversed & deducted"}
@@ -6964,7 +8661,7 @@ export default function App() {
                         </thead>
                         <tbody>
                           {selectedReturnDetail.items.map((item) => {
-                            const qtyDisplay = (item.quantity / 1000).toFixed(item.unit === "pcs" ? 0 : 3);
+                            const qtyDisplay = formatStockWithUnit(item.quantity, item.unit);
                             return (
                               <tr key={item.productId}>
                                 <td>
@@ -6975,17 +8672,17 @@ export default function App() {
                                 </td>
                                 <td>
                                   <span className="font-mono" style={{ fontWeight: 600 }}>
-                                    {qtyDisplay} {item.unit}
+                                    {qtyDisplay}
                                   </span>
                                 </td>
                                 <td>
                                   <span style={{ fontSize: "0.85rem", color: "var(--text-secondary)" }}>
-                                    ₹{(item.unitPriceCents / 100).toFixed(2)}
+                                    {formatCurrencyInr(item.unitPriceCents)}
                                   </span>
                                 </td>
                                 <td style={{ textAlign: "right" }}>
                                   <span className="font-mono" style={{ fontWeight: 600 }}>
-                                    ₹{(item.totalCents / 100).toFixed(2)}
+                                    {formatCurrencyInr(item.totalCents)}
                                   </span>
                                 </td>
                               </tr>
@@ -7002,20 +8699,20 @@ export default function App() {
                       Financial Settlement Breakdown
                     </div>
 
-                    <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr 1fr", gap: "0.75rem" }}>
-                      <div style={{ padding: "0.75rem", background: "var(--bg-card)", borderRadius: "0.5rem", border: "1px solid var(--border-subtle)" }}>
+                    <div className="returns-settlement-grid">
+                      <div className="returns-settlement-card">
                         <span style={{ fontSize: "0.75rem", color: "var(--text-muted)", display: "block" }}>Total Return Value</span>
                         <strong className="font-mono" style={{ fontSize: "1.1rem", color: "var(--text-primary)" }}>
-                          ₹{(selectedReturnDetail.totalAmountCents / 100).toFixed(2)}
+                          {formatCurrencyInr(selectedReturnDetail.totalAmountCents)}
                         </strong>
                       </div>
-                      <div style={{ padding: "0.75rem", background: "var(--bg-card)", borderRadius: "0.5rem", border: "1px solid var(--border-subtle)" }}>
+                      <div className="returns-settlement-card">
                         <span style={{ fontSize: "0.75rem", color: "var(--text-muted)", display: "block" }}>Returned Item Count</span>
                         <strong className="font-mono" style={{ fontSize: "1.1rem", color: "var(--accent-cyan)" }}>
-                          {selectedReturnDetail.items.length} products
+                          {formatCountLabel(selectedReturnDetail.items.length, "product")}
                         </strong>
                       </div>
-                      <div style={{ padding: "0.75rem", background: "var(--bg-card)", borderRadius: "0.5rem", border: "1px solid var(--border-subtle)" }}>
+                      <div className="returns-settlement-card">
                         <span style={{ fontSize: "0.75rem", color: "var(--text-muted)", display: "block" }}>Reversal Classification</span>
                         <strong className="font-mono" style={{ fontSize: "0.95rem", color: selectedReturnDetail.returnType === "CUSTOMER_RETURN" ? "var(--accent-emerald)" : "var(--accent-amber)" }}>
                           {selectedReturnDetail.returnType === "CUSTOMER_RETURN" ? "Restock & Refund/Khata" : "Stock Reversal & Debit Note"}
@@ -7047,8 +8744,8 @@ export default function App() {
       {/* 6. BUILD 11: STOCK CORRECTIONS & PHYSICAL INVENTORY ADJUSTMENT WORKSPACE */}
       {/* ======================================================================================== */}
       {activeTab === "corrections" && (
-        <main className="purchase-workspace">
-          <div className="purchase-layout-grid">
+        <main className="purchase-workspace stock-corrections-workspace">
+          <div className="stock-corrections-layout-grid">
             {/* Left Column: Stock Adjustment Form */}
             <section className="panel-card">
               <div className="panel-header">
@@ -7076,14 +8773,11 @@ export default function App() {
                   }}
                 >
                   <option value="">-- Choose Product --</option>
-                  {correctionProducts.map((p) => {
-                    const currentUnits = (p.currentQuantity / 1000).toFixed(p.unit === "pcs" ? 0 : 3);
-                    return (
-                      <option key={p.id} value={p.id}>
-                        {p.name} — Current: {currentUnits} {p.unit} ({p.productType})
-                      </option>
-                    );
-                  })}
+                  {correctionProducts.map((p) => (
+                    <option key={p.id} value={p.id}>
+                      {formatStockAdjustmentOptionLabel(p.name, p.currentQuantity, p.unit)}
+                    </option>
+                  ))}
                 </select>
               </div>
 
@@ -7091,27 +8785,21 @@ export default function App() {
               {selectedCorrectionProductId && (() => {
                 const product = correctionProducts.find((p) => p.id === selectedCorrectionProductId);
                 if (!product) return null;
-                const currentQty = (product.currentQuantity / 1000).toFixed(product.unit === "pcs" ? 0 : 3);
 
-                let computedDeltaDisplay = "0.000";
-                let resultingQtyDisplay = currentQty;
-                let isDeltaPositive = false;
-                let isDeltaNegative = false;
+                let deltaMillie = 0;
+                let resultingMillie = product.currentQuantity;
 
                 if (adjustmentMode === "PHYSICAL_COUNT" && physicalCountInput.trim() && !isNaN(Number(physicalCountInput))) {
                   const targetMillie = Math.round(Number(physicalCountInput) * 1000);
-                  const deltaMillie = targetMillie - product.currentQuantity;
-                  computedDeltaDisplay = (deltaMillie > 0 ? "+" : "") + (deltaMillie / 1000).toFixed(product.unit === "pcs" ? 0 : 3);
-                  resultingQtyDisplay = (targetMillie / 1000).toFixed(product.unit === "pcs" ? 0 : 3);
-                  isDeltaPositive = deltaMillie > 0;
-                  isDeltaNegative = deltaMillie < 0;
+                  deltaMillie = targetMillie - product.currentQuantity;
+                  resultingMillie = targetMillie;
                 } else if (adjustmentMode === "MANUAL_DELTA" && manualDeltaInput.trim() && !isNaN(Number(manualDeltaInput))) {
-                  const deltaMillie = Math.round(Number(manualDeltaInput) * 1000);
-                  computedDeltaDisplay = (deltaMillie > 0 ? "+" : "") + (deltaMillie / 1000).toFixed(product.unit === "pcs" ? 0 : 3);
-                  resultingQtyDisplay = ((product.currentQuantity + deltaMillie) / 1000).toFixed(product.unit === "pcs" ? 0 : 3);
-                  isDeltaPositive = deltaMillie > 0;
-                  isDeltaNegative = deltaMillie < 0;
+                  deltaMillie = Math.round(Number(manualDeltaInput) * 1000);
+                  resultingMillie = product.currentQuantity + deltaMillie;
                 }
+
+                const isDeltaPositive = deltaMillie > 0;
+                const isDeltaNegative = deltaMillie < 0;
 
                 return (
                   <div style={{ padding: "0.85rem", background: "rgba(255,255,255,0.03)", borderRadius: "0.5rem", border: "1px solid var(--border-subtle)", marginBottom: "1rem" }}>
@@ -7119,7 +8807,7 @@ export default function App() {
                       <div>
                         <div style={{ fontSize: "0.72rem", textTransform: "uppercase", color: "var(--text-muted)" }}>Current Stock</div>
                         <div className="font-mono" style={{ fontSize: "1.1rem", fontWeight: 700, color: "var(--text-primary)" }}>
-                          {currentQty} {product.unit}
+                          {formatStockWithUnit(product.currentQuantity, product.unit)}
                         </div>
                       </div>
                       <div>
@@ -7132,13 +8820,13 @@ export default function App() {
                             color: isDeltaPositive ? "var(--accent-emerald)" : isDeltaNegative ? "var(--accent-rose)" : "var(--text-secondary)",
                           }}
                         >
-                          {computedDeltaDisplay} {product.unit}
+                          {formatStockDeltaWithUnit(deltaMillie, product.unit)}
                         </div>
                       </div>
                       <div>
                         <div style={{ fontSize: "0.72rem", textTransform: "uppercase", color: "var(--text-muted)" }}>Resulting Stock</div>
                         <div className="font-mono" style={{ fontSize: "1.1rem", fontWeight: 700, color: "var(--accent-cyan)" }}>
-                          {resultingQtyDisplay} {product.unit}
+                          {formatStockWithUnit(resultingMillie, product.unit)}
                         </div>
                       </div>
                     </div>
@@ -7254,111 +8942,12 @@ export default function App() {
             </section>
 
             {/* Right Column: Historical Audit Trail & Movement History */}
-            <section className="panel-card" style={{ display: "flex", flexDirection: "column" }}>
-              <div className="panel-header">
-                <div>
-                  <h2 className="panel-title">Stock Adjustments Audit Log</h2>
-                  <p className="panel-desc">Authoritative audit ledger of all physical adjustments and shrinkage records.</p>
-                </div>
-                <div className="font-mono" style={{ fontSize: "0.85rem", color: "var(--accent-amber)" }}>
-                  {correctionHistory.length} total adjustments
-                </div>
-              </div>
-
-              {/* Filter Search */}
-              <div style={{ marginBottom: "0.85rem" }}>
-                <input
-                  type="text"
-                  placeholder="Search by product, reason, note, or admin..."
-                  value={correctionsSearchQuery}
-                  onChange={(e) => setCorrectionsSearchQuery(e.target.value)}
-                  className="form-control"
-                  style={{ width: "100%", padding: "0.5rem 0.75rem", borderRadius: "0.4rem", background: "var(--bg-input)", color: "var(--text-primary)", border: "1px solid var(--border-subtle)" }}
-                />
-              </div>
-
-              {/* Corrections Table */}
-              <div className="items-table-container" style={{ flex: 1, maxHeight: "560px", overflowY: "auto" }}>
-                {filteredCorrectionHistory.length === 0 ? (
-                  <div style={{ padding: "3rem", textAlign: "center", color: "var(--text-muted)" }}>
-                    No stock adjustments recorded yet.
-                  </div>
-                ) : (
-                  <table className="items-table">
-                    <thead>
-                      <tr>
-                        <th style={{ width: "25%" }}>Product</th>
-                        <th style={{ width: "15%" }}>Reason</th>
-                        <th style={{ width: "18%" }}>Adjustment</th>
-                        <th style={{ width: "20%" }}>Stock Before → After</th>
-                        <th style={{ width: "22%" }}>Audit Note & Admin</th>
-                      </tr>
-                    </thead>
-                    <tbody>
-                      {filteredCorrectionHistory.map((c) => {
-                        const deltaUnits = (c.quantityChange / 1000).toFixed(c.unit === "pcs" ? 0 : 3);
-                        const isPos = c.quantityChange > 0;
-                        const beforeUnits = (c.quantityBefore / 1000).toFixed(c.unit === "pcs" ? 0 : 3);
-                        const afterUnits = (c.quantityAfter / 1000).toFixed(c.unit === "pcs" ? 0 : 3);
-
-                        const reasonColorMap: Record<string, { bg: string; color: string }> = {
-                          DAMAGED: { bg: "rgba(244, 63, 94, 0.15)", color: "#fb7185" },
-                          EXPIRED: { bg: "rgba(249, 115, 22, 0.15)", color: "#fb923c" },
-                          LOST: { bg: "rgba(168, 85, 247, 0.15)", color: "#c084fc" },
-                          MISCOUNT: { bg: "rgba(56, 189, 248, 0.15)", color: "#38bdf8" },
-                        };
-                        const badgeStyle = reasonColorMap[c.reason] || { bg: "rgba(255,255,255,0.1)", color: "#fff" };
-
-                        return (
-                          <tr key={c.id}>
-                            <td>
-                              <div style={{ fontWeight: 600, color: "var(--text-primary)" }}>{c.productName}</div>
-                              <div style={{ fontSize: "0.7rem", color: "var(--text-muted)" }}>
-                                {new Date(c.createdAt).toLocaleString()}
-                              </div>
-                            </td>
-                            <td>
-                              <span
-                                style={{
-                                  padding: "0.2rem 0.5rem",
-                                  borderRadius: "0.3rem",
-                                  fontSize: "0.72rem",
-                                  fontWeight: 700,
-                                  background: badgeStyle.bg,
-                                  color: badgeStyle.color,
-                                }}
-                              >
-                                {c.reason}
-                              </span>
-                            </td>
-                            <td>
-                              <span
-                                className="font-mono"
-                                style={{
-                                  fontWeight: 700,
-                                  color: isPos ? "var(--accent-emerald)" : "var(--accent-rose)",
-                                }}
-                              >
-                                {isPos ? `+${deltaUnits}` : deltaUnits} {c.unit}
-                              </span>
-                            </td>
-                            <td>
-                              <span className="font-mono" style={{ fontSize: "0.85rem", color: "var(--text-secondary)" }}>
-                                {beforeUnits} → <strong style={{ color: "var(--text-primary)" }}>{afterUnits}</strong> {c.unit}
-                              </span>
-                            </td>
-                            <td>
-                              <div style={{ fontSize: "0.8rem", color: "var(--text-primary)" }}>{c.note}</div>
-                              <div style={{ fontSize: "0.7rem", color: "var(--accent-amber)" }}>by {c.adminUsername}</div>
-                            </td>
-                          </tr>
-                        );
-                      })}
-                    </tbody>
-                  </table>
-                )}
-              </div>
-            </section>
+            <StockAdjustmentsAuditLog
+              totalCount={correctionHistory.length}
+              items={filteredCorrectionHistory}
+              searchQuery={correctionsSearchQuery}
+              onSearchQueryChange={setCorrectionsSearchQuery}
+            />
           </div>
         </main>
       )}
@@ -7635,7 +9224,7 @@ export default function App() {
       {/* FEATURE 3: STAFF MANAGEMENT WORKSPACE */}
       {/* ======================================================================================== */}
       {activeTab === "employees" && (
-        <main className="purchase-workspace">
+        <main className="purchase-workspace workspace-scrollable">
           {/* Top KPI Metrics Cards */}
           <div className="product-kpi-bar" style={{ gridTemplateColumns: "repeat(3, 1fr)" }}>
             <div className="product-kpi-card">
@@ -7820,13 +9409,13 @@ export default function App() {
           (employeesList.length > 0 ? employeesList[0] : null);
 
         return (
-          <main className="purchase-workspace">
+          <main className="purchase-workspace workspace-scrollable">
             {/* Employee Picker Banner */}
-            <div className="panel-card" style={{ padding: "1.2rem", marginBottom: "1.25rem" }}>
+            <div className="panel-card" style={{ padding: "1.2rem", marginBottom: "0.25rem", flexShrink: 0 }}>
               <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", flexWrap: "wrap", gap: "1rem" }}>
                 <div>
-                  <span className="panel-tag">Security & Access Matrix</span>
-                  <h3 style={{ fontSize: "1.1rem", fontWeight: 700, margin: "0.3rem 0 0.2rem 0", color: "var(--text-primary)" }}>
+                  <span className="panel-tag">Security &amp; Access Matrix</span>
+                  <h3 style={{ fontSize: "1.1rem", fontWeight: 700, margin: "0.3rem 0 0.2rem 0", color: "var(--text-primary)", lineHeight: 1.3 }}>
                     Employee Capability Matrix
                   </h3>
                   <p style={{ margin: 0, fontSize: "0.78rem", color: "var(--text-secondary)" }}>
@@ -7861,7 +9450,7 @@ export default function App() {
                     marginTop: "1rem",
                     padding: "0.75rem 1rem",
                     borderRadius: "0.5rem",
-                    background: "rgba(0, 0, 0, 0.25)",
+                    background: "var(--bg-card-hover)",
                     border: "1px solid var(--border-subtle)",
                     display: "flex",
                     alignItems: "center",
@@ -7927,7 +9516,7 @@ export default function App() {
                         </span>
                       </div>
 
-                      <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fill, minmax(320px, 1fr))", gap: "0.85rem" }}>
+                      <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fill, minmax(260px, 1fr))", gap: "0.85rem" }}>
                         {categoryPerms.map((perm) => {
                           const isGranted = selectedEmployee.permissions.includes(perm.key);
                           const isLoading = permissionActionLoading === perm.key;
@@ -7935,8 +9524,8 @@ export default function App() {
                             <div
                               key={perm.key}
                               style={{
-                                background: isGranted ? "rgba(56, 189, 248, 0.04)" : "rgba(0, 0, 0, 0.2)",
-                                border: isGranted ? "1px solid rgba(56, 189, 248, 0.25)" : "1px solid var(--border-subtle)",
+                                background: isGranted ? "#EFF6FF" : "var(--bg-card-hover)",
+                                border: isGranted ? "1px solid #BFDBFE" : "1px solid var(--border-subtle)",
                                 borderRadius: "0.5rem",
                                 padding: "0.85rem",
                                 display: "flex",
@@ -7991,6 +9580,609 @@ export default function App() {
         );
       })()}
 
+      {/* ======================================================================================== */}
+      {/* BUILD 03: DEVICE AUTHORIZATION & ENTITLEMENT WORKSPACE */}
+      {/* ======================================================================================== */}
+      {activeTab === "devices" && (
+        <main className="purchase-workspace workspace-scrollable">
+          {/* Top KPI Metrics Cards */}
+          <div className="product-kpi-bar" style={{ gridTemplateColumns: "repeat(4, 1fr)" }}>
+            <div className="product-kpi-card">
+              <span className="product-kpi-label">Account Entitlement</span>
+              <span className={`product-kpi-val ${subscriptionOverview?.effectiveEntitlementState === "ACTIVE" ? "emerald" : "rose"}`}>
+                {subscriptionOverview?.effectiveEntitlementState || "ACTIVE"}
+              </span>
+              <span className="product-kpi-sub">{subscriptionOverview?.plan?.name || "Commercial Tier"}</span>
+            </div>
+            <div className="product-kpi-card">
+              <span className="product-kpi-label">Authorized Devices</span>
+              <span className="product-kpi-val cyan">{devicesList.length}</span>
+              <span className="product-kpi-sub">Total Registered Devices</span>
+            </div>
+            <div className="product-kpi-card">
+              <span className="product-kpi-label">Active Devices</span>
+              <span className="product-kpi-val emerald">
+                {devicesList.filter((d) => d.status === "ACTIVE").length}
+              </span>
+              <span className="product-kpi-sub">Hardware Authorized</span>
+            </div>
+            <div className="product-kpi-card">
+              <span className="product-kpi-label">Revoked Devices</span>
+              <span className="product-kpi-val rose">
+                {devicesList.filter((d) => d.status === "REVOKED").length}
+              </span>
+              <span className="product-kpi-sub">Access Terminated</span>
+            </div>
+          </div>
+
+          {/* Action Header & List */}
+          <section className="product-table-section">
+            <div className="product-filter-bar">
+              <div style={{ display: "flex", alignItems: "center", gap: "0.75rem" }}>
+                <span style={{ fontWeight: 600, color: "var(--text-primary)", fontSize: "0.95rem" }}>
+                  Device Authorization & Entitlements
+                </span>
+                <span className="tab-badge" style={{ background: "rgba(59, 130, 246, 0.2)", color: "#60a5fa" }}>
+                  {devicesList.length} Devices
+                </span>
+              </div>
+              <div style={{ display: "flex", gap: "0.6rem" }}>
+                <button
+                  type="button"
+                  className="btn btn-secondary"
+                  onClick={() => void loadDevices()}
+                  disabled={loadingDevices}
+                  style={{ fontSize: "0.8rem", padding: "0.4rem 0.8rem" }}
+                >
+                  {loadingDevices ? "Refreshing..." : "↻ Refresh"}
+                </button>
+                <button
+                  type="button"
+                  className="btn btn-primary"
+                  onClick={() => {
+                    setShowPairDeviceModal(true);
+                    setActivePairingResult(null);
+                    setPairDeviceName("");
+                    setPairingActionMsg(null);
+                  }}
+                  style={{ fontSize: "0.8rem", padding: "0.4rem 0.8rem", display: "flex", alignItems: "center", gap: "0.4rem" }}
+                >
+                  <span>+ Pair New Device</span>
+                </button>
+              </div>
+            </div>
+
+            {devicesError && (
+              <div className="error-banner" style={{ margin: "1rem" }}>
+                ⚠️ {devicesError}
+              </div>
+            )}
+
+            {/* Devices Table */}
+            <div className="product-table-wrapper">
+              <table className="product-table">
+                <thead>
+                  <tr>
+                    <th>Device Name</th>
+                    <th>Type</th>
+                    <th>Status</th>
+                    <th>Entitlement</th>
+                    <th>Device ID</th>
+                    <th>Registered</th>
+                    <th>Last Seen</th>
+                    <th style={{ textAlign: "right" }}>Actions</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {devicesList.length === 0 ? (
+                    <tr>
+                      <td colSpan={8} style={{ textAlign: "center", padding: "3rem 1rem", color: "var(--text-muted)" }}>
+                        {loadingDevices ? "Loading devices..." : "No devices paired yet. Click '+ Pair New Device' to authorize a workstation, tablet, or terminal."}
+                      </td>
+                    </tr>
+                  ) : (
+                    devicesList.map((dev) => {
+                      const isActive = dev.status === "ACTIVE";
+                      const isEntitled = dev.entitlementState === "ACTIVE";
+                      return (
+                        <tr key={dev.id} style={{ opacity: isActive ? 1 : 0.65 }}>
+                          <td style={{ fontWeight: 600, color: "var(--text-primary)" }}>
+                            {dev.deviceName}
+                          </td>
+                          <td>
+                            <span className="badge badge-secondary" style={{ fontSize: "0.75rem", textTransform: "capitalize" }}>
+                              {dev.deviceType}
+                            </span>
+                          </td>
+                          <td>
+                            <span
+                              className="tab-badge"
+                              style={{
+                                background: isActive ? "rgba(16, 185, 129, 0.15)" : "rgba(239, 68, 68, 0.15)",
+                                color: isActive ? "#34d399" : "#f87171",
+                                fontWeight: 600,
+                              }}
+                            >
+                              {dev.status}
+                            </span>
+                          </td>
+                          <td>
+                            <span
+                              className="tab-badge"
+                              style={{
+                                background: isEntitled ? "rgba(16, 185, 129, 0.15)" : "rgba(245, 158, 11, 0.15)",
+                                color: isEntitled ? "#34d399" : "#fbbf24",
+                                fontWeight: 600,
+                              }}
+                            >
+                              {dev.entitlementState}
+                            </span>
+                          </td>
+                          <td style={{ fontFamily: "monospace", fontSize: "0.78rem", color: "var(--text-muted)" }}>
+                            {dev.id}
+                          </td>
+                          <td style={{ fontSize: "0.8rem", color: "var(--text-muted)" }}>
+                            {formatDeviceDate(dev.registeredAt)}
+                          </td>
+                          <td style={{ fontSize: "0.8rem", color: "var(--text-muted)" }}>
+                            {formatDeviceDate(dev.lastSeenAt)}
+                          </td>
+                          <td style={{ textAlign: "right" }}>
+                            {isActive ? (
+                              <button
+                                type="button"
+                                className="btn btn-danger"
+                                onClick={() => void handleRevokeDevice(dev.id, dev.deviceName)}
+                                style={{ fontSize: "0.75rem", padding: "0.25rem 0.6rem" }}
+                              >
+                                Revoke
+                              </button>
+                            ) : (
+                              <span style={{ fontSize: "0.75rem", color: "var(--text-muted)" }}>
+                                Revoked
+                              </span>
+                            )}
+                          </td>
+                        </tr>
+                      );
+                    })
+                  )}
+                </tbody>
+              </table>
+            </div>
+          </section>
+
+          {/* PAIR DEVICE MODAL */}
+          {showPairDeviceModal && (
+            <div className="modal-backdrop" onClick={() => setShowPairDeviceModal(false)}>
+              <div className="modal-card" style={{ maxWidth: "560px", width: "90%" }} onClick={(e) => e.stopPropagation()}>
+                <div className="modal-header">
+                  <h3 className="modal-title">
+                    Pair New Device
+                  </h3>
+                  <button
+                    type="button"
+                    className="btn-modal-close"
+                    aria-label="Close modal"
+                    onClick={() => setShowPairDeviceModal(false)}
+                  >
+                    ✕
+                  </button>
+                </div>
+
+                {!activePairingResult ? (
+                  <>
+                    <div className="modal-body">
+                      <p style={{ margin: 0, fontSize: "0.85rem", color: "var(--text-secondary)" }}>
+                        Create a cryptographically secure pairing challenge for a new terminal, tablet, or workstation.
+                      </p>
+
+                      <div>
+                        <label style={{ display: "block", fontSize: "0.8rem", fontWeight: 600, marginBottom: "0.35rem" }}>
+                          Target Device Name *
+                        </label>
+                        <input
+                          type="text"
+                          className="form-input"
+                          placeholder="e.g. Counter Tablet B, Warehouse Scanner 1"
+                          value={pairDeviceName}
+                          onChange={(e) => setPairDeviceName(e.target.value)}
+                          autoFocus
+                        />
+                      </div>
+
+                      <div>
+                        <label style={{ display: "block", fontSize: "0.8rem", fontWeight: 600, marginBottom: "0.35rem" }}>
+                          Target Device Type
+                        </label>
+                        <select
+                          className="form-input"
+                          value={pairDeviceType}
+                          onChange={(e) => setPairDeviceType(e.target.value as DeviceType)}
+                        >
+                          <option value="DESKTOP">Desktop Workstation</option>
+                          <option value="MOBILE">Mobile Phone</option>
+                          <option value="TABLET">Tablet</option>
+                        </select>
+                      </div>
+                    </div>
+                    <div className="modal-footer">
+                      <button
+                        type="button"
+                        className="btn btn-secondary"
+                        onClick={() => setShowPairDeviceModal(false)}
+                      >
+                        Cancel
+                      </button>
+                      <button
+                        type="button"
+                        className="btn btn-primary"
+                        onClick={() => void handleCreatePairingRequest()}
+                        disabled={isCreatingPairing || !pairDeviceName.trim()}
+                      >
+                        {isCreatingPairing ? "Generating..." : "Generate Pairing Challenge"}
+                      </button>
+                    </div>
+                  </>
+                ) : (
+                  <>
+                    <div className="modal-body">
+                      <div style={{ background: "#EFF6FF", border: "1px solid #BFDBFE", borderRadius: "8px", padding: "1rem" }}>
+                        <span style={{ fontSize: "0.75rem", fontWeight: 700, textTransform: "uppercase", color: "var(--accent-blue)" }}>
+                          Pairing PIN (6 Digits)
+                        </span>
+                        <div style={{ fontSize: "2rem", fontWeight: 800, letterSpacing: "0.35em", color: "#1D4ED8", marginTop: "0.25rem", fontFamily: "monospace" }}>
+                          {activePairingResult.pairingPin}
+                        </div>
+                        <span style={{ fontSize: "0.78rem", color: "var(--text-muted)" }}>
+                          Valid for 10 minutes • Expires: {activePairingResult.expiresAt}
+                        </span>
+                      </div>
+
+                      <div>
+                        <label style={{ display: "block", fontSize: "0.8rem", fontWeight: 600, marginBottom: "0.35rem" }}>
+                          QR Payload / Transport Token
+                        </label>
+                        <textarea
+                          readOnly
+                          rows={3}
+                          className="form-input"
+                          style={{ fontFamily: "monospace", fontSize: "0.75rem", resize: "none" }}
+                          value={activePairingResult.qrPayload}
+                        />
+                      </div>
+
+                      {pairingActionMsg && (
+                        <div style={{ background: "#F0FDF4", border: "1px solid #BBF7D0", borderRadius: "6px", padding: "0.75rem", color: "#15803D", fontSize: "0.82rem" }}>
+                          ✓ {pairingActionMsg}
+                        </div>
+                      )}
+                    </div>
+                    <div className="modal-footer" style={{ justifyContent: "space-between" }}>
+                      <button
+                        type="button"
+                        className="btn btn-secondary"
+                        onClick={() => setShowPairDeviceModal(false)}
+                      >
+                        Close
+                      </button>
+                      <button
+                        type="button"
+                        className="btn btn-primary"
+                        disabled={approvingPairingId === activePairingResult.pairingRequestId}
+                        onClick={() => void handleApprovePairing(activePairingResult.pairingRequestId, activePairingResult.pairingPin)}
+                      >
+                        {approvingPairingId === activePairingResult.pairingRequestId ? "Approving..." : "Approve Pairing Now"}
+                      </button>
+                    </div>
+                  </>
+                )}
+              </div>
+            </div>
+          )}
+        </main>
+      )}
+
+      {/* ======================================================================================== */}
+      {/* BUILD 04: SUBSCRIPTION & ENTITLEMENT FOUNDATION WORKSPACE */}
+      {/* ======================================================================================== */}
+      {activeTab === "subscription" && (
+        <main className="purchase-workspace workspace-scrollable">
+          {/* Top KPI Metrics Cards */}
+          <div className="product-kpi-bar" style={{ gridTemplateColumns: "repeat(4, 1fr)" }}>
+            <div className="product-kpi-card">
+              <span className="product-kpi-label">Current Plan</span>
+              <span className="product-kpi-val cyan">
+                {subscriptionOverview?.plan?.code || "PRO"}
+              </span>
+              <span className="product-kpi-sub">
+                {subscriptionOverview?.plan?.name || "Professional Tier"}
+              </span>
+            </div>
+            <div className="product-kpi-card">
+              <span className="product-kpi-label">Subscription Status</span>
+              <span className={`product-kpi-val ${subscriptionOverview?.effectiveSubscriptionStatus === "ACTIVE" || subscriptionOverview?.effectiveSubscriptionStatus === "TRIAL"
+                ? "emerald"
+                : "rose"
+                }`}>
+                {subscriptionOverview?.effectiveSubscriptionStatus || "ACTIVE"}
+              </span>
+              <span className="product-kpi-sub">
+                {subscriptionOverview?.subscription?.expiresAt ? `Expires: ${subscriptionOverview.subscription.expiresAt.substring(0, 10)}` : "Perpetual / Active"}
+              </span>
+            </div>
+            <div className="product-kpi-card">
+              <span className="product-kpi-label">Account Entitlement</span>
+              <span className={`product-kpi-val ${subscriptionOverview?.effectiveEntitlementState === "ACTIVE" ? "emerald" : "rose"
+                }`}>
+                {subscriptionOverview?.effectiveEntitlementState || "ACTIVE"}
+              </span>
+              <span className="product-kpi-sub">Commercial Access State</span>
+            </div>
+            <div className="product-kpi-card">
+              <span className="product-kpi-label">Effective Access</span>
+              <span className={`product-kpi-val ${subscriptionOverview?.canAccess !== false ? "emerald" : "rose"}`}>
+                {subscriptionOverview?.canAccess !== false ? "GRANTED" : "DENIED"}
+              </span>
+              <span className="product-kpi-sub">Operations Authorized</span>
+            </div>
+          </div>
+
+          {/* Subscription Details & Foundation Actions */}
+          <section className="product-table-section">
+            <div className="product-filter-bar">
+              <div style={{ display: "flex", alignItems: "center", gap: "0.75rem" }}>
+                <span style={{ fontWeight: 600, color: "var(--text-primary)", fontSize: "0.95rem" }}>
+                  Subscription & Entitlement Details
+                </span>
+                <span className="tab-badge" style={{ background: "rgba(16, 185, 129, 0.2)", color: "#34d399" }}>
+                  Foundation Status: Authoritative
+                </span>
+              </div>
+              <div style={{ display: "flex", gap: "0.6rem" }}>
+                <button
+                  type="button"
+                  className="btn btn-secondary"
+                  onClick={() => void loadSubscriptionOverview()}
+                  disabled={loadingSubscription}
+                  style={{ fontSize: "0.8rem", padding: "0.4rem 0.8rem" }}
+                >
+                  {loadingSubscription ? "Refreshing..." : "↻ Refresh"}
+                </button>
+              </div>
+            </div>
+
+            {subscriptionError && (
+              <div className="error-banner" style={{ margin: "1rem" }}>
+                ⚠️ {subscriptionError}
+              </div>
+            )}
+
+            <div className="subscription-two-col-grid">
+              {/* Subscription Overview Card */}
+              <div style={{ background: "var(--bg-secondary)", borderRadius: "8px", padding: "1.25rem", border: "1px solid var(--border-subtle)" }}>
+                <h4 style={{ margin: "0 0 1rem 0", color: "var(--text-primary)", fontSize: "0.95rem" }}>Active Subscription Overview</h4>
+                <div style={{ display: "flex", flexDirection: "column", gap: "0.75rem", fontSize: "0.85rem" }}>
+                  <div className="subscription-kv-row">
+                    <span style={{ color: "var(--text-secondary)" }}>Plan Name:</span>
+                    <span style={{ fontWeight: 600, color: "var(--text-primary)" }}>{subscriptionOverview?.plan?.name || "Pro Tier"} ({subscriptionOverview?.plan?.code || "PRO"})</span>
+                  </div>
+                  <div className="subscription-kv-row">
+                    <span style={{ color: "var(--text-secondary)" }}>Description:</span>
+                    <span style={{ color: "var(--text-primary)" }}>{subscriptionOverview?.plan?.description || "High-throughput retail operations"}</span>
+                  </div>
+                  <div className="subscription-kv-row">
+                    <span style={{ color: "var(--text-secondary)" }}>Subscription ID:</span>
+                    <span style={{ fontFamily: "var(--font-mono)", fontSize: "0.78rem", overflowWrap: "anywhere" }}>{subscriptionOverview?.subscription?.id || "sub_active_primary"}</span>
+                  </div>
+                  <div className="subscription-kv-row">
+                    <span style={{ color: "var(--text-secondary)" }}>Started At:</span>
+                    <span>{formatSubscriptionTimestamp(subscriptionOverview?.subscription?.startedAt)}</span>
+                  </div>
+                  <div className="subscription-kv-row">
+                    <span style={{ color: "var(--text-secondary)" }}>Expires At:</span>
+                    <span>{formatSubscriptionTimestamp(subscriptionOverview?.subscription?.expiresAt, "Never (Perpetual / Unrestricted)")}</span>
+                  </div>
+                  {subscriptionOverview?.subscription?.cancelledAt && (
+                    <div className="subscription-kv-row" style={{ color: "var(--accent-rose)" }}>
+                      <span>Cancelled At:</span>
+                      <span>{formatSubscriptionTimestamp(subscriptionOverview.subscription.cancelledAt)}</span>
+                    </div>
+                  )}
+                  <div className="subscription-kv-row">
+                    <span style={{ color: "var(--text-secondary)" }}>Account Entitlement:</span>
+                    <span style={{ fontWeight: 600, color: subscriptionOverview?.effectiveEntitlementState === "ACTIVE" ? "var(--accent-emerald)" : "var(--accent-rose)" }}>
+                      {subscriptionOverview?.effectiveEntitlementState || "ACTIVE"}
+                    </span>
+                  </div>
+                </div>
+              </div>
+
+              {/* Administrative Foundation Controls */}
+              <div style={{ background: "var(--bg-secondary)", borderRadius: "8px", padding: "1.25rem", border: "1px solid var(--border-subtle)" }}>
+                <h4 style={{ margin: "0 0 0.5rem 0", color: "var(--text-primary)", fontSize: "0.95rem" }}>Admin Subscription Management</h4>
+                <p style={{ margin: "0 0 1rem 0", color: "var(--text-secondary)", fontSize: "0.8rem", lineHeight: 1.4 }}>
+                  Manage evaluation trials, active plans, and local subscription entitlements for this workspace.
+                </p>
+                <div style={{ display: "flex", flexDirection: "column", gap: "0.6rem" }}>
+                  <button
+                    type="button"
+                    className="btn btn-primary"
+                    disabled={loadingSubscription}
+                    onClick={() => void handleStartTrial()}
+                    style={{ fontSize: "0.82rem", padding: "0.5rem 0.8rem", textAlign: "left" }}
+                  >
+                    🚀 Start 14-Day Evaluation Trial
+                  </button>
+                  <button
+                    type="button"
+                    className="btn btn-secondary"
+                    disabled={loadingSubscription}
+                    onClick={() => void handleActivatePlan("PRO")}
+                    style={{ fontSize: "0.82rem", padding: "0.5rem 0.8rem", textAlign: "left" }}
+                  >
+                    ⭐ Activate Professional Tier (1 Year)
+                  </button>
+                  <button
+                    type="button"
+                    className="btn btn-secondary"
+                    disabled={loadingSubscription}
+                    onClick={() => void handleActivatePlan("BUSINESS")}
+                    style={{ fontSize: "0.82rem", padding: "0.5rem 0.8rem", textAlign: "left" }}
+                  >
+                    🏢 Activate Business Tier (1 Year)
+                  </button>
+                  <button
+                    type="button"
+                    className="btn btn-danger"
+                    disabled={loadingSubscription}
+                    onClick={() => void handleCancelSubscription()}
+                    style={{ fontSize: "0.82rem", padding: "0.5rem 0.8rem", textAlign: "left", marginTop: "0.5rem" }}
+                  >
+                    ✕ Cancel Active Subscription (Revoke Entitlement)
+                  </button>
+                </div>
+
+                {subscriptionPlansList.length > 0 && (
+                  <div style={{ marginTop: "1rem", paddingTop: "0.75rem", borderTop: "1px dashed var(--border-subtle)" }}>
+                    <span style={{ fontSize: "0.75rem", color: "var(--text-tertiary)", display: "block", marginBottom: "0.4rem" }}>
+                      Registered Offering Plans ({subscriptionPlansList.length}):
+                    </span>
+                    <div style={{ display: "flex", flexWrap: "wrap", gap: "0.4rem" }}>
+                      {subscriptionPlansList.map((p) => (
+                        <span key={p.id} className="tab-badge" style={{ fontSize: "0.72rem", background: "var(--bg-tertiary)", color: "var(--text-secondary)" }}>
+                          {p.code}: {p.name}
+                        </span>
+                      ))}
+                    </div>
+                  </div>
+                )}
+              </div>
+            </div>
+          </section>
+
+          {/* BUILD 05: Cryptographic License & Offline Activation */}
+          <section className="product-table-section" style={{ marginTop: "1.5rem" }}>
+            <div className="product-filter-bar">
+              <div style={{ display: "flex", alignItems: "center", gap: "0.75rem" }}>
+                <span style={{ fontWeight: 600, color: "var(--text-primary)", fontSize: "0.95rem" }}>
+                  Cryptographic License & Offline Activation
+                </span>
+                <span
+                  className="tab-badge"
+                  style={{
+                    background: licenseOverview?.isValid ? "rgba(16, 185, 129, 0.2)" : "rgba(244, 63, 94, 0.2)",
+                    color: licenseOverview?.isValid ? "#34d399" : "#fb7185",
+                  }}
+                >
+                  Status: {licenseOverview?.license?.status || (licenseOverview?.hasLicense ? "ACTIVE" : "NO LICENSE")}
+                </span>
+              </div>
+              <div style={{ display: "flex", gap: "0.6rem" }}>
+                <button
+                  type="button"
+                  className="btn btn-secondary"
+                  onClick={() => void loadLicenseOverview()}
+                  disabled={loadingLicense}
+                  style={{ fontSize: "0.8rem", padding: "0.4rem 0.8rem" }}
+                >
+                  {loadingLicense ? "Checking..." : "↻ Verify License"}
+                </button>
+                <button
+                  type="button"
+                  className="btn btn-primary"
+                  onClick={() => setShowImportLicenseModal(true)}
+                  style={{ fontSize: "0.8rem", padding: "0.4rem 0.8rem" }}
+                >
+                  🔑 Import License
+                </button>
+              </div>
+            </div>
+
+            {licenseError && (
+              <div className="error-banner" style={{ margin: "1rem" }}>
+                ⚠️ {licenseError}
+              </div>
+            )}
+
+            <div className="subscription-two-col-grid">
+              {/* License Details Card */}
+              <div style={{ background: "var(--bg-secondary)", borderRadius: "8px", padding: "1.25rem", border: "1px solid var(--border-subtle)" }}>
+                <h4 style={{ margin: "0 0 1rem 0", color: "var(--text-primary)", fontSize: "0.95rem" }}>Cryptographic License Grant</h4>
+                <div style={{ display: "flex", flexDirection: "column", gap: "0.75rem", fontSize: "0.85rem" }}>
+                  <div className="subscription-kv-row">
+                    <span style={{ color: "var(--text-secondary)" }}>License ID:</span>
+                    <span style={{ fontFamily: "var(--font-mono)", fontSize: "0.78rem", overflowWrap: "anywhere" }}>{licenseOverview?.license?.id || "N/A"}</span>
+                  </div>
+                  <div className="subscription-kv-row">
+                    <span style={{ color: "var(--text-secondary)" }}>Plan Code:</span>
+                    <span style={{ fontWeight: 600, color: "var(--text-primary)" }}>{licenseOverview?.license?.planCode || "PRO"}</span>
+                  </div>
+                  <div className="subscription-kv-row">
+                    <span style={{ color: "var(--text-secondary)" }}>Valid From:</span>
+                    <span>{formatSubscriptionTimestamp(licenseOverview?.license?.validFrom)}</span>
+                  </div>
+                  <div className="subscription-kv-row">
+                    <span style={{ color: "var(--text-secondary)" }}>Expires At:</span>
+                    <span style={{ color: licenseOverview?.isExpired ? "var(--accent-rose)" : "inherit" }}>
+                      {formatSubscriptionTimestamp(licenseOverview?.license?.expiresAt, "Never (Perpetual / Unrestricted)")}
+                    </span>
+                  </div>
+                  <div className="subscription-kv-row">
+                    <span style={{ color: "var(--text-secondary)" }}>Signature Algorithm:</span>
+                    <span style={{ fontFamily: "var(--font-mono)", fontSize: "0.78rem", color: "var(--text-secondary)" }}>Ed25519 (Asymmetric Public Key)</span>
+                  </div>
+                  <div className="subscription-kv-row">
+                    <span style={{ color: "var(--text-secondary)" }}>Cryptographic Verification:</span>
+                    <span style={{ fontWeight: 600, color: licenseOverview?.isValid ? "var(--accent-emerald)" : "var(--accent-rose)" }}>
+                      {licenseOverview?.isValid ? "✓ Cryptographically Verified (Local Offline)" : "✗ Unverified or Expired"}
+                    </span>
+                  </div>
+                </div>
+              </div>
+
+              {/* Device Seat & Offline Activation Card */}
+              <div style={{ background: "var(--bg-secondary)", borderRadius: "8px", padding: "1.25rem", border: "1px solid var(--border-subtle)" }}>
+                <h4 style={{ margin: "0 0 0.5rem 0", color: "var(--text-primary)", fontSize: "0.95rem" }}>Device Seat & Offline Activation</h4>
+                <p style={{ margin: "0 0 1rem 0", color: "var(--text-secondary)", fontSize: "0.8rem", lineHeight: 1.4 }}>
+                  Merchant OS operates fully offline after local cryptographic activation. Device seats are governed by the license grant tier limit.
+                </p>
+                <div style={{ display: "flex", flexDirection: "column", gap: "0.75rem", fontSize: "0.85rem" }}>
+                  <div className="subscription-kv-row">
+                    <span style={{ color: "var(--text-secondary)" }}>Device Seat Limit:</span>
+                    <span style={{ fontWeight: 600 }}>{licenseOverview?.deviceLimit && licenseOverview.deviceLimit < 9999 ? formatCountLabel(licenseOverview.deviceLimit, "Device") : "Unlimited Seats"}</span>
+                  </div>
+                  <div className="subscription-kv-row">
+                    <span style={{ color: "var(--text-secondary)" }}>Active Device Activations:</span>
+                    <span style={{ fontWeight: 600 }}>{formatCountLabel(licenseOverview?.activationsCount ?? 0, "seat")} used</span>
+                  </div>
+                  <div className="subscription-kv-row">
+                    <span style={{ color: "var(--text-secondary)" }}>Current Device Activation:</span>
+                    <span style={{ fontWeight: 600, color: licenseOverview?.currentDeviceActivated ? "var(--accent-emerald)" : "var(--accent-amber)" }}>
+                      {licenseOverview?.currentDeviceActivated ? "✓ Device Activated Locally" : "Pending Activation"}
+                    </span>
+                  </div>
+                  {!licenseOverview?.currentDeviceActivated && (
+                    <button
+                      type="button"
+                      className="btn btn-secondary"
+                      disabled={loadingLicense}
+                      onClick={() => void handleActivateThisDevice()}
+                      style={{ fontSize: "0.82rem", padding: "0.5rem 0.8rem", marginTop: "0.5rem" }}
+                    >
+                      💻 Activate This Physical Device Seat
+                    </button>
+                  )}
+                </div>
+              </div>
+            </div>
+          </section>
+
+          {/* Import License Modal */}
+          {renderImportLicenseModal()}
+        </main>
+      )}
+
       {activeTab === "ai" && (
         <AiAssistantWorkspace
           currentUser={currentUser}
@@ -8016,6 +10208,7 @@ export default function App() {
           }}
         />
       )}
+      </ErrorBoundary>
 
 
       {/* ======================================================================================== */}
@@ -8023,13 +10216,25 @@ export default function App() {
       {/* ======================================================================================== */}
       {preparedSaleQuote && (
         <div className="modal-backdrop">
-          <div className="modal-card">
+          <div
+            className="modal-dialog sale-quote-modal-dialog"
+            role="dialog"
+            aria-modal="true"
+            aria-labelledby="confirm-sale-modal-title"
+          >
             <div className="modal-header">
-              <h3 className="modal-title">Confirm Sale & Generate Invoice</h3>
+              <div>
+                <h3 id="confirm-sale-modal-title" className="modal-title">
+                  Confirm Sale &amp; Generate Invoice
+                </h3>
+                <div className="modal-subtitle">Pre-Commit Inventory &amp; Settlement Review</div>
+              </div>
               <button
                 type="button"
-                className="modal-close"
+                className="btn-modal-close"
+                aria-label="Close modal"
                 onClick={() => setPreparedSaleQuote(null)}
+                disabled={confirmingSale}
               >
                 &times;
               </button>
@@ -8037,37 +10242,37 @@ export default function App() {
 
             <div className="modal-body">
               <div className="quote-metadata-banner">
-                <div>
+                <div className="quote-meta-item">
                   <span className="meta-label">Invoice:</span>
                   <span className="meta-val font-mono">{preparedSaleQuote.saleNumber}</span>
                 </div>
-                <div>
+                <div className="quote-meta-item">
                   <span className="meta-label">Customer:</span>
                   <span className="meta-val">{preparedSaleQuote.customerName || "Walk-in Customer"}</span>
                 </div>
-                <div>
+                <div className="quote-meta-item">
                   <span className="meta-label">Preparation Token:</span>
                   <span className="meta-token">{preparedSaleQuote.preparationToken.slice(0, 16)}...</span>
                 </div>
               </div>
 
               <div className="quote-items-preview">
-                <table className="items-table">
+                <table className="items-table sale-quote-table">
                   <thead>
                     <tr>
                       <th>Product</th>
-                      <th>Quantity</th>
-                      <th>Selling Price</th>
-                      <th>Line Total</th>
+                      <th className="num">Quantity</th>
+                      <th className="num">Selling Price</th>
+                      <th className="num">Line Total</th>
                     </tr>
                   </thead>
                   <tbody>
                     {preparedSaleQuote.items.map((it) => (
                       <tr key={it.productId}>
-                        <td>{it.productName}</td>
-                        <td>{(it.quantity / 1000).toFixed(it.unit === "pcs" ? 0 : 3)} {it.unit}</td>
-                        <td>₹{(it.unitPriceCents / 100).toFixed(2)}</td>
-                        <td>₹{(it.lineTotalCents / 100).toFixed(2)}</td>
+                        <td className="sale-quote-product-cell">{it.productName}</td>
+                        <td className="num font-mono">{formatStockWithUnit(it.quantity, it.unit)}</td>
+                        <td className="num font-mono">{formatCurrencyInr(it.unitPriceCents)}</td>
+                        <td className="num font-mono">{formatCurrencyInr(it.lineTotalCents)}</td>
                       </tr>
                     ))}
                   </tbody>
@@ -8077,18 +10282,30 @@ export default function App() {
               <div className="quote-totals-grid">
                 <div className="quote-total-box">
                   <span className="box-title">Total Sale</span>
-                  <span className="box-amount">₹{(preparedSaleQuote.totalAmountCents / 100).toFixed(2)}</span>
+                  <span className="box-amount">{formatCurrencyInr(preparedSaleQuote.totalAmountCents)}</span>
                 </div>
                 <div className="quote-total-box">
                   <span className="box-title">Settlement Mode</span>
-                  <span className="box-amount" style={{ color: preparedSaleQuote.settlementMode === "PAID" ? "var(--accent-emerald)" : "var(--accent-amber)" }}>
+                  <span
+                    className="box-amount"
+                    style={{
+                      color:
+                        preparedSaleQuote.settlementMode === "PAID"
+                          ? "var(--accent-emerald)"
+                          : "var(--accent-amber)",
+                    }}
+                  >
                     {preparedSaleQuote.settlementMode}
                   </span>
                 </div>
                 <div className="quote-total-box">
-                  <span className="box-title">{preparedSaleQuote.settlementMode === "PAID" ? "Method" : "Khata Balance"}</span>
+                  <span className="box-title">
+                    {preparedSaleQuote.settlementMode === "PAID" ? "Method" : "Khata Balance"}
+                  </span>
                   <span className="box-amount">
-                    {preparedSaleQuote.settlementMode === "PAID" ? (preparedSaleQuote.paymentMethod || "CASH") : `Due: ₹${(preparedSaleQuote.creditAmountCents / 100).toFixed(2)}`}
+                    {preparedSaleQuote.settlementMode === "PAID"
+                      ? preparedSaleQuote.paymentMethod || "CASH"
+                      : `Due: ${formatCurrencyInr(preparedSaleQuote.creditAmountCents)}`}
                   </span>
                 </div>
               </div>
@@ -8098,7 +10315,7 @@ export default function App() {
               </div>
             </div>
 
-            <div className="modal-footer">
+            <div className="modal-footer sale-modal-footer">
               <button
                 type="button"
                 className="btn btn-secondary"
@@ -8125,18 +10342,28 @@ export default function App() {
       {/* ======================================================================================== */}
       {completedSaleReceipt && (
         <div className="modal-backdrop">
-          <div className="modal-card" style={{ maxWidth: "480px" }}>
+          <div
+            className="modal-dialog sale-receipt-modal-dialog"
+            role="dialog"
+            aria-modal="true"
+            aria-labelledby="sale-complete-modal-title"
+          >
             <div className="modal-header">
               <div className="receipt-header">
-                <div className="receipt-check-icon">&#10003;</div>
-                <div>
-                  <h3 className="modal-title">Sale Complete & Committed</h3>
-                  <div className="header-subtitle">Invoice #{completedSaleReceipt.saleNumber}</div>
+                <div className="receipt-check-icon" style={{ flexShrink: 0 }}>
+                  &#10003;
+                </div>
+                <div style={{ minWidth: 0 }}>
+                  <h3 id="sale-complete-modal-title" className="modal-title">
+                    Sale Complete &amp; Committed
+                  </h3>
+                  <div className="modal-subtitle">Invoice #{completedSaleReceipt.saleNumber}</div>
                 </div>
               </div>
               <button
                 type="button"
-                className="modal-close"
+                className="btn-modal-close"
+                aria-label="Close modal"
                 onClick={() => setCompletedSaleReceipt(null)}
               >
                 &times;
@@ -8159,7 +10386,7 @@ export default function App() {
                 </div>
                 <div className="receipt-row">
                   <span>Date:</span>
-                  <span>{new Date().toLocaleDateString()} {new Date().toLocaleTimeString()}</span>
+                  <span>{formatHistoryDateTime(completedSaleReceipt.createdAt || completedSaleReceipt.saleDate)}</span>
                 </div>
                 {completedSaleReceipt.customerName && (
                   <div className="receipt-row">
@@ -8169,7 +10396,10 @@ export default function App() {
                 )}
                 <div className="receipt-row">
                   <span>Settlement:</span>
-                  <strong>{completedSaleReceipt.settlementMode} {completedSaleReceipt.paymentMethod ? `(${completedSaleReceipt.paymentMethod})` : ""}</strong>
+                  <strong>
+                    {completedSaleReceipt.settlementMode}{" "}
+                    {completedSaleReceipt.paymentMethod ? `(${completedSaleReceipt.paymentMethod})` : ""}
+                  </strong>
                 </div>
 
                 <div className="divider-dashed" />
@@ -8180,10 +10410,10 @@ export default function App() {
                       <div>
                         <div>{it.productName}</div>
                         <span className="receipt-sub">
-                          {(it.quantity / 1000).toFixed(it.unit === "pcs" ? 0 : 3)} {it.unit} &times; ₹{(it.unitPriceCents / 100).toFixed(2)}
+                          {formatStockWithUnit(it.quantity, it.unit)} &times; {formatCurrencyInr(it.unitPriceCents)}
                         </span>
                       </div>
-                      <div>₹{(it.totalCents / 100).toFixed(2)}</div>
+                      <div>{formatCurrencyInr(it.totalCents)}</div>
                     </div>
                   ))}
                 </div>
@@ -8192,16 +10422,16 @@ export default function App() {
 
                 <div className="receipt-row receipt-total-row">
                   <span>TOTAL AMOUNT:</span>
-                  <span>₹{(completedSaleReceipt.totalAmountCents / 100).toFixed(2)}</span>
+                  <span>{formatCurrencyInr(completedSaleReceipt.totalAmountCents)}</span>
                 </div>
                 <div className="receipt-row">
                   <span>Paid:</span>
-                  <span>₹{(completedSaleReceipt.paidAmountCents / 100).toFixed(2)}</span>
+                  <span>{formatCurrencyInr(completedSaleReceipt.paidAmountCents)}</span>
                 </div>
                 {completedSaleReceipt.creditAmountCents > 0 && (
                   <div className="receipt-row" style={{ color: "#d97706" }}>
                     <span>Khata Due:</span>
-                    <span>₹{(completedSaleReceipt.creditAmountCents / 100).toFixed(2)}</span>
+                    <span>{formatCurrencyInr(completedSaleReceipt.creditAmountCents)}</span>
                   </div>
                 )}
 
@@ -8212,7 +10442,7 @@ export default function App() {
               </div>
             </div>
 
-            <div className="modal-footer">
+            <div className="modal-footer sale-modal-footer">
               <button
                 type="button"
                 className="btn btn-secondary"
@@ -8344,9 +10574,9 @@ export default function App() {
                     {preparedPurchaseQuote.items.map((it) => (
                       <tr key={it.productId}>
                         <td>{it.productName}</td>
-                        <td>{(it.quantity / 1000).toFixed(it.unit === "pcs" ? 0 : 3)} {it.unit}</td>
-                        <td>₹{(it.unitCostCents / 100).toFixed(2)}</td>
-                        <td>₹{(it.lineTotalCents / 100).toFixed(2)}</td>
+                        <td>{formatStockWithUnit(it.quantity, it.unit)}</td>
+                        <td>{formatCurrencyInr(it.unitCostCents)}</td>
+                        <td>{formatCurrencyInr(it.lineTotalCents)}</td>
                       </tr>
                     ))}
                   </tbody>
@@ -8356,15 +10586,15 @@ export default function App() {
               <div className="quote-totals-grid">
                 <div className="quote-total-box">
                   <span className="box-title">Total PO Amount</span>
-                  <span className="box-amount">₹{(preparedPurchaseQuote.totalAmountCents / 100).toFixed(2)}</span>
+                  <span className="box-amount">{formatCurrencyInr(preparedPurchaseQuote.totalAmountCents)}</span>
                 </div>
                 <div className="quote-total-box">
                   <span className="box-title">Paid Amount</span>
-                  <span className="box-amount text-emerald">₹{(preparedPurchaseQuote.paidAmountCents / 100).toFixed(2)}</span>
+                  <span className="box-amount text-emerald">{formatCurrencyInr(preparedPurchaseQuote.paidAmountCents)}</span>
                 </div>
                 <div className="quote-total-box">
                   <span className="box-title">Supplier Payable Due</span>
-                  <span className="box-amount text-amber">₹{(preparedPurchaseQuote.creditAmountCents / 100).toFixed(2)}</span>
+                  <span className="box-amount text-amber">{formatCurrencyInr(preparedPurchaseQuote.creditAmountCents)}</span>
                 </div>
               </div>
 
@@ -8432,6 +10662,10 @@ export default function App() {
                   <strong>{completedPurchaseReceipt.purchaseNumber}</strong>
                 </div>
                 <div className="receipt-row">
+                  <span>Date:</span>
+                  <span>{formatHistoryDateTime(completedPurchaseReceipt.createdAt || completedPurchaseReceipt.purchaseDate)}</span>
+                </div>
+                <div className="receipt-row">
                   <span>Supplier:</span>
                   <span>{completedPurchaseReceipt.supplierName}</span>
                 </div>
@@ -8448,10 +10682,10 @@ export default function App() {
                       <div>
                         <div>{it.productName}</div>
                         <span className="receipt-sub">
-                          {(it.quantity / 1000).toFixed(it.unit === "pcs" ? 0 : 3)} {it.unit} &times; ₹{(it.unitCostCents / 100).toFixed(2)}
+                          {formatStockWithUnit(it.quantity, it.unit)} &times; {formatCurrencyInr(it.unitCostCents)}
                         </span>
                       </div>
-                      <div>₹{(it.totalCents / 100).toFixed(2)}</div>
+                      <div>{formatCurrencyInr(it.totalCents)}</div>
                     </div>
                   ))}
                 </div>
@@ -8460,15 +10694,15 @@ export default function App() {
 
                 <div className="receipt-row receipt-total-row">
                   <span>TOTAL COST:</span>
-                  <span>₹{(completedPurchaseReceipt.totalAmountCents / 100).toFixed(2)}</span>
+                  <span>{formatCurrencyInr(completedPurchaseReceipt.totalAmountCents)}</span>
                 </div>
                 <div className="receipt-row">
                   <span>Amount Paid:</span>
-                  <span>₹{(completedPurchaseReceipt.paidAmountCents / 100).toFixed(2)}</span>
+                  <span>{formatCurrencyInr(completedPurchaseReceipt.paidAmountCents)}</span>
                 </div>
                 <div className="receipt-row">
                   <span>Payable Due:</span>
-                  <span>₹{(completedPurchaseReceipt.creditAmountCents / 100).toFixed(2)}</span>
+                  <span>{formatCurrencyInr(completedPurchaseReceipt.creditAmountCents)}</span>
                 </div>
               </div>
             </div>
@@ -8581,7 +10815,7 @@ export default function App() {
             <form onSubmit={handlePreparePayment}>
               <div className="modal-body">
                 {/* Current Outstanding Due Notice Box */}
-                <div className="alert-box-info" style={{ background: "rgba(245, 158, 11, 0.1)", borderColor: "var(--accent-amber)", color: "#fde68a", marginBottom: "1rem" }}>
+                <div className="alert-box-info" style={{ background: "#FFFBEB", borderLeft: "3px solid #D97706", color: "#92400E", marginBottom: "1rem" }}>
                   <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
                     <span>Current Outstanding Khata Due:</span>
                     <strong style={{ fontSize: "1.05rem" }}>
@@ -8618,7 +10852,7 @@ export default function App() {
                     style={{ fontSize: "0.75rem", padding: "0.25rem 0.6rem" }}
                     onClick={() => setPaymentAmountRupees((selectedCreditCustomer.currentCreditCents / 100).toFixed(2))}
                   >
-                    Full Due (₹{(selectedCreditCustomer.currentCreditCents / 100).toFixed(2)})
+                    Full Due ({formatCurrencyInr(selectedCreditCustomer.currentCreditCents)})
                   </button>
                   {[500, 1000, 2000].map((preset) => {
                     const presetCents = preset * 100;
@@ -8730,19 +10964,19 @@ export default function App() {
                 <div className="quote-total-box">
                   <span className="box-title">Balance Before</span>
                   <span className="box-amount" style={{ color: "var(--accent-amber)" }}>
-                    ₹{(preparedCustomerPaymentQuote.balanceBeforeCents / 100).toFixed(2)}
+                    {formatCurrencyInr(preparedCustomerPaymentQuote.balanceBeforeCents)}
                   </span>
                 </div>
                 <div className="quote-total-box">
                   <span className="box-title">Settlement Amount</span>
                   <span className="box-amount" style={{ color: "var(--accent-emerald)" }}>
-                    ₹{(preparedCustomerPaymentQuote.amountCents / 100).toFixed(2)}
+                    {formatCurrencyInr(preparedCustomerPaymentQuote.amountCents)}
                   </span>
                 </div>
                 <div className="quote-total-box">
                   <span className="box-title">Balance After (Remaining)</span>
                   <span className="box-amount" style={{ color: preparedCustomerPaymentQuote.balanceAfterCents === 0 ? "var(--accent-emerald)" : "var(--accent-amber)" }}>
-                    ₹{(preparedCustomerPaymentQuote.balanceAfterCents / 100).toFixed(2)}
+                    {formatCurrencyInr(preparedCustomerPaymentQuote.balanceAfterCents)}
                   </span>
                 </div>
                 <div className="quote-total-box">
@@ -8754,7 +10988,7 @@ export default function App() {
               </div>
 
               {preparedCustomerPaymentQuote.notes && (
-                <div style={{ padding: "0.6rem 0.8rem", background: "rgba(255,255,255,0.03)", borderRadius: "0.5rem", border: "1px solid var(--border-subtle)", marginBottom: "1rem", fontSize: "0.82rem" }}>
+                <div style={{ padding: "0.6rem 0.8rem", background: "#F8FAFC", borderRadius: "0.5rem", border: "1px solid var(--border-subtle)", marginBottom: "1rem", fontSize: "0.82rem" }}>
                   <span style={{ color: "var(--text-muted)" }}>Merchant Note: </span>
                   <span>{preparedCustomerPaymentQuote.notes}</span>
                 </div>
@@ -8850,16 +11084,16 @@ export default function App() {
 
                 <div className="receipt-row">
                   <span>Previous Balance Due:</span>
-                  <span>₹{(completedCustomerPaymentReceipt.balanceBeforeCents / 100).toFixed(2)}</span>
+                  <span>{formatCurrencyInr(completedCustomerPaymentReceipt.balanceBeforeCents)}</span>
                 </div>
                 <div className="receipt-row receipt-total-row">
                   <span>AMOUNT RECEIVED:</span>
-                  <span style={{ color: "var(--accent-emerald)" }}>₹{(completedCustomerPaymentReceipt.amountCents / 100).toFixed(2)}</span>
+                  <span style={{ color: "var(--accent-emerald)" }}>{formatCurrencyInr(completedCustomerPaymentReceipt.amountCents)}</span>
                 </div>
                 <div className="receipt-row" style={{ fontWeight: 600 }}>
                   <span>Remaining Due:</span>
                   <span style={{ color: completedCustomerPaymentReceipt.balanceAfterCents === 0 ? "#10b981" : "#d97706" }}>
-                    ₹{(completedCustomerPaymentReceipt.balanceAfterCents / 100).toFixed(2)}
+                    {formatCurrencyInr(completedCustomerPaymentReceipt.balanceAfterCents)}
                   </span>
                 </div>
 
@@ -8913,10 +11147,10 @@ export default function App() {
             <form onSubmit={handlePrepareSupplierPayment}>
               <div className="modal-body">
                 {/* Current Outstanding Due Notice Box */}
-                <div className="alert-box-info" style={{ background: "rgba(99, 102, 241, 0.1)", borderColor: "#6366f1", color: "#c7d2fe", marginBottom: "1rem" }}>
+                <div className="alert-box-info" style={{ background: "#EEF2FF", borderLeft: "3px solid #4F46E5", color: "#3730A3", marginBottom: "1rem" }}>
                   <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
                     <span>Current Outstanding Payable:</span>
-                    <strong style={{ fontSize: "1.05rem", color: "#818cf8" }}>
+                    <strong style={{ fontSize: "1.05rem", color: "#4338CA" }}>
                       ₹{(selectedSupplier.currentOutstandingCents / 100).toLocaleString("en-IN", { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
                     </strong>
                   </div>
@@ -9064,7 +11298,7 @@ export default function App() {
             </div>
 
             <div className="modal-body">
-              <div className="alert-box-info" style={{ background: "rgba(56, 189, 248, 0.08)", borderColor: "var(--accent-cyan)", color: "#bae6fd", marginBottom: "1.25rem" }}>
+              <div className="alert-box-info" style={{ background: "#F0F9FF", borderLeft: "3px solid #0284C7", color: "#075985", marginBottom: "1.25rem" }}>
                 <p style={{ margin: 0, fontSize: "0.82rem", lineHeight: 1.5 }}>
                   Review quote details before final confirmation. No database changes have been applied.
                 </p>
@@ -9098,18 +11332,18 @@ export default function App() {
 
                 <div className="quote-row">
                   <span className="quote-label">Current Outstanding Payable:</span>
-                  <span className="quote-val">₹{(preparedSupplierPaymentQuote.balanceBeforeCents / 100).toFixed(2)}</span>
+                  <span className="quote-val">{formatCurrencyInr(preparedSupplierPaymentQuote.balanceBeforeCents)}</span>
                 </div>
                 <div className="quote-row" style={{ fontSize: "1.05rem", fontWeight: 700 }}>
                   <span className="quote-label" style={{ color: "var(--text-primary)" }}>Payment Amount:</span>
                   <span className="quote-val" style={{ color: "var(--accent-emerald)" }}>
-                    -₹{(preparedSupplierPaymentQuote.amountCents / 100).toFixed(2)}
+                    -{formatCurrencyInr(preparedSupplierPaymentQuote.amountCents)}
                   </span>
                 </div>
                 <div className="quote-row" style={{ fontSize: "1.05rem", fontWeight: 700 }}>
                   <span className="quote-label" style={{ color: "var(--text-primary)" }}>New Outstanding Balance:</span>
                   <span className="quote-val" style={{ color: preparedSupplierPaymentQuote.balanceAfterCents === 0 ? "var(--accent-emerald)" : "#f87171" }}>
-                    ₹{(preparedSupplierPaymentQuote.balanceAfterCents / 100).toFixed(2)}
+                    {formatCurrencyInr(preparedSupplierPaymentQuote.balanceAfterCents)}
                   </span>
                 </div>
               </div>
@@ -9195,16 +11429,16 @@ export default function App() {
 
                 <div className="receipt-row">
                   <span>Previous Payable Due:</span>
-                  <span>₹{(completedSupplierPaymentReceipt.balanceBeforeCents / 100).toFixed(2)}</span>
+                  <span>{formatCurrencyInr(completedSupplierPaymentReceipt.balanceBeforeCents)}</span>
                 </div>
                 <div className="receipt-row receipt-total-row">
                   <span>AMOUNT DISBURSED:</span>
-                  <span style={{ color: "var(--accent-emerald)" }}>₹{(completedSupplierPaymentReceipt.amountCents / 100).toFixed(2)}</span>
+                  <span style={{ color: "var(--accent-emerald)" }}>{formatCurrencyInr(completedSupplierPaymentReceipt.amountCents)}</span>
                 </div>
                 <div className="receipt-row" style={{ fontWeight: 600 }}>
                   <span>Remaining Payable:</span>
                   <span style={{ color: completedSupplierPaymentReceipt.balanceAfterCents === 0 ? "#10b981" : "#f87171" }}>
-                    ₹{(completedSupplierPaymentReceipt.balanceAfterCents / 100).toFixed(2)}
+                    {formatCurrencyInr(completedSupplierPaymentReceipt.balanceAfterCents)}
                   </span>
                 </div>
 
@@ -9240,22 +11474,23 @@ export default function App() {
       {/* ======================================================================================== */}
       {showAddExpenseModal && (
         <div className="modal-backdrop">
-          <div className="modal-card" style={{ maxWidth: "520px" }}>
+          <div className="modal-dialog expense-modal-dialog" style={{ maxWidth: "520px" }}>
             <div className="modal-header">
               <div>
                 <h3 className="modal-title">Record Operating Expense</h3>
-                <div className="header-subtitle">Record authorized store expenditure with audit trail</div>
+                <div className="modal-subtitle">Record authorized store expenditure with audit trail</div>
               </div>
               <button
                 type="button"
-                className="modal-close"
+                className="btn-modal-close"
+                aria-label="Close modal"
                 onClick={() => setShowAddExpenseModal(false)}
               >
                 &times;
               </button>
             </div>
 
-            <form onSubmit={handlePrepareExpense}>
+            <form onSubmit={handlePrepareExpense} className="expense-modal-form">
               <div className="modal-body">
                 {/* Expense Name */}
                 <div className="form-group">
@@ -9274,7 +11509,7 @@ export default function App() {
                 </div>
 
                 {/* Amount and Category Grid */}
-                <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: "1rem" }}>
+                <div className="expense-modal-grid">
                   <div className="form-group">
                     <label className="field-label">
                       Amount (₹) <span className="label-required">* Mandatory</span>
@@ -9318,7 +11553,7 @@ export default function App() {
                 </div>
 
                 {/* Date and Time Grid */}
-                <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: "1rem" }}>
+                <div className="expense-modal-grid">
                   <div className="form-group">
                     <label className="field-label">
                       Date <span className="label-required">* Mandatory</span>
@@ -9388,15 +11623,16 @@ export default function App() {
       {/* ======================================================================================== */}
       {preparedExpenseQuote && (
         <div className="modal-backdrop">
-          <div className="modal-card" style={{ maxWidth: "480px" }}>
+          <div className="modal-dialog expense-modal-dialog" style={{ maxWidth: "480px" }}>
             <div className="modal-header">
               <div>
-                <h3 className="modal-title" style={{ color: "#f472b6" }}>Review Business Expense</h3>
-                <div className="header-subtitle">Quote Verification &amp; Confirmation Boundary</div>
+                <h3 className="modal-title">Review Business Expense</h3>
+                <div className="modal-subtitle">Quote Verification &amp; Confirmation Boundary</div>
               </div>
               <button
                 type="button"
-                className="modal-close"
+                className="btn-modal-close"
+                aria-label="Close modal"
                 onClick={() => setPreparedExpenseQuote(null)}
               >
                 &times;
@@ -9405,61 +11641,44 @@ export default function App() {
 
             <div className="modal-body">
               {/* Critical Review Boundary Alert */}
-              <div
-                className="alert-box-info"
-                style={{
-                  background: "rgba(236, 72, 153, 0.08)",
-                  borderColor: "rgba(236, 72, 153, 0.35)",
-                  color: "#fbcfe8",
-                  marginBottom: "1.25rem",
-                }}
-              >
-                <p style={{ margin: 0, fontSize: "0.82rem", lineHeight: 1.5 }}>
+              <div className="alert-box-info expense-review-warning">
+                <p>
                   ⚠️ <strong>Review Boundary:</strong> This expense has <strong>NOT</strong> been recorded yet. Canceling produces zero changes to the database.
                 </p>
               </div>
 
-              <div className="quote-summary-card">
-                <div className="quote-row">
-                  <span className="quote-label">Expense Title</span>
-                  <span className="quote-val" style={{ fontWeight: 700, color: "var(--text-primary)" }}>
+              <div className="expense-review-summary">
+                <div className="expense-review-row">
+                  <span className="expense-review-label">Expense Title</span>
+                  <span className="expense-review-val" style={{ fontWeight: 700 }}>
                     {preparedExpenseQuote.expenseName}
                   </span>
                 </div>
-                <div className="quote-row">
-                  <span className="quote-label">Category</span>
-                  <span
-                    className="badge"
-                    style={{
-                      background: "rgba(236, 72, 153, 0.15)",
-                      color: "#f472b6",
-                      border: "1px solid rgba(236, 72, 153, 0.3)",
-                      fontSize: "0.75rem",
-                      padding: "0.2rem 0.6rem",
-                    }}
-                  >
+                <div className="expense-review-row">
+                  <span className="expense-review-label">Category</span>
+                  <span className="expense-review-category-badge">
                     {preparedExpenseQuote.category.replace("_", " ")}
                   </span>
                 </div>
-                <div className="quote-row">
-                  <span className="quote-label">Date &amp; Time</span>
-                  <span className="quote-val" style={{ fontFamily: "var(--font-mono)" }}>
+                <div className="expense-review-row">
+                  <span className="expense-review-label">Date &amp; Time</span>
+                  <span className="expense-review-val is-mono">
                     {preparedExpenseQuote.expenseDate} {preparedExpenseQuote.expenseTime}
                   </span>
                 </div>
                 {preparedExpenseQuote.notes && (
-                  <div className="quote-row">
-                    <span className="quote-label">Note</span>
-                    <span className="quote-val">{preparedExpenseQuote.notes}</span>
+                  <div className="expense-review-row">
+                    <span className="expense-review-label">Note</span>
+                    <span className="expense-review-val">{preparedExpenseQuote.notes}</span>
                   </div>
                 )}
 
-                <div className="divider-dashed" style={{ margin: "0.75rem 0" }} />
+                <div className="divider-dashed" />
 
-                <div className="quote-row" style={{ fontSize: "1.2rem", fontWeight: 700 }}>
-                  <span className="quote-label" style={{ color: "var(--text-primary)" }}>Total Expense Amount:</span>
-                  <span className="quote-val" style={{ color: "#ec4899" }}>
-                    ₹{(preparedExpenseQuote.amountCents / 100).toFixed(2)}
+                <div className="expense-review-total-row">
+                  <span className="expense-review-total-label">Total Expense Amount</span>
+                  <span className="expense-review-total-val">
+                    {formatCurrencyInr(preparedExpenseQuote.amountCents)}
                   </span>
                 </div>
               </div>
@@ -9493,20 +11712,23 @@ export default function App() {
       {/* ======================================================================================== */}
       {completedExpenseReceipt && (
         <div className="modal-backdrop">
-          <div className="modal-card" style={{ maxWidth: "440px" }}>
+          <div className="modal-dialog expense-modal-dialog" style={{ maxWidth: "460px" }}>
             <div className="modal-header">
               <div className="receipt-header">
-                <div className="receipt-check-icon" style={{ background: "rgba(236, 72, 153, 0.15)", color: "#ec4899", border: "1px solid rgba(236, 72, 153, 0.4)" }}>
+                <div className="receipt-check-icon" style={{ flexShrink: 0 }}>
                   &#10003;
                 </div>
-                <div>
-                  <h3 className="modal-title" style={{ color: "#f472b6" }}>Expense Recorded</h3>
-                  <div className="header-subtitle">Voucher #{completedExpenseReceipt.expenseId}</div>
+                <div style={{ minWidth: 0 }}>
+                  <h3 className="modal-title">Expense Recorded</h3>
+                  <div className="modal-subtitle" style={{ wordBreak: "break-all" }}>
+                    Voucher #{completedExpenseReceipt.expenseId}
+                  </div>
                 </div>
               </div>
               <button
                 type="button"
-                className="modal-close"
+                className="btn-modal-close"
+                aria-label="Close modal"
                 onClick={() => setCompletedExpenseReceipt(null)}
               >
                 &times;
@@ -9514,43 +11736,57 @@ export default function App() {
             </div>
 
             <div className="modal-body">
-              <div className="receipt-voucher-card">
-                <div className="receipt-title">EXPENSE VOUCHER</div>
-                <div className="receipt-sub">Authoritative Store Disbursement</div>
+              <div className="expense-voucher-card">
+                <div className="expense-voucher-heading">
+                  <div className="expense-voucher-title">EXPENSE VOUCHER</div>
+                  <div className="expense-voucher-sub">Authoritative Store Disbursement</div>
+                </div>
+
                 <div className="divider-dashed" />
 
-                <div className="receipt-row">
-                  <span>Expense Title:</span>
-                  <span style={{ fontWeight: 700 }}>{completedExpenseReceipt.expenseName}</span>
+                <div className="expense-review-row">
+                  <span className="expense-review-label">Expense Title</span>
+                  <span className="expense-review-val" style={{ fontWeight: 700 }}>
+                    {completedExpenseReceipt.expenseName}
+                  </span>
                 </div>
-                <div className="receipt-row">
-                  <span>Category:</span>
-                  <span style={{ fontWeight: 600 }}>{completedExpenseReceipt.category.replace("_", " ")}</span>
+                <div className="expense-review-row">
+                  <span className="expense-review-label">Category</span>
+                  <span className="expense-review-category-badge">
+                    {completedExpenseReceipt.category.replace("_", " ")}
+                  </span>
                 </div>
-                <div className="receipt-row">
-                  <span>Date &amp; Time:</span>
-                  <span>{completedExpenseReceipt.expenseDate} {completedExpenseReceipt.expenseTime}</span>
+                <div className="expense-review-row">
+                  <span className="expense-review-label">Date &amp; Time</span>
+                  <span className="expense-review-val is-mono">
+                    {completedExpenseReceipt.expenseDate} {completedExpenseReceipt.expenseTime}
+                  </span>
                 </div>
-                <div className="receipt-row">
-                  <span>Recorded By:</span>
-                  <span>{currentUser?.username || "Admin"}</span>
+                <div className="expense-review-row">
+                  <span className="expense-review-label">Recorded By</span>
+                  <span className="expense-review-val">
+                    {currentUser?.username || "Admin"}
+                  </span>
                 </div>
                 {completedExpenseReceipt.notes && (
-                  <div className="receipt-row">
-                    <span>Note:</span>
-                    <span>{completedExpenseReceipt.notes}</span>
+                  <div className="expense-review-row">
+                    <span className="expense-review-label">Note</span>
+                    <span className="expense-review-val">{completedExpenseReceipt.notes}</span>
                   </div>
                 )}
 
                 <div className="divider-dashed" />
 
-                <div className="receipt-row receipt-total-row">
-                  <span>AMOUNT DISBURSED:</span>
-                  <span style={{ color: "#ec4899" }}>₹{(completedExpenseReceipt.amountCents / 100).toFixed(2)}</span>
+                <div className="expense-voucher-amount-row">
+                  <span className="expense-voucher-amount-label">Amount Disbursed</span>
+                  <span className="expense-voucher-amount-val">
+                    {formatCurrencyInr(completedExpenseReceipt.amountCents)}
+                  </span>
                 </div>
 
                 <div className="divider-dashed" />
-                <div style={{ textAlign: "center", fontSize: "0.7rem", color: "#64748b" }}>
+
+                <div className="expense-voucher-audit-note">
                   Disbursement Executed • Audit Trail &amp; Financial Ledger Committed
                 </div>
               </div>
@@ -9567,7 +11803,6 @@ export default function App() {
               <button
                 type="button"
                 className="btn btn-primary"
-                style={{ background: "linear-gradient(135deg, #ec4899 0%, #be185d 100%)", borderColor: "#f472b6" }}
                 onClick={() => setCompletedExpenseReceipt(null)}
               >
                 Done
@@ -9595,13 +11830,20 @@ export default function App() {
                       fontWeight: 700,
                       color:
                         item.transactionType === "SALE"
-                          ? "#10b981"
+                          ? "#15803D"
                           : item.transactionType === "PURCHASE"
-                          ? "#3b82f6"
-                          : item.transactionType === "EXPENSE"
-                          ? "#ec4899"
-                          : "#f59e0b",
-                      background: "rgba(255, 255, 255, 0.08)",
+                            ? "#1D4ED8"
+                            : item.transactionType === "EXPENSE"
+                              ? "#BE185D"
+                              : "#B45309",
+                      background:
+                        item.transactionType === "SALE"
+                          ? "#DCFCE7"
+                          : item.transactionType === "PURCHASE"
+                            ? "#DBEAFE"
+                            : item.transactionType === "EXPENSE"
+                              ? "#FCE7F3"
+                              : "#FEF3C7",
                     }}
                   >
                     {item.transactionType.replace("_", " ")}
@@ -9610,7 +11852,7 @@ export default function App() {
                     <h3 className="modal-title" style={{ fontSize: "1.15rem" }}>
                       {item.referenceNumber}
                     </h3>
-                    <div className="header-subtitle" style={{ fontSize: "0.75rem", color: "var(--text-tertiary)" }}>
+                    <div className="modal-subtitle">
                       Authoritative Ledger Record • Read-Only
                     </div>
                   </div>
@@ -9618,13 +11860,14 @@ export default function App() {
                 <button
                   type="button"
                   className="modal-close"
+                  aria-label="Close modal"
                   onClick={() => setShowHistoryDetailModal(false)}
                 >
                   &times;
                 </button>
               </div>
 
-              <div className="modal-body" style={{ overflowY: "auto", flex: 1, padding: "1.25rem" }}>
+              <div className="modal-body">
                 {loadingHistoryDetail ? (
                   <div style={{ textAlign: "center", padding: "3rem", color: "var(--text-secondary)" }}>
                     Loading details...
@@ -9639,7 +11882,14 @@ export default function App() {
                       </div>
                       <div>
                         <span style={{ color: "var(--text-tertiary)" }}>Date &amp; Time: </span>
-                        <span>{new Date(selectedSaleDetail?.createdAt || item.createdAt).toLocaleString()}</span>
+                        <span>
+                          {formatHistoryDateTime(
+                            resolveHistoryTimestamp(
+                              selectedSaleDetail?.createdAt,
+                              resolveHistoryTimestamp(item.createdAt, item.transactionDate)
+                            )
+                          )}
+                        </span>
                       </div>
                       <div>
                         <span style={{ color: "var(--text-tertiary)" }}>Customer: </span>
@@ -9662,7 +11912,7 @@ export default function App() {
                     </div>
 
                     {/* Items Table */}
-                    <div style={{ border: "1px solid var(--border-color)", borderRadius: "6px", overflow: "hidden", marginBottom: "1rem" }}>
+                    <div style={{ border: "1px solid var(--border-subtle)", borderRadius: "6px", overflowX: "auto", marginBottom: "1rem" }}>
                       <table className="data-table" style={{ margin: 0 }}>
                         <thead>
                           <tr>
@@ -9678,11 +11928,13 @@ export default function App() {
                               <tr key={it.id}>
                                 <td>
                                   <div style={{ fontWeight: 600 }}>{it.productName}</div>
-                                  <div style={{ fontSize: "0.7rem", color: "var(--text-tertiary)" }}>Unit: {it.unit}</div>
+                                  {shouldAppendUnitToStock(it.unit) && (
+                                    <div style={{ fontSize: "0.7rem", color: "var(--text-tertiary)" }}>Unit: {it.unit}</div>
+                                  )}
                                 </td>
-                                <td style={{ textAlign: "right" }}>{(it.quantity / 1000).toFixed(it.unit === "kg" || it.unit === "ltr" ? 3 : 0)}</td>
-                                <td style={{ textAlign: "right" }}>₹{(it.unitPriceCents / 100).toFixed(2)}</td>
-                                <td style={{ textAlign: "right", fontWeight: 600 }}>₹{(it.totalCents / 100).toFixed(2)}</td>
+                                <td style={{ textAlign: "right" }}>{formatStockWithUnit(it.quantity, it.unit)}</td>
+                                <td style={{ textAlign: "right" }}>{formatCurrencyInr(it.unitPriceCents)}</td>
+                                <td style={{ textAlign: "right", fontWeight: 600 }}>{formatCurrencyInr(it.totalCents)}</td>
                               </tr>
                             ))
                           ) : (
@@ -9697,19 +11949,19 @@ export default function App() {
                     </div>
 
                     {/* Financial Breakdown */}
-                    <div className="receipt-voucher-card" style={{ background: "rgba(15, 23, 42, 0.4)" }}>
+                    <div className="receipt-voucher-card">
                       <div className="receipt-row">
                         <span>Total Amount:</span>
-                        <strong style={{ fontSize: "1rem" }}>₹{(((selectedSaleDetail?.totalAmountCents ?? item.totalAmountCents)) / 100).toFixed(2)}</strong>
+                        <strong style={{ fontSize: "1rem" }}>{formatCurrencyInr(selectedSaleDetail?.totalAmountCents ?? item.totalAmountCents)}</strong>
                       </div>
                       <div className="receipt-row">
                         <span>Amount Paid:</span>
-                        <span style={{ color: "#10b981" }}>₹{(((selectedSaleDetail?.paidAmountCents ?? item.paidAmountCents ?? 0)) / 100).toFixed(2)}</span>
+                        <span style={{ color: "#10b981" }}>{formatCurrencyInr(selectedSaleDetail?.paidAmountCents ?? item.paidAmountCents ?? 0)}</span>
                       </div>
                       {(((selectedSaleDetail?.creditAmountCents ?? item.creditAmountCents ?? 0)) > 0) && (
                         <div className="receipt-row">
                           <span style={{ color: "#f87171" }}>Customer Credit / Due:</span>
-                          <strong style={{ color: "#ef4444" }}>₹{(((selectedSaleDetail?.creditAmountCents ?? item.creditAmountCents ?? 0)) / 100).toFixed(2)}</strong>
+                          <strong style={{ color: "#ef4444" }}>{formatCurrencyInr(selectedSaleDetail?.creditAmountCents ?? item.creditAmountCents ?? 0)}</strong>
                         </div>
                       )}
                     </div>
@@ -9724,7 +11976,14 @@ export default function App() {
                       </div>
                       <div>
                         <span style={{ color: "var(--text-tertiary)" }}>Date &amp; Time: </span>
-                        <span>{new Date(selectedPurchaseDetail?.createdAt || item.createdAt).toLocaleString()}</span>
+                        <span>
+                          {formatHistoryDateTime(
+                            resolveHistoryTimestamp(
+                              selectedPurchaseDetail?.createdAt,
+                              resolveHistoryTimestamp(item.createdAt, item.transactionDate)
+                            )
+                          )}
+                        </span>
                       </div>
                       <div>
                         <span style={{ color: "var(--text-tertiary)" }}>Supplier: </span>
@@ -9747,7 +12006,7 @@ export default function App() {
                     </div>
 
                     {/* Items Table */}
-                    <div style={{ border: "1px solid var(--border-color)", borderRadius: "6px", overflow: "hidden", marginBottom: "1rem" }}>
+                    <div style={{ border: "1px solid var(--border-subtle)", borderRadius: "6px", overflowX: "auto", marginBottom: "1rem" }}>
                       <table className="data-table" style={{ margin: 0 }}>
                         <thead>
                           <tr>
@@ -9763,11 +12022,13 @@ export default function App() {
                               <tr key={it.id}>
                                 <td>
                                   <div style={{ fontWeight: 600 }}>{it.productName}</div>
-                                  <div style={{ fontSize: "0.7rem", color: "var(--text-tertiary)" }}>Unit: {it.unit}</div>
+                                  {shouldAppendUnitToStock(it.unit) && (
+                                    <div style={{ fontSize: "0.7rem", color: "var(--text-tertiary)" }}>Unit: {it.unit}</div>
+                                  )}
                                 </td>
-                                <td style={{ textAlign: "right" }}>{(it.quantity / 1000).toFixed(it.unit === "kg" || it.unit === "ltr" ? 3 : 0)}</td>
-                                <td style={{ textAlign: "right" }}>₹{(it.unitCostCents / 100).toFixed(2)}</td>
-                                <td style={{ textAlign: "right", fontWeight: 600 }}>₹{(it.totalCents / 100).toFixed(2)}</td>
+                                <td style={{ textAlign: "right" }}>{formatStockWithUnit(it.quantity, it.unit)}</td>
+                                <td style={{ textAlign: "right" }}>{formatCurrencyInr(it.unitCostCents)}</td>
+                                <td style={{ textAlign: "right", fontWeight: 600 }}>{formatCurrencyInr(it.totalCents)}</td>
                               </tr>
                             ))
                           ) : (
@@ -9782,32 +12043,32 @@ export default function App() {
                     </div>
 
                     {/* Financial Breakdown */}
-                    <div className="receipt-voucher-card" style={{ background: "rgba(15, 23, 42, 0.4)" }}>
+                    <div className="receipt-voucher-card">
                       <div className="receipt-row">
                         <span>Total Invoice:</span>
-                        <strong style={{ fontSize: "1rem" }}>₹{(((selectedPurchaseDetail?.totalAmountCents ?? item.totalAmountCents)) / 100).toFixed(2)}</strong>
+                        <strong style={{ fontSize: "1rem" }}>{formatCurrencyInr(selectedPurchaseDetail?.totalAmountCents ?? item.totalAmountCents)}</strong>
                       </div>
                       <div className="receipt-row">
                         <span>Amount Paid:</span>
-                        <span style={{ color: "#10b981" }}>₹{(((selectedPurchaseDetail?.paidAmountCents ?? item.paidAmountCents ?? 0)) / 100).toFixed(2)}</span>
+                        <span style={{ color: "#15803D" }}>{formatCurrencyInr(selectedPurchaseDetail?.paidAmountCents ?? item.paidAmountCents ?? 0)}</span>
                       </div>
                       {(((selectedPurchaseDetail?.creditAmountCents ?? item.creditAmountCents ?? 0)) > 0) && (
                         <div className="receipt-row">
-                          <span style={{ color: "#f87171" }}>Supplier Balance / Due:</span>
-                          <strong style={{ color: "#ef4444" }}>₹{(((selectedPurchaseDetail?.creditAmountCents ?? item.creditAmountCents ?? 0)) / 100).toFixed(2)}</strong>
+                          <span style={{ color: "#B91C1C" }}>Supplier Balance / Due:</span>
+                          <strong style={{ color: "#DC2626" }}>{formatCurrencyInr(selectedPurchaseDetail?.creditAmountCents ?? item.creditAmountCents ?? 0)}</strong>
                         </div>
                       )}
                     </div>
                   </div>
                 ) : item.transactionType === "EXPENSE" ? (
-                  <div className="receipt-voucher-card" style={{ background: "rgba(15, 23, 42, 0.5)", border: "1px solid rgba(236, 72, 153, 0.3)" }}>
-                    <div className="receipt-title" style={{ color: "#f472b6" }}>EXPENSE VOUCHER</div>
+                  <div className="receipt-voucher-card" style={{ borderColor: "#FBCFE8" }}>
+                    <div className="receipt-title" style={{ color: "#BE185D", fontWeight: 700 }}>EXPENSE VOUCHER</div>
                     <div className="receipt-sub">Authoritative Store Operating Overhead</div>
                     <div className="divider-dashed" />
 
                     <div className="receipt-row">
                       <span>Expense Title:</span>
-                      <strong style={{ color: "#f1f5f9" }}>{item.entityName}</strong>
+                      <strong style={{ color: "var(--text-primary)" }}>{item.entityName}</strong>
                     </div>
                     <div className="receipt-row">
                       <span>Reference / ID:</span>
@@ -9815,7 +12076,7 @@ export default function App() {
                     </div>
                     <div className="receipt-row">
                       <span>Date &amp; Time:</span>
-                      <span>{new Date(item.createdAt).toLocaleString()}</span>
+                      <span>{formatHistoryDateTime(resolveHistoryTimestamp(item.createdAt, item.transactionDate))}</span>
                     </div>
                     <div className="receipt-row">
                       <span>Recorded By:</span>
@@ -9826,7 +12087,7 @@ export default function App() {
 
                     <div className="receipt-row receipt-total-row">
                       <span>AMOUNT DISBURSED:</span>
-                      <span style={{ color: "#ec4899", fontSize: "1.2rem" }}>₹{(item.totalAmountCents / 100).toFixed(2)}</span>
+                      <span style={{ color: "#ec4899", fontSize: "1.2rem" }}>{formatCurrencyInr(item.totalAmountCents)}</span>
                     </div>
                   </div>
                 ) : (
@@ -9839,7 +12100,14 @@ export default function App() {
                       </div>
                       <div>
                         <span style={{ color: "var(--text-tertiary)" }}>Date &amp; Time: </span>
-                        <span>{new Date(selectedHistoryReturnDetail?.createdAt || item.createdAt).toLocaleString()}</span>
+                        <span>
+                          {formatHistoryDateTime(
+                            resolveHistoryTimestamp(
+                              selectedHistoryReturnDetail?.createdAt,
+                              resolveHistoryTimestamp(item.createdAt, item.transactionDate)
+                            )
+                          )}
+                        </span>
                       </div>
                       <div>
                         <span style={{ color: "var(--text-tertiary)" }}>Counterparty: </span>
@@ -9861,7 +12129,7 @@ export default function App() {
                     </div>
 
                     {/* Return Items Table */}
-                    <div style={{ border: "1px solid var(--border-color)", borderRadius: "6px", overflow: "hidden", marginBottom: "1rem" }}>
+                    <div style={{ border: "1px solid var(--border-subtle)", borderRadius: "6px", overflowX: "auto", marginBottom: "1rem" }}>
                       <table className="data-table" style={{ margin: 0 }}>
                         <thead>
                           <tr>
@@ -9877,11 +12145,13 @@ export default function App() {
                               <tr key={idx}>
                                 <td>
                                   <div style={{ fontWeight: 600 }}>{it.productName}</div>
-                                  <div style={{ fontSize: "0.7rem", color: "var(--text-tertiary)" }}>Unit: {it.unit}</div>
+                                  {shouldAppendUnitToStock(it.unit) && (
+                                    <div style={{ fontSize: "0.7rem", color: "var(--text-tertiary)" }}>Unit: {it.unit}</div>
+                                  )}
                                 </td>
-                                <td style={{ textAlign: "right" }}>{(it.quantity / 1000).toFixed(it.unit === "kg" || it.unit === "ltr" ? 3 : 0)}</td>
-                                <td style={{ textAlign: "right" }}>₹{(it.unitPriceCents / 100).toFixed(2)}</td>
-                                <td style={{ textAlign: "right", fontWeight: 600 }}>₹{(it.totalCents / 100).toFixed(2)}</td>
+                                <td style={{ textAlign: "right" }}>{formatStockWithUnit(it.quantity, it.unit)}</td>
+                                <td style={{ textAlign: "right" }}>{formatCurrencyInr(it.unitPriceCents)}</td>
+                                <td style={{ textAlign: "right", fontWeight: 600 }}>{formatCurrencyInr(it.totalCents)}</td>
                               </tr>
                             ))
                           ) : (
@@ -9895,11 +12165,11 @@ export default function App() {
                       </table>
                     </div>
 
-                    <div className="receipt-voucher-card" style={{ background: "rgba(15, 23, 42, 0.4)" }}>
+                    <div className="receipt-voucher-card">
                       <div className="receipt-row receipt-total-row">
                         <span>TOTAL RETURN AMOUNT:</span>
-                        <strong style={{ color: "#f59e0b", fontSize: "1.1rem" }}>
-                          ₹{(((selectedHistoryReturnDetail?.totalAmountCents ?? item.totalAmountCents)) / 100).toFixed(2)}
+                        <strong style={{ color: "#D97706", fontSize: "1.1rem" }}>
+                          {formatCurrencyInr(selectedHistoryReturnDetail?.totalAmountCents ?? item.totalAmountCents)}
                         </strong>
                       </div>
                     </div>
@@ -9907,7 +12177,7 @@ export default function App() {
                 )}
               </div>
 
-              <div className="modal-footer" style={{ borderTop: "1px solid var(--border-color)", padding: "1rem 1.25rem", display: "flex", justifyContent: "space-between", alignItems: "center" }}>
+              <div className="modal-footer" style={{ justifyContent: "space-between" }}>
                 <div style={{ fontSize: "0.72rem", color: "var(--text-tertiary)" }}>
                   Read-Only Audit Record • No modifications permitted
                 </div>
@@ -9965,7 +12235,7 @@ export default function App() {
                   <option value="">Walk-in / Unregistered Customer</option>
                   {ordersFormData?.customers.map((c) => (
                     <option key={c.id} value={c.id}>
-                      {c.name} {c.phone ? `(${c.phone})` : ""} {c.currentBalanceCents > 0 ? `— Due: ₹${(c.currentBalanceCents / 100).toFixed(2)}` : ""}
+                      {c.name} {c.phone ? `(${c.phone})` : ""} {c.currentBalanceCents > 0 ? `— Due: ${formatCurrencyInr(c.currentBalanceCents)}` : ""}
                     </option>
                   ))}
                 </select>
@@ -9991,7 +12261,7 @@ export default function App() {
                   <option value="" disabled>-- Select a product to add --</option>
                   {ordersFormData?.products.map((p) => (
                     <option key={p.id} value={p.id}>
-                      {p.name} ({p.unit}) — ₹{(p.sellingPriceCents / 100).toFixed(2)} | Stock: {(p.currentQuantity / 1000).toFixed(p.productType === "LOOSE" ? 2 : 0)}
+                      {p.name}{formatProductOptionSuffix(p.unit)} — {formatCurrencyInr(p.sellingPriceCents)} | Stock: {formatStockWithUnit(p.currentQuantity, p.unit)}
                     </option>
                   ))}
                 </select>
@@ -10159,9 +12429,8 @@ export default function App() {
                     <div className="mode-card-desc">Customer pays immediately via Cash/UPI/Card</div>
                   </div>
                   <div
-                    className={`mode-card ${convertSettlementMode === "CREDIT" ? "active-mode" : ""} ${
-                      !convertOrderTarget.customerId ? "disabled-mode" : ""
-                    }`}
+                    className={`mode-card ${convertSettlementMode === "CREDIT" ? "active-mode" : ""} ${!convertOrderTarget.customerId ? "disabled-mode" : ""
+                      }`}
                     onClick={() => {
                       if (convertOrderTarget.customerId) {
                         setConvertSettlementMode("CREDIT");
@@ -10270,9 +12539,9 @@ export default function App() {
                     {preparedOrderConversionQuote.items.map((it) => (
                       <tr key={it.productId}>
                         <td>{it.productName}</td>
-                        <td>{(it.quantity / 1000).toFixed(it.unit === "pcs" ? 0 : 3)} {it.unit}</td>
-                        <td>₹{(it.unitPriceCents / 100).toFixed(2)}</td>
-                        <td>₹{(it.lineTotalCents / 100).toFixed(2)}</td>
+                        <td>{formatStockWithUnit(it.quantity, it.unit)}</td>
+                        <td>{formatCurrencyInr(it.unitPriceCents)}</td>
+                        <td>{formatCurrencyInr(it.lineTotalCents)}</td>
                       </tr>
                     ))}
                   </tbody>
@@ -10282,7 +12551,7 @@ export default function App() {
               <div className="quote-totals-grid">
                 <div className="quote-total-box">
                   <span className="box-title">Total Sale</span>
-                  <span className="box-amount">₹{(preparedOrderConversionQuote.totalAmountCents / 100).toFixed(2)}</span>
+                  <span className="box-amount">{formatCurrencyInr(preparedOrderConversionQuote.totalAmountCents)}</span>
                 </div>
                 <div className="quote-total-box">
                   <span className="box-title">Settlement Mode</span>
@@ -10293,7 +12562,7 @@ export default function App() {
                 <div className="quote-total-box">
                   <span className="box-title">{preparedOrderConversionQuote.settlementMode === "PAID" ? "Method" : "Khata Balance"}</span>
                   <span className="box-amount">
-                    {preparedOrderConversionQuote.settlementMode === "PAID" ? (preparedOrderConversionQuote.paymentMethod || "CASH") : `Due: ₹${(preparedOrderConversionQuote.creditAmountCents / 100).toFixed(2)}`}
+                    {preparedOrderConversionQuote.settlementMode === "PAID" ? (preparedOrderConversionQuote.paymentMethod || "CASH") : `Due: ${formatCurrencyInr(preparedOrderConversionQuote.creditAmountCents)}`}
                   </span>
                 </div>
               </div>
@@ -10357,7 +12626,7 @@ export default function App() {
                   <option value="">Walk-in Customer (No Khata — Direct Cash/UPI Refund)</option>
                   {returnsFormData?.customers.map((c) => (
                     <option key={c.id} value={c.id}>
-                      {c.name} {c.phone ? `(${c.phone})` : ""} — Due: ₹{(c.currentBalanceCents / 100).toFixed(2)}
+                      {c.name} {c.phone ? `(${c.phone})` : ""} — Due: {formatCurrencyInr(c.currentBalanceCents)}
                     </option>
                   ))}
                 </select>
@@ -10379,7 +12648,7 @@ export default function App() {
                   >
                     <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
                       <span>
-                        Current Khata Outstanding Debt: <strong>₹{(c.currentBalanceCents / 100).toFixed(2)}</strong>
+                        Current Khata Outstanding Debt: <strong>{formatCurrencyInr(c.currentBalanceCents)}</strong>
                       </span>
                       <span style={{ fontSize: "0.78rem" }}>
                         {c.currentBalanceCents > 0
@@ -10410,7 +12679,7 @@ export default function App() {
                     <option value="">-- Choose product from catalog --</option>
                     {returnsFormData?.products.map((p) => (
                       <option key={p.id} value={p.id}>
-                        {p.name} ({p.unit}) — ₹{(p.sellingPriceCents / 100).toFixed(2)}
+                        {p.name}{formatProductOptionSuffix(p.unit)} — {formatCurrencyInr(p.sellingPriceCents)}
                       </option>
                     ))}
                   </select>
@@ -10439,7 +12708,8 @@ export default function App() {
                       </tr>
                     ) : (
                       custReturnItems.map((item) => {
-                        const lineTotal = ((item.quantityMillie * item.unitPriceCents) / 100000).toFixed(2);
+                        const lineTotal = formatLineTotalInr(item.quantityMillie, item.unitPriceCents);
+                        const returnUnitSuffix = getPosCartUnitSuffix(item.unit);
                         return (
                           <tr key={item.id}>
                             <td>
@@ -10458,14 +12728,14 @@ export default function App() {
                                   onChange={(e) => handleCustomerReturnQtyChange(item.id, e.target.value)}
                                   className="qty-input"
                                 />
-                                <span className="qty-unit">{item.unit}</span>
+                                {returnUnitSuffix && <span className="qty-unit">{returnUnitSuffix}</span>}
                               </div>
                             </td>
                             <td>
-                              <span className="readonly-price">₹{(item.unitPriceCents / 100).toFixed(2)}</span>
+                              <span className="readonly-price">{formatCurrencyInr(item.unitPriceCents)}</span>
                             </td>
                             <td>
-                              <span className="readonly-price" style={{ color: "var(--accent-emerald)" }}>₹{lineTotal}</span>
+                              <span className="readonly-price" style={{ color: "var(--accent-emerald)" }}>{lineTotal}</span>
                             </td>
                             <td style={{ textAlign: "center" }}>
                               <button
@@ -10516,18 +12786,18 @@ export default function App() {
                   <div className="quote-totals-grid" style={{ marginBottom: "0.5rem" }}>
                     <div className="quote-total-box">
                       <span className="box-title">Estimated Total</span>
-                      <span className="box-amount">₹{(totalCents / 100).toFixed(2)}</span>
+                      <span className="box-amount">{formatCurrencyInr(totalCents)}</span>
                     </div>
                     <div className="quote-total-box">
                       <span className="box-title">Debt Offset</span>
                       <span className="box-amount" style={{ color: "var(--accent-cyan)" }}>
-                        ₹{(debtOffsetCents / 100).toFixed(2)}
+                        {formatCurrencyInr(debtOffsetCents)}
                       </span>
                     </div>
                     <div className="quote-total-box">
                       <span className="box-title">Payout Refund</span>
                       <span className="box-amount" style={{ color: "var(--accent-emerald)" }}>
-                        ₹{(cashRefundCents / 100).toFixed(2)}
+                        {formatCurrencyInr(cashRefundCents)}
                       </span>
                     </div>
                   </div>
@@ -10600,9 +12870,9 @@ export default function App() {
                     {preparedCustomerReturnQuote.items.map((it) => (
                       <tr key={it.productId}>
                         <td>{it.productName}</td>
-                        <td>{(it.quantity / 1000).toFixed(it.unit === "pcs" ? 0 : 3)} {it.unit}</td>
-                        <td>₹{(it.unitPriceCents / 100).toFixed(2)}</td>
-                        <td>₹{(it.lineTotalCents / 100).toFixed(2)}</td>
+                        <td>{formatStockWithUnit(it.quantity, it.unit)}</td>
+                        <td>{formatCurrencyInr(it.unitPriceCents)}</td>
+                        <td>{formatCurrencyInr(it.lineTotalCents)}</td>
                       </tr>
                     ))}
                   </tbody>
@@ -10612,18 +12882,18 @@ export default function App() {
               <div className="quote-totals-grid">
                 <div className="quote-total-box">
                   <span className="box-title">Total Return Value</span>
-                  <span className="box-amount">₹{(preparedCustomerReturnQuote.totalAmountCents / 100).toFixed(2)}</span>
+                  <span className="box-amount">{formatCurrencyInr(preparedCustomerReturnQuote.totalAmountCents)}</span>
                 </div>
                 <div className="quote-total-box">
                   <span className="box-title">Khata Debt Reduced</span>
                   <span className="box-amount" style={{ color: "var(--accent-cyan)" }}>
-                    ₹{(preparedCustomerReturnQuote.debtReductionCents / 100).toFixed(2)}
+                    {formatCurrencyInr(preparedCustomerReturnQuote.debtReductionCents)}
                   </span>
                 </div>
                 <div className="quote-total-box">
                   <span className="box-title">Refund Payout</span>
                   <span className="box-amount" style={{ color: "var(--accent-emerald)" }}>
-                    ₹{(preparedCustomerReturnQuote.refundAmountCents / 100).toFixed(2)}
+                    {formatCurrencyInr(preparedCustomerReturnQuote.refundAmountCents)}
                   </span>
                   <span style={{ fontSize: "0.68rem", color: "var(--text-muted)" }}>
                     via {preparedCustomerReturnQuote.refundPaymentMethod || "CASH"}
@@ -10697,7 +12967,7 @@ export default function App() {
                 </div>
                 <div className="receipt-row">
                   <span>Date:</span>
-                  <span>{new Date().toLocaleDateString()} {new Date().toLocaleTimeString()}</span>
+                  <span>{formatHistoryDateTime(completedCustomerReturnReceipt.createdAt)}</span>
                 </div>
                 {completedCustomerReturnReceipt.customerName && (
                   <div className="receipt-row">
@@ -10714,10 +12984,10 @@ export default function App() {
                       <div>
                         <div>{it.productName}</div>
                         <span className="receipt-sub">
-                          {(it.quantity / 1000).toFixed(it.unit === "pcs" ? 0 : 3)} {it.unit} &times; ₹{(it.unitPriceCents / 100).toFixed(2)}
+                          {formatStockWithUnit(it.quantity, it.unit)} &times; {formatCurrencyInr(it.unitPriceCents)}
                         </span>
                       </div>
-                      <div>₹{(it.lineTotalCents / 100).toFixed(2)}</div>
+                      <div>{formatCurrencyInr(it.lineTotalCents)}</div>
                     </div>
                   ))}
                 </div>
@@ -10726,18 +12996,18 @@ export default function App() {
 
                 <div className="receipt-row receipt-total-row">
                   <span>TOTAL RETURN VALUE:</span>
-                  <span>₹{(completedCustomerReturnReceipt.totalAmountCents / 100).toFixed(2)}</span>
+                  <span>{formatCurrencyInr(completedCustomerReturnReceipt.totalAmountCents)}</span>
                 </div>
                 {completedCustomerReturnReceipt.debtReductionCents > 0 && (
                   <div className="receipt-row" style={{ color: "#38bdf8" }}>
                     <span>Khata Debt Reduced:</span>
-                    <span>-₹{(completedCustomerReturnReceipt.debtReductionCents / 100).toFixed(2)}</span>
+                    <span>-{formatCurrencyInr(completedCustomerReturnReceipt.debtReductionCents)}</span>
                   </div>
                 )}
                 {completedCustomerReturnReceipt.refundAmountCents > 0 && (
                   <div className="receipt-row" style={{ color: "#10b981" }}>
                     <span>Refund Payout ({completedCustomerReturnReceipt.refundPaymentMethod || "CASH"}):</span>
-                    <span>₹{(completedCustomerReturnReceipt.refundAmountCents / 100).toFixed(2)}</span>
+                    <span>{formatCurrencyInr(completedCustomerReturnReceipt.refundAmountCents)}</span>
                   </div>
                 )}
 
@@ -10802,7 +13072,7 @@ export default function App() {
                   <option value="">-- Select Supplier --</option>
                   {returnsFormData?.suppliers.map((s) => (
                     <option key={s.id} value={s.id}>
-                      {s.name} {s.phone ? `(${s.phone})` : ""} — Balance: ₹{(s.currentOutstandingCents / 100).toFixed(2)}
+                      {s.name} {s.phone ? `(${s.phone})` : ""} — Balance: {formatCurrencyInr(s.currentOutstandingCents)}
                     </option>
                   ))}
                 </select>
@@ -10828,8 +13098,8 @@ export default function App() {
                         Current Trade Balance:{" "}
                         <strong>
                           {bal < 0
-                            ? `Credit Note / Advance: -₹${(Math.abs(bal) / 100).toFixed(2)}`
-                            : `Due to Supplier: ₹${(bal / 100).toFixed(2)}`}
+                            ? `Credit Note / Advance: ${formatCurrencyInr(bal)}`
+                            : `Due to Supplier: ${formatCurrencyInr(bal)}`}
                         </strong>
                       </span>
                       <span style={{ fontSize: "0.78rem" }}>
@@ -10859,7 +13129,7 @@ export default function App() {
                     <option value="">-- Choose in-stock product from catalog --</option>
                     {returnsFormData?.products.map((p) => (
                       <option key={p.id} value={p.id} disabled={p.currentQuantity <= 0}>
-                        {p.name} — Stock: {(p.currentQuantity / 1000).toFixed(p.productType === "LOOSE" ? 2 : 0)} {p.unit} — Cost: ₹{(p.costPriceCents / 100).toFixed(2)}
+                        {p.name} — Stock: {formatStockWithUnit(p.currentQuantity, p.unit)} — Cost: {formatCurrencyInr(p.costPriceCents)}
                       </option>
                     ))}
                   </select>
@@ -10888,7 +13158,8 @@ export default function App() {
                       </tr>
                     ) : (
                       suppReturnItems.map((item) => {
-                        const lineTotal = ((item.quantityMillie * item.unitPriceCents) / 100000).toFixed(2);
+                        const lineTotal = formatLineTotalInr(item.quantityMillie, item.unitPriceCents);
+                        const suppUnitSuffix = getPosCartUnitSuffix(item.unit);
                         const isExceeded = item.quantityMillie > item.availableStockMillie;
                         return (
                           <tr key={item.id} className={isExceeded ? "row-error" : ""}>
@@ -10898,7 +13169,7 @@ export default function App() {
                                 <div className="item-badges">
                                   <span className="type-badge">{item.productType}</span>
                                   <span className={`stock-badge ${isExceeded ? "badge-danger" : ""}`}>
-                                    Available: {(item.availableStockMillie / 1000).toFixed(item.productType === "LOOSE" ? 2 : 0)} {item.unit}
+                                    Available: {formatStockWithUnit(item.availableStockMillie, item.unit)}
                                   </span>
                                 </div>
                               </div>
@@ -10914,14 +13185,14 @@ export default function App() {
                                   onChange={(e) => handleSupplierReturnQtyChange(item.id, e.target.value)}
                                   className={`qty-input ${isExceeded ? "input-error" : ""}`}
                                 />
-                                <span className="qty-unit">{item.unit}</span>
+                                {suppUnitSuffix && <span className="qty-unit">{suppUnitSuffix}</span>}
                               </div>
                             </td>
                             <td>
-                              <span className="readonly-price">₹{(item.unitPriceCents / 100).toFixed(2)}</span>
+                              <span className="readonly-price">{formatCurrencyInr(item.unitPriceCents)}</span>
                             </td>
                             <td>
-                              <span className="readonly-price" style={{ color: "var(--accent-amber)" }}>₹{lineTotal}</span>
+                              <span className="readonly-price" style={{ color: "var(--accent-amber)" }}>{lineTotal}</span>
                             </td>
                             <td style={{ textAlign: "center" }}>
                               <button
@@ -10967,16 +13238,16 @@ export default function App() {
                   <div className="quote-totals-grid" style={{ marginBottom: "0.5rem" }}>
                     <div className="quote-total-box">
                       <span className="box-title">Total Return Value</span>
-                      <span className="box-amount">₹{(totalCents / 100).toFixed(2)}</span>
+                      <span className="box-amount">{formatCurrencyInr(totalCents)}</span>
                     </div>
                     <div className="quote-total-box">
                       <span className="box-title">Balance Before</span>
-                      <span className="box-amount">₹{(balBefore / 100).toFixed(2)}</span>
+                      <span className="box-amount">{formatCurrencyInr(balBefore)}</span>
                     </div>
                     <div className="quote-total-box">
                       <span className="box-title">Resulting Balance</span>
                       <span className="box-amount" style={{ color: balAfter < 0 ? "var(--accent-indigo)" : "var(--accent-amber)" }}>
-                        {balAfter < 0 ? `-₹${(Math.abs(balAfter) / 100).toFixed(2)}` : `₹${(balAfter / 100).toFixed(2)}`}
+                        {formatCurrencyInr(balAfter)}
                       </span>
                     </div>
                   </div>
@@ -11049,9 +13320,9 @@ export default function App() {
                     {preparedSupplierReturnQuote.items.map((it) => (
                       <tr key={it.productId}>
                         <td>{it.productName}</td>
-                        <td>{(it.quantity / 1000).toFixed(it.unit === "pcs" ? 0 : 3)} {it.unit}</td>
-                        <td>₹{(it.unitCostCents / 100).toFixed(2)}</td>
-                        <td>₹{(it.lineTotalCents / 100).toFixed(2)}</td>
+                        <td>{formatStockWithUnit(it.quantity, it.unit)}</td>
+                        <td>{formatCurrencyInr(it.unitCostCents)}</td>
+                        <td>{formatCurrencyInr(it.lineTotalCents)}</td>
                       </tr>
                     ))}
                   </tbody>
@@ -11061,21 +13332,21 @@ export default function App() {
               <div className="quote-totals-grid">
                 <div className="quote-total-box">
                   <span className="box-title">Total Return Value</span>
-                  <span className="box-amount">₹{(preparedSupplierReturnQuote.totalAmountCents / 100).toFixed(2)}</span>
+                  <span className="box-amount">{formatCurrencyInr(preparedSupplierReturnQuote.totalAmountCents)}</span>
                 </div>
                 <div className="quote-total-box">
                   <span className="box-title">Balance Before</span>
-                  <span className="box-amount">₹{(preparedSupplierReturnQuote.balanceBeforeCents / 100).toFixed(2)}</span>
+                  <span className="box-amount">{formatCurrencyInr(preparedSupplierReturnQuote.balanceBeforeCents)}</span>
                 </div>
                 <div className="quote-total-box">
                   <span className="box-title">Balance After</span>
                   {preparedSupplierReturnQuote.balanceAfterCents < 0 ? (
                     <span className="credit-note-pill" style={{ marginTop: "0.25rem" }}>
-                      Credit Note: ₹{(Math.abs(preparedSupplierReturnQuote.balanceAfterCents) / 100).toFixed(2)}
+                      Credit Note: {formatCurrencyInr(Math.abs(preparedSupplierReturnQuote.balanceAfterCents))}
                     </span>
                   ) : (
                     <span className="box-amount" style={{ color: "var(--accent-amber)" }}>
-                      ₹{(preparedSupplierReturnQuote.balanceAfterCents / 100).toFixed(2)}
+                      {formatCurrencyInr(preparedSupplierReturnQuote.balanceAfterCents)}
                     </span>
                   )}
                 </div>
@@ -11147,7 +13418,7 @@ export default function App() {
                 </div>
                 <div className="receipt-row">
                   <span>Date:</span>
-                  <span>{new Date().toLocaleDateString()} {new Date().toLocaleTimeString()}</span>
+                  <span>{formatHistoryDateTime(completedSupplierReturnReceipt.createdAt)}</span>
                 </div>
                 <div className="receipt-row">
                   <span>Supplier:</span>
@@ -11168,10 +13439,10 @@ export default function App() {
                       <div>
                         <div>{it.productName}</div>
                         <span className="receipt-sub">
-                          {(it.quantity / 1000).toFixed(it.unit === "pcs" ? 0 : 3)} {it.unit} &times; ₹{(it.unitCostCents / 100).toFixed(2)}
+                          {formatStockWithUnit(it.quantity, it.unit)} &times; {formatCurrencyInr(it.unitCostCents)}
                         </span>
                       </div>
-                      <div>₹{(it.lineTotalCents / 100).toFixed(2)}</div>
+                      <div>{formatCurrencyInr(it.lineTotalCents)}</div>
                     </div>
                   ))}
                 </div>
@@ -11180,18 +13451,18 @@ export default function App() {
 
                 <div className="receipt-row receipt-total-row">
                   <span>TOTAL RETURN VALUE:</span>
-                  <span>₹{(completedSupplierReturnReceipt.totalAmountCents / 100).toFixed(2)}</span>
+                  <span>{formatCurrencyInr(completedSupplierReturnReceipt.totalAmountCents)}</span>
                 </div>
                 <div className="receipt-row">
                   <span>Balance Before:</span>
-                  <span>₹{(completedSupplierReturnReceipt.balanceBeforeCents / 100).toFixed(2)}</span>
+                  <span>{formatCurrencyInr(completedSupplierReturnReceipt.balanceBeforeCents)}</span>
                 </div>
                 <div className="receipt-row" style={{ color: completedSupplierReturnReceipt.balanceAfterCents < 0 ? "#818cf8" : "#fbbf24" }}>
                   <span>Trade Balance After:</span>
                   <span>
                     {completedSupplierReturnReceipt.balanceAfterCents < 0
-                      ? `Credit Note: -₹${(Math.abs(completedSupplierReturnReceipt.balanceAfterCents) / 100).toFixed(2)}`
-                      : `Due: ₹${(completedSupplierReturnReceipt.balanceAfterCents / 100).toFixed(2)}`}
+                      ? `Credit Note: ${formatCurrencyInr(completedSupplierReturnReceipt.balanceAfterCents)}`
+                      : `Due: ${formatCurrencyInr(completedSupplierReturnReceipt.balanceAfterCents)}`}
                   </span>
                 </div>
 
@@ -11227,15 +13498,23 @@ export default function App() {
       {/* ======================================================================================== */}
       {preparedCorrectionQuote && (
         <div className="modal-backdrop">
-          <div className="modal-card" style={{ maxWidth: "520px" }}>
+          <div
+            className="modal-dialog stock-correction-modal-dialog"
+            role="dialog"
+            aria-modal="true"
+            aria-labelledby="authorize-stock-adjustment-title"
+          >
             <div className="modal-header">
               <div>
-                <h3 className="modal-title">Authorize Stock Adjustment</h3>
-                <div className="header-subtitle">Admin Confirmation Boundary</div>
+                <h3 id="authorize-stock-adjustment-title" className="modal-title">
+                  Authorize Stock Adjustment
+                </h3>
+                <div className="modal-subtitle">Admin Confirmation Boundary</div>
               </div>
               <button
                 type="button"
-                className="modal-close"
+                className="btn-modal-close"
+                aria-label="Close modal"
                 onClick={() => setPreparedCorrectionQuote(null)}
                 disabled={confirmingCorrection}
               >
@@ -11243,74 +13522,78 @@ export default function App() {
               </button>
             </div>
 
-            <div className="modal-body">
-              <div style={{ padding: "0.75rem", background: "rgba(245, 158, 11, 0.1)", borderRadius: "0.5rem", border: "1px solid rgba(245, 158, 11, 0.3)", marginBottom: "1rem" }}>
-                <span style={{ fontSize: "0.75rem", color: "#fbbf24", fontWeight: 600, display: "block" }}>
+            <div className="stock-correction-warning-wrap">
+              <div className="stock-correction-warning-banner">
+                <span className="stock-correction-warning-title">
                   ADMINISTRATIVE AUDIT MANDATE
                 </span>
-                <span style={{ fontSize: "0.8rem", color: "var(--text-secondary)" }}>
+                <p className="stock-correction-warning-text">
                   Confirming this quote permanently updates SQLite inventory, records a signed movement entry in <code>stock_movements</code>, and logs an immutable record in <code>audit_logs</code>.
-                </span>
+                </p>
               </div>
+            </div>
 
-              <div className="receipt-paper" style={{ padding: "1rem" }}>
-                <div className="receipt-row">
-                  <span>Product:</span>
-                  <strong>{preparedCorrectionQuote.productName}</strong>
+            <div className="modal-body">
+              <div className="stock-correction-summary">
+                <div className="stock-correction-row">
+                  <span className="stock-correction-label">Product</span>
+                  <strong className="stock-correction-val">{preparedCorrectionQuote.productName}</strong>
                 </div>
-                <div className="receipt-row">
-                  <span>Category/Type:</span>
-                  <span>{preparedCorrectionQuote.productType}</span>
+                <div className="stock-correction-row">
+                  <span className="stock-correction-label">Category / Type</span>
+                  <span className="stock-correction-val">{preparedCorrectionQuote.productType}</span>
                 </div>
-                <div className="receipt-row">
-                  <span>Reason:</span>
-                  <span style={{ fontWeight: 700, color: "var(--accent-amber)" }}>{preparedCorrectionQuote.reason}</span>
+                <div className="stock-correction-row">
+                  <span className="stock-correction-label">Reason</span>
+                  <span className="stock-correction-reason-badge">{preparedCorrectionQuote.reason}</span>
                 </div>
-                <div className="receipt-row">
-                  <span>Authorized By:</span>
-                  <span>{preparedCorrectionQuote.adminUsername} (Administrator)</span>
+                <div className="stock-correction-row">
+                  <span className="stock-correction-label">Authorized By</span>
+                  <span className="stock-correction-val">
+                    {preparedCorrectionQuote.adminUsername} (Administrator)
+                  </span>
                 </div>
 
                 <div className="divider-dashed" />
 
-                <div className="receipt-row">
-                  <span>Recorded Stock Before:</span>
-                  <span className="font-mono">
-                    {(preparedCorrectionQuote.quantityBefore / 1000).toFixed(preparedCorrectionQuote.unit === "pcs" ? 0 : 3)} {preparedCorrectionQuote.unit}
+                <div className="stock-correction-row">
+                  <span className="stock-correction-label">Recorded Stock Before</span>
+                  <span className="stock-correction-val is-mono">
+                    {formatStockWithUnit(preparedCorrectionQuote.quantityBefore, preparedCorrectionQuote.unit)}
                   </span>
                 </div>
-                <div className="receipt-row">
-                  <span>Adjustment Delta:</span>
+                <div className="stock-correction-row">
+                  <span className="stock-correction-label">Adjustment Delta</span>
                   <span
-                    className="font-mono"
-                    style={{
-                      fontWeight: 700,
-                      color: preparedCorrectionQuote.quantityChange > 0 ? "var(--accent-emerald)" : "var(--accent-rose)",
-                    }}
+                    className={`stock-correction-val is-mono stock-correction-delta ${preparedCorrectionQuote.quantityChange > 0
+                      ? "is-positive"
+                      : preparedCorrectionQuote.quantityChange < 0
+                        ? "is-negative"
+                        : "is-neutral"
+                      }`}
                   >
-                    {preparedCorrectionQuote.quantityChange > 0 ? "+" : ""}
-                    {(preparedCorrectionQuote.quantityChange / 1000).toFixed(preparedCorrectionQuote.unit === "pcs" ? 0 : 3)} {preparedCorrectionQuote.unit}
+                    {formatStockDeltaWithUnit(preparedCorrectionQuote.quantityChange, preparedCorrectionQuote.unit)}
                   </span>
                 </div>
-                <div className="receipt-row receipt-total-row">
-                  <span>RESULTING NEW STOCK:</span>
-                  <span className="font-mono" style={{ color: "var(--accent-cyan)" }}>
-                    {(preparedCorrectionQuote.quantityAfter / 1000).toFixed(preparedCorrectionQuote.unit === "pcs" ? 0 : 3)} {preparedCorrectionQuote.unit}
+                <div className="stock-correction-total-row">
+                  <span className="stock-correction-total-label">RESULTING NEW STOCK</span>
+                  <span className="stock-correction-total-val is-mono">
+                    {formatStockWithUnit(preparedCorrectionQuote.quantityAfter, preparedCorrectionQuote.unit)}
                   </span>
                 </div>
 
                 <div className="divider-dashed" />
 
-                <div style={{ marginTop: "0.5rem" }}>
-                  <div style={{ fontSize: "0.75rem", color: "var(--text-muted)", textTransform: "uppercase" }}>Audit Note:</div>
-                  <div style={{ fontSize: "0.85rem", color: "var(--text-primary)", marginTop: "0.2rem", fontStyle: "italic" }}>
+                <div className="stock-correction-note-block">
+                  <div className="stock-correction-note-label">Audit Note</div>
+                  <div className="stock-correction-note-text">
                     &ldquo;{preparedCorrectionQuote.note}&rdquo;
                   </div>
                 </div>
               </div>
             </div>
 
-            <div className="modal-footer">
+            <div className="modal-footer stock-correction-modal-footer">
               <button
                 type="button"
                 className="btn btn-secondary"
@@ -11321,8 +13604,7 @@ export default function App() {
               </button>
               <button
                 type="button"
-                className="btn btn-primary"
-                style={{ background: "linear-gradient(135deg, #d97706 0%, #f59e0b 100%)", borderColor: "#f59e0b" }}
+                className="btn btn-primary stock-correction-confirm-btn"
                 onClick={handleConfirmStockCorrection}
                 disabled={confirmingCorrection}
               >
@@ -11338,18 +13620,30 @@ export default function App() {
       {/* ======================================================================================== */}
       {completedCorrectionReceipt && (
         <div className="modal-backdrop">
-          <div className="modal-card" style={{ maxWidth: "480px" }}>
+          <div
+            className="modal-dialog stock-correction-modal-dialog"
+            role="dialog"
+            aria-modal="true"
+            aria-labelledby="stock-adjustment-applied-title"
+          >
             <div className="modal-header">
               <div className="receipt-header">
-                <div className="receipt-check-icon">&#10003;</div>
-                <div>
-                  <h3 className="modal-title">Stock Adjustment Applied</h3>
-                  <div className="header-subtitle">Movement #{completedCorrectionReceipt.correctionId.slice(0, 18)}</div>
+                <div className="receipt-check-icon" style={{ flexShrink: 0 }}>
+                  &#10003;
+                </div>
+                <div style={{ minWidth: 0 }}>
+                  <h3 id="stock-adjustment-applied-title" className="modal-title">
+                    Stock Adjustment Applied
+                  </h3>
+                  <div className="modal-subtitle">
+                    Movement #{completedCorrectionReceipt.correctionId.slice(0, 18)}
+                  </div>
                 </div>
               </div>
               <button
                 type="button"
-                className="modal-close"
+                className="btn-modal-close"
+                aria-label="Close modal"
                 onClick={() => setCompletedCorrectionReceipt(null)}
               >
                 &times;
@@ -11357,65 +13651,87 @@ export default function App() {
             </div>
 
             <div className="modal-body">
-              <div className="receipt-paper">
-                <div style={{ textAlign: "center", marginBottom: "0.75rem" }}>
-                  <strong style={{ fontSize: "1rem" }}>MERCHANT OS STORE</strong>
-                  <div style={{ fontSize: "0.7rem", color: "#64748b" }}>Inventory Audit & Reconciliation Slip</div>
+              <div className="stock-correction-summary stock-correction-receipt-card">
+                <div className="stock-correction-receipt-heading">
+                  <strong className="stock-correction-receipt-store">MERCHANT OS STORE</strong>
+                  <div className="stock-correction-receipt-sub">
+                    Inventory Audit &amp; Reconciliation Slip
+                  </div>
                 </div>
 
                 <div className="divider-dashed" />
 
-                <div className="receipt-row">
-                  <span>Correction ID:</span>
-                  <span className="font-mono">{completedCorrectionReceipt.correctionId.slice(0, 16)}</span>
+                <div className="stock-correction-row">
+                  <span className="stock-correction-label">Correction ID</span>
+                  <span className="stock-correction-val is-mono">
+                    {completedCorrectionReceipt.correctionId.slice(0, 16)}
+                  </span>
                 </div>
-                <div className="receipt-row">
-                  <span>Product:</span>
-                  <strong>{completedCorrectionReceipt.productName}</strong>
+                <div className="stock-correction-row">
+                  <span className="stock-correction-label">Product</span>
+                  <strong className="stock-correction-val">{completedCorrectionReceipt.productName}</strong>
                 </div>
-                <div className="receipt-row">
-                  <span>Reason:</span>
-                  <span style={{ fontWeight: 700 }}>{completedCorrectionReceipt.reason}</span>
+                <div className="stock-correction-row">
+                  <span className="stock-correction-label">Reason</span>
+                  <span className="stock-correction-reason-badge">{completedCorrectionReceipt.reason}</span>
                 </div>
-                <div className="receipt-row">
-                  <span>Admin User:</span>
-                  <span>{completedCorrectionReceipt.adminUsername}</span>
+                <div className="stock-correction-row">
+                  <span className="stock-correction-label">Admin User</span>
+                  <span className="stock-correction-val">{completedCorrectionReceipt.adminUsername}</span>
                 </div>
-                <div className="receipt-row">
-                  <span>Timestamp:</span>
-                  <span>{new Date().toLocaleDateString()} {new Date().toLocaleTimeString()}</span>
+                <div className="stock-correction-row">
+                  <span className="stock-correction-label">Timestamp</span>
+                  <span className="stock-correction-val is-mono">
+                    {completedCorrectionReceipt.createdAt
+                      ? formatHistoryDateTime(completedCorrectionReceipt.createdAt)
+                      : `${new Date().toLocaleDateString()} ${new Date().toLocaleTimeString()}`}
+                  </span>
                 </div>
 
                 <div className="divider-dashed" />
 
-                <div className="receipt-row">
-                  <span>Stock Before:</span>
-                  <span>{(completedCorrectionReceipt.quantityBefore / 1000).toFixed(completedCorrectionReceipt.unit === "pcs" ? 0 : 3)} {completedCorrectionReceipt.unit}</span>
+                <div className="stock-correction-row">
+                  <span className="stock-correction-label">Stock Before</span>
+                  <span className="stock-correction-val is-mono">
+                    {formatStockWithUnit(completedCorrectionReceipt.quantityBefore, completedCorrectionReceipt.unit)}
+                  </span>
                 </div>
-                <div className="receipt-row">
-                  <span>Adjustment Applied:</span>
-                  <strong style={{ color: completedCorrectionReceipt.quantityChange > 0 ? "var(--accent-emerald)" : "var(--accent-rose)" }}>
-                    {completedCorrectionReceipt.quantityChange > 0 ? "+" : ""}
-                    {(completedCorrectionReceipt.quantityChange / 1000).toFixed(completedCorrectionReceipt.unit === "pcs" ? 0 : 3)} {completedCorrectionReceipt.unit}
+                <div className="stock-correction-row">
+                  <span className="stock-correction-label">Adjustment Applied</span>
+                  <strong
+                    className={`stock-correction-val is-mono stock-correction-delta ${completedCorrectionReceipt.quantityChange > 0
+                      ? "is-positive"
+                      : completedCorrectionReceipt.quantityChange < 0
+                        ? "is-negative"
+                        : "is-neutral"
+                      }`}
+                  >
+                    {formatStockDeltaWithUnit(completedCorrectionReceipt.quantityChange, completedCorrectionReceipt.unit)}
                   </strong>
                 </div>
-                <div className="receipt-row receipt-total-row">
-                  <span>CURRENT INVENTORY:</span>
-                  <span>{(completedCorrectionReceipt.quantityAfter / 1000).toFixed(completedCorrectionReceipt.unit === "pcs" ? 0 : 3)} {completedCorrectionReceipt.unit}</span>
+                <div className="stock-correction-total-row">
+                  <span className="stock-correction-total-label">CURRENT INVENTORY</span>
+                  <span className="stock-correction-total-val is-mono">
+                    {formatStockWithUnit(completedCorrectionReceipt.quantityAfter, completedCorrectionReceipt.unit)}
+                  </span>
                 </div>
 
                 <div className="divider-dashed" />
 
-                <div style={{ fontSize: "0.75rem", color: "#64748b" }}>
-                  <div><strong>Note:</strong> {completedCorrectionReceipt.note}</div>
-                  <div style={{ marginTop: "0.4rem", textAlign: "center" }}>
-                    Atomic movement logged in SQLite <code>stock_movements</code>.
+                <div className="stock-correction-note-block">
+                  <div className="stock-correction-note-label">Audit Note</div>
+                  <div className="stock-correction-note-text">
+                    {completedCorrectionReceipt.note || "—"}
                   </div>
+                </div>
+
+                <div className="stock-correction-receipt-confirm">
+                  Atomic movement logged in SQLite <code>stock_movements</code>.
                 </div>
               </div>
             </div>
 
-            <div className="modal-footer">
+            <div className="modal-footer stock-correction-modal-footer">
               <button
                 type="button"
                 className="btn btn-secondary"
@@ -11560,7 +13876,7 @@ export default function App() {
                       </div>
                       <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fill, minmax(140px, 1fr))", gap: "0.4rem" }}>
                         {Object.entries(validationReport.manifest.tableCounts).map(([tbl, cnt]) => (
-                          <div key={tbl} style={{ padding: "0.4rem 0.6rem", background: "rgba(0,0,0,0.2)", borderRadius: "0.3rem", fontSize: "0.72rem" }}>
+                          <div key={tbl} style={{ padding: "0.4rem 0.6rem", background: "#F1F5F9", border: "1px solid var(--border-subtle)", borderRadius: "0.3rem", fontSize: "0.72rem" }}>
                             <span style={{ color: "var(--text-muted)" }}>{tbl}:</span>{" "}
                             <strong className="font-mono" style={{ color: "var(--text-primary)" }}>{cnt}</strong>
                           </div>
@@ -11618,7 +13934,7 @@ export default function App() {
 
             <div className="modal-body">
               {/* Target Snapshot Details */}
-              <div style={{ padding: "0.85rem", background: "rgba(255,255,255,0.03)", borderRadius: "0.5rem", border: "1px solid var(--border-subtle)", marginBottom: "1rem" }}>
+              <div style={{ padding: "0.85rem", background: "#F8FAFC", borderRadius: "0.5rem", border: "1px solid var(--border-subtle)", marginBottom: "1rem" }}>
                 <div style={{ display: "flex", justifyContent: "space-between", marginBottom: "0.25rem" }}>
                   <span style={{ fontSize: "0.72rem", color: "var(--text-muted)" }}>RESTORING SNAPSHOT:</span>
                   <span className="font-mono" style={{ fontSize: "0.75rem", color: "var(--accent-cyan)" }}>
@@ -11644,25 +13960,25 @@ export default function App() {
                   </div>
                 ) : restoreValidationReport ? (
                   <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: "0.5rem" }}>
-                    <div style={{ padding: "0.5rem 0.75rem", borderRadius: "0.4rem", background: "rgba(0,0,0,0.2)", fontSize: "0.75rem" }}>
+                    <div style={{ padding: "0.5rem 0.75rem", borderRadius: "0.4rem", background: "#F8FAFC", border: "1px solid var(--border-subtle)", fontSize: "0.75rem" }}>
                       <span style={{ color: "var(--text-muted)" }}>Validation Status: </span>
                       <strong style={{ color: restoreValidationReport.isValid ? "var(--accent-emerald)" : "var(--accent-rose)" }}>
                         {restoreValidationReport.isValid ? "VALID" : "INVALID"}
                       </strong>
                     </div>
-                    <div style={{ padding: "0.5rem 0.75rem", borderRadius: "0.4rem", background: "rgba(0,0,0,0.2)", fontSize: "0.75rem" }}>
+                    <div style={{ padding: "0.5rem 0.75rem", borderRadius: "0.4rem", background: "#F8FAFC", border: "1px solid var(--border-subtle)", fontSize: "0.75rem" }}>
                       <span style={{ color: "var(--text-muted)" }}>Integrity / Checksum: </span>
                       <strong style={{ color: restoreValidationReport.integrityCheckPassed ? "var(--accent-emerald)" : "var(--accent-rose)" }}>
                         {restoreValidationReport.integrityCheckPassed ? "PASSED" : "FAILED"}
                       </strong>
                     </div>
-                    <div style={{ padding: "0.5rem 0.75rem", borderRadius: "0.4rem", background: "rgba(0,0,0,0.2)", fontSize: "0.75rem" }}>
+                    <div style={{ padding: "0.5rem 0.75rem", borderRadius: "0.4rem", background: "#F8FAFC", border: "1px solid var(--border-subtle)", fontSize: "0.75rem" }}>
                       <span style={{ color: "var(--text-muted)" }}>Foreign-Key Check: </span>
                       <strong style={{ color: restoreValidationReport.foreignKeyCheckPassed ? "var(--accent-emerald)" : "var(--accent-rose)" }}>
                         {restoreValidationReport.foreignKeyCheckPassed ? "PASSED" : "FAILED"}
                       </strong>
                     </div>
-                    <div style={{ padding: "0.5rem 0.75rem", borderRadius: "0.4rem", background: "rgba(0,0,0,0.2)", fontSize: "0.75rem" }}>
+                    <div style={{ padding: "0.5rem 0.75rem", borderRadius: "0.4rem", background: "#F8FAFC", border: "1px solid var(--border-subtle)", fontSize: "0.75rem" }}>
                       <span style={{ color: "var(--text-muted)" }}>Compatibility: </span>
                       <strong style={{ color: restoreValidationReport.compatibilityStatus === "COMPATIBLE" ? "var(--accent-emerald)" : "var(--accent-rose)" }}>
                         {restoreValidationReport.compatibilityStatus}
@@ -11677,15 +13993,15 @@ export default function App() {
                 style={{
                   padding: "0.85rem",
                   borderRadius: "0.5rem",
-                  background: "rgba(239, 68, 68, 0.1)",
-                  border: "1px solid rgba(239, 68, 68, 0.3)",
+                  background: "#FEF2F2",
+                  border: "1px solid #FECACA",
                   marginBottom: "1rem",
                 }}
               >
-                <div style={{ fontWeight: 700, fontSize: "0.82rem", color: "#f87171", marginBottom: "0.3rem" }}>
+                <div style={{ fontWeight: 700, fontSize: "0.82rem", color: "#DC2626", marginBottom: "0.3rem" }}>
                   ⚠️ Critical Warning: Current Business Data Will Be Replaced
                 </div>
-                <div style={{ fontSize: "0.75rem", color: "#fca5a5", lineHeight: 1.5 }}>
+                <div style={{ fontSize: "0.75rem", color: "#991B1B", lineHeight: 1.5 }}>
                   Restoring will atomically replace active SQLite database pages with the snapshot state. Transactions, sales, inventory adjustments, or khata payments recorded after this snapshot was created will be overwritten.
                 </div>
                 <div style={{ fontSize: "0.72rem", color: "var(--text-muted)", marginTop: "0.4rem" }}>
@@ -11701,7 +14017,7 @@ export default function App() {
                   gap: "0.6rem",
                   padding: "0.65rem 0.8rem",
                   borderRadius: "0.45rem",
-                  background: "rgba(255,255,255,0.02)",
+                  background: "#F8FAFC",
                   border: "1px solid var(--border-subtle)",
                   cursor: "pointer",
                   fontSize: "0.78rem",
@@ -11766,7 +14082,8 @@ export default function App() {
               </div>
               <button
                 type="button"
-                className="modal-close-btn"
+                className="btn-modal-close"
+                aria-label="Close modal"
                 onClick={() => setShowEditProfileModal(false)}
                 disabled={savingBizProfile}
               >
@@ -11774,51 +14091,53 @@ export default function App() {
               </button>
             </div>
 
-            {bizProfileError && (
-              <div className="onboarding-error-alert" style={{ margin: "1rem" }}>
-                <span>⚠️</span>
-                <span>{bizProfileError}</span>
-              </div>
-            )}
+            <form onSubmit={handleSaveBusinessProfile}>
+              <div className="modal-body">
+                {bizProfileError && (
+                  <div className="onboarding-error-alert" style={{ margin: 0 }}>
+                    <span>⚠️</span>
+                    <span>{bizProfileError}</span>
+                  </div>
+                )}
 
-            <form onSubmit={handleSaveBusinessProfile} style={{ padding: "1.25rem" }}>
-              <div className="onboarding-field">
-                <label htmlFor="modal-biz-name">Shop / Business Name</label>
-                <input
-                  id="modal-biz-name"
-                  type="text"
-                  value={bizName}
-                  onChange={(e) => setBizName(e.target.value)}
-                  placeholder="Shop / Business Name"
-                  disabled={savingBizProfile}
-                />
+                <div className="onboarding-field">
+                  <label htmlFor="modal-biz-name">Shop / Business Name</label>
+                  <input
+                    id="modal-biz-name"
+                    type="text"
+                    value={bizName}
+                    onChange={(e) => setBizName(e.target.value)}
+                    placeholder="Shop / Business Name"
+                    disabled={savingBizProfile}
+                  />
+                </div>
+
+                <div className="onboarding-field">
+                  <label htmlFor="modal-biz-phone">Phone Number</label>
+                  <input
+                    id="modal-biz-phone"
+                    type="text"
+                    value={bizPhone}
+                    onChange={(e) => setBizPhone(e.target.value)}
+                    placeholder="Phone Number"
+                    disabled={savingBizProfile}
+                  />
+                </div>
+
+                <div className="onboarding-field">
+                  <label htmlFor="modal-biz-address">Address</label>
+                  <input
+                    id="modal-biz-address"
+                    type="text"
+                    value={bizAddress}
+                    onChange={(e) => setBizAddress(e.target.value)}
+                    placeholder="Address"
+                    disabled={savingBizProfile}
+                  />
+                </div>
               </div>
 
-              <div className="onboarding-field">
-                <label htmlFor="modal-biz-phone">Phone Number</label>
-                <input
-                  id="modal-biz-phone"
-                  type="text"
-                  value={bizPhone}
-                  onChange={(e) => setBizPhone(e.target.value)}
-                  placeholder="Phone Number"
-                  disabled={savingBizProfile}
-                />
-              </div>
-
-              <div className="onboarding-field">
-                <label htmlFor="modal-biz-address">Address</label>
-                <input
-                  id="modal-biz-address"
-                  type="text"
-                  value={bizAddress}
-                  onChange={(e) => setBizAddress(e.target.value)}
-                  placeholder="Address"
-                  disabled={savingBizProfile}
-                />
-              </div>
-
-              <div className="modal-footer" style={{ marginTop: "1.5rem", padding: 0 }}>
+              <div className="modal-footer">
                 <button
                   type="button"
                   className="btn btn-secondary"
@@ -11855,8 +14174,8 @@ export default function App() {
               </div>
               <button
                 type="button"
-                className="btn btn-secondary"
-                style={{ padding: "2px 8px" }}
+                className="btn-modal-close"
+                aria-label="Close modal"
                 onClick={() => {
                   if (!submittingBatch) setShowAddProductsModal(false);
                 }}
@@ -11913,10 +14232,10 @@ export default function App() {
                               prev.map((r) =>
                                 r.id === row.id
                                   ? {
-                                      ...r,
-                                      productType: val,
-                                      unit: val === "LOOSE" && r.unit === "pcs" ? "kg" : r.unit,
-                                    }
+                                    ...r,
+                                    productType: val,
+                                    unit: val === "LOOSE" && r.unit === "pcs" ? "kg" : r.unit,
+                                  }
                                   : r
                               )
                             );
@@ -12115,8 +14434,8 @@ export default function App() {
               </div>
               <button
                 type="button"
-                className="btn btn-secondary"
-                style={{ padding: "2px 8px" }}
+                className="btn-modal-close"
+                aria-label="Close modal"
                 onClick={() => {
                   if (!savingProductEdit) setSelectedProduct(null);
                 }}
@@ -12135,13 +14454,12 @@ export default function App() {
                 </div>
                 <div>
                   <span
-                    className={`stock-badge ${
-                      selectedProduct.stockStatus === "NORMAL"
-                        ? "badge-normal"
-                        : selectedProduct.stockStatus === "LOW_STOCK"
+                    className={`stock-badge ${selectedProduct.stockStatus === "NORMAL"
+                      ? "badge-normal"
+                      : selectedProduct.stockStatus === "LOW_STOCK"
                         ? "badge-low"
                         : "badge-out"
-                    }`}
+                      }`}
                   >
                     {selectedProduct.stockStatus}
                   </span>
@@ -12199,7 +14517,7 @@ export default function App() {
                       disabled={savingProductEdit}
                     />
                   ) : (
-                    <div className="detail-readonly-val">{selectedProduct.unit}</div>
+                    <div className="detail-readonly-val">{formatProductUnitCell(selectedProduct.unit)}</div>
                   )}
                 </div>
 
@@ -12240,7 +14558,7 @@ export default function App() {
                     </div>
                   ) : (
                     <div className="detail-readonly-val mono-val">
-                      ₹{(selectedProduct.costPriceCents / 100).toFixed(2)}
+                      {formatCurrencyInr(selectedProduct.costPriceCents)}
                     </div>
                   )}
                 </div>
@@ -12263,7 +14581,7 @@ export default function App() {
                     </div>
                   ) : (
                     <div className="detail-readonly-val mono-val" style={{ color: "var(--accent-cyan)", fontWeight: 600 }}>
-                      ₹{(selectedProduct.sellingPriceCents / 100).toFixed(2)}
+                      {formatCurrencyInr(selectedProduct.sellingPriceCents)}
                     </div>
                   )}
                 </div>
@@ -12272,7 +14590,12 @@ export default function App() {
                 <div className="detail-field">
                   <label>Current Stock (Locked)</label>
                   <div className="detail-readonly-val locked-stock-val">
-                    {(selectedProduct.currentStockMillie / 1000).toFixed(selectedProduct.productType === "LOOSE" ? 2 : 0)} {selectedProduct.unit} 🔒
+                    {formatCatalogStockValue(
+                      selectedProduct.currentStockMillie,
+                      selectedProduct.productType,
+                      selectedProduct.unit
+                    )}{" "}
+                    🔒
                   </div>
                 </div>
 
@@ -12291,7 +14614,11 @@ export default function App() {
                     />
                   ) : (
                     <div className="detail-readonly-val mono-val">
-                      {(selectedProduct.minStockLevelMillie / 1000).toFixed(selectedProduct.productType === "LOOSE" ? 2 : 0)} {selectedProduct.unit}
+                      {formatCatalogStockValue(
+                        selectedProduct.minStockLevelMillie,
+                        selectedProduct.productType,
+                        selectedProduct.unit
+                      )}
                     </div>
                   )}
                 </div>
@@ -12444,7 +14771,7 @@ export default function App() {
         <div className="modal-backdrop">
           <div className="modal-card" style={{ maxWidth: "440px" }}>
             <div className="modal-header">
-              <h3 className="modal-title" style={{ color: "#f87171" }}>
+              <h3 className="modal-title" style={{ color: "#DC2626" }}>
                 Suspend Employee Access?
               </h3>
               <button
@@ -12505,485 +14832,591 @@ export default function App() {
       {/* ======================================================================================== */}
       {/* PACKAGE C / FEATURE 3: 11 PM DAILY REPORT MODAL */}
       {/* ======================================================================================== */}
-      {showDailyReportModal && (
-        <div className="modal-backdrop" id="daily-report-modal-backdrop">
-          <div
-            className="modal-card"
-            id="daily-report-modal"
-            style={{ maxWidth: "880px", width: "95%", maxHeight: "90vh", display: "flex", flexDirection: "column" }}
-          >
-            {/* Modal Header */}
-            <div className="modal-header" style={{ borderBottom: "1px solid var(--border-color)", paddingBottom: "0.75rem" }}>
-              <div style={{ display: "flex", alignItems: "center", gap: "0.75rem" }}>
-                <div style={{ fontSize: "1.5rem" }}>📊</div>
-                <div>
-                  <h3 className="modal-title" style={{ margin: 0, fontSize: "1.2rem", fontWeight: 700 }}>
-                    11 PM Daily Business Report
-                  </h3>
-                  <p style={{ margin: "0.2rem 0 0", fontSize: "0.78rem", color: "var(--text-tertiary)" }}>
-                    Authoritative Confirmed Sales • Historical Cost • Read-Only
-                  </p>
-                </div>
-              </div>
-              <button
-                id="close-daily-report-btn"
-                type="button"
-                className="modal-close"
-                onClick={() => setShowDailyReportModal(false)}
-              >
-                &times;
-              </button>
-            </div>
+      {showDailyReportModal && (() => {
+        const todayKey = toLocalDateKey(new Date());
+        const prevDayKey = shiftLocalDateKey(todayKey, -1);
+        const formatMoney = (cents: number | null | undefined) =>
+          `₹${((cents ?? 0) / 100).toLocaleString("en-IN", {
+            minimumFractionDigits: 2,
+            maximumFractionDigits: 2,
+          })}`;
+        const completedSalesCount = dailyReportData?.completedSalesCount ?? 0;
+        const customerReturnsCount = dailyReportData?.customerReturnsCount ?? 0;
+        const customerReturnsCents = dailyReportData?.customerReturnsCents ?? 0;
+        const customerRefundsCents = dailyReportData?.customerRefundsCents ?? 0;
+        const netSalesCents =
+          dailyReportData?.netSalesCents ??
+          (dailyReportData ? dailyReportData.totalSellingCents - customerReturnsCents : 0);
+        const cashReceivedCents = dailyReportData?.cashReceivedCents ?? 0;
+        const upiReceivedCents = dailyReportData?.upiReceivedCents ?? 0;
+        const bankCardReceivedCents = dailyReportData?.bankCardReceivedCents ?? 0;
+        const otherPaymentsCents = dailyReportData?.otherPaymentsCents ?? 0;
+        const totalCollectedCents =
+          dailyReportData?.totalCollectedCents ?? dailyReportData?.paidAmountCents ?? 0;
+        const creditSettlementsCollectedCents = dailyReportData?.creditSettlementsCollectedCents ?? 0;
+        const isEmptyDay =
+          dailyReportData != null && completedSalesCount === 0 && customerReturnsCount === 0;
 
-            {/* Date Selection Bar */}
-            <div
-              style={{
-                display: "flex",
-                justifyContent: "space-between",
-                alignItems: "center",
-                flexWrap: "wrap",
-                gap: "0.75rem",
-                padding: "0.75rem 1rem",
-                background: "rgba(15, 23, 42, 0.6)",
-                borderBottom: "1px solid var(--border-subtle)",
-              }}
-            >
-              <div style={{ display: "flex", alignItems: "center", gap: "0.5rem" }}>
-                <label
-                  htmlFor="daily-report-date-input"
-                  style={{ fontSize: "0.82rem", fontWeight: 600, color: "var(--text-secondary)" }}
-                >
-                  Target Business Date:
-                </label>
-                <input
-                  id="daily-report-date-input"
-                  type="date"
-                  value={dailyReportDate}
-                  onChange={(e) => {
-                    const newDate = e.target.value;
-                    setDailyReportDate(newDate);
-                    if (newDate) {
-                      void fetchDailyReport(newDate);
-                    }
-                  }}
-                  style={{
-                    padding: "0.35rem 0.65rem",
-                    fontSize: "0.85rem",
-                    background: "rgba(15, 23, 42, 0.9)",
-                    border: "1px solid var(--border-color)",
-                    borderRadius: "6px",
-                    color: "var(--text-primary)",
-                  }}
-                />
+        return (
+          <div className="modal-backdrop daily-summary-backdrop" id="daily-report-modal-backdrop">
+            <div className="modal-dialog daily-summary-modal" id="daily-report-modal">
+              {/* Modal Header */}
+              <div className="daily-summary-header">
+                <div className="daily-summary-header-title">
+                  <div style={{ fontSize: "1.45rem", lineHeight: 1 }}>📊</div>
+                  <div>
+                    <h3 className="modal-title" style={{ margin: 0 }}>
+                      Daily Sales Summary
+                    </h3>
+                    <p className="daily-summary-header-sub">
+                      Confirmed Local SQLite Sales, Payments &amp; Returns • Read-Only
+                    </p>
+                  </div>
+                </div>
                 <button
+                  id="close-daily-report-btn"
                   type="button"
-                  className="btn btn-secondary"
-                  style={{ padding: "0.35rem 0.75rem", fontSize: "0.8rem" }}
-                  disabled={loadingDailyReport}
-                  onClick={() => void fetchDailyReport(dailyReportDate)}
+                  className="btn-modal-close"
+                  aria-label="Close Daily Sales Summary"
+                  onClick={() => setShowDailyReportModal(false)}
                 >
-                  <span className={loadingDailyReport ? "spinner-inline" : ""}>↻</span> Refresh
+                  &times;
                 </button>
               </div>
-              <div style={{ display: "flex", alignItems: "center", gap: "0.5rem" }}>
-                <span className="build-badge" style={{ fontSize: "0.72rem", padding: "0.2rem 0.5rem" }}>
-                  OFFLINE LOCAL SQLITE
-                </span>
-                <span className="status-pill status-pill-sqlite" style={{ fontSize: "0.72rem", padding: "0.2rem 0.5rem" }}>
-                  CONFIRMED ONLY
-                </span>
-              </div>
-            </div>
 
-            {/* Modal Body */}
-            <div
-              className="modal-body"
-              style={{
-                flex: 1,
-                overflowY: "auto",
-                padding: "1rem",
-                display: "flex",
-                flexDirection: "column",
-                gap: "1.25rem",
-              }}
-            >
-              {dailyReportError && (
-                <div
-                  className="onboarding-error-alert"
-                  id="daily-report-error"
-                  style={{ margin: 0, padding: "0.85rem 1rem", fontSize: "0.85rem" }}
-                >
-                  <span>⚠️</span>
-                  <span>{dailyReportError}</span>
-                </div>
-              )}
-
-              {loadingDailyReport && !dailyReportData && (
-                <div style={{ textAlign: "center", padding: "3rem", color: "var(--text-secondary)" }}>
-                  <div className="spinner-inline" style={{ width: "24px", height: "24px", margin: "0 auto 1rem" }} />
-                  Generating daily business report...
-                </div>
-              )}
-
-              {dailyReportData && (
-                <>
-                  {/* KPI Cards Grid */}
-                  <div
-                    style={{
-                      display: "grid",
-                      gridTemplateColumns: "repeat(auto-fit, minmax(180px, 1fr))",
-                      gap: "0.75rem",
-                    }}
+              {/* Date Selection Bar */}
+              <div className="daily-summary-toolbar">
+                <div className="daily-summary-date-controls">
+                  <label htmlFor="daily-report-date-input" className="daily-summary-date-label">
+                    Business Date:
+                  </label>
+                  <button
+                    id="daily-report-today-btn"
+                    type="button"
+                    className={`btn btn-secondary daily-summary-btn${dailyReportDate === todayKey ? " is-active" : ""}`}
+                    disabled={loadingDailyReport}
+                    onClick={() => navigateDailyReportDate(todayKey)}
                   >
-                    {/* Card 1: Total Selling Value */}
-                    <div className="panel-card dashboard-kpi-card" id="metric-selling-value" style={{ padding: "0.85rem" }}>
-                      <div className="kpi-card-header">
-                        <span className="kpi-title" style={{ fontSize: "0.72rem" }}>TOTAL SELLING VALUE</span>
-                        <div className="kpi-icon-pill icon-emerald" style={{ fontSize: "0.85rem" }}>💰</div>
-                      </div>
-                      <div className="kpi-primary-val text-emerald" style={{ fontSize: "1.35rem", marginTop: "0.3rem" }}>
-                        ₹{(dailyReportData.totalSellingCents / 100).toLocaleString("en-IN", {
-                          minimumFractionDigits: 2,
-                          maximumFractionDigits: 2,
-                        })}
-                      </div>
-                      <div style={{ fontSize: "0.72rem", color: "var(--text-tertiary)", marginTop: "0.25rem" }}>
-                        Cost: ₹{(dailyReportData.totalCostCents / 100).toFixed(2)}
-                      </div>
-                    </div>
+                    Today
+                  </button>
+                  <button
+                    id="daily-report-prev-day-btn"
+                    type="button"
+                    className={`btn btn-secondary daily-summary-btn${dailyReportDate === prevDayKey ? " is-active" : ""}`}
+                    disabled={loadingDailyReport}
+                    onClick={() => navigateDailyReportDate(prevDayKey)}
+                  >
+                    Previous Day
+                  </button>
+                  <button
+                    id="daily-report-step-prev-btn"
+                    type="button"
+                    className="btn btn-secondary daily-summary-btn"
+                    disabled={loadingDailyReport || !dailyReportDate}
+                    title="Step 1 day backward"
+                    onClick={() => navigateDailyReportDate(shiftLocalDateKey(dailyReportDate, -1))}
+                  >
+                    ◀
+                  </button>
+                  <input
+                    id="daily-report-date-input"
+                    type="date"
+                    className="daily-summary-date-input"
+                    value={dailyReportDate}
+                    onChange={(e) => navigateDailyReportDate(e.target.value)}
+                  />
+                  <button
+                    id="daily-report-step-next-btn"
+                    type="button"
+                    className="btn btn-secondary daily-summary-btn"
+                    disabled={loadingDailyReport || !dailyReportDate}
+                    title="Step 1 day forward"
+                    onClick={() => navigateDailyReportDate(shiftLocalDateKey(dailyReportDate, 1))}
+                  >
+                    ▶
+                  </button>
+                  <button
+                    type="button"
+                    className="btn btn-secondary daily-summary-btn"
+                    disabled={loadingDailyReport}
+                    onClick={() => void fetchDailyReport(dailyReportDate)}
+                  >
+                    <span className={loadingDailyReport ? "spinner-inline" : ""}>↻</span> Refresh
+                  </button>
+                </div>
+                <div className="daily-summary-badges">
+                  <span className="build-badge">OFFLINE LOCAL SQLITE</span>
+                  <span className="status-pill status-pill-sqlite">CONFIRMED ONLY</span>
+                </div>
+              </div>
 
-                    {/* Card 2: Paid Amount */}
-                    <div className="panel-card dashboard-kpi-card" id="metric-paid-amount" style={{ padding: "0.85rem" }}>
-                      <div className="kpi-card-header">
-                        <span className="kpi-title" style={{ fontSize: "0.72rem" }}>PAID AMOUNT</span>
-                        <div className="kpi-icon-pill icon-emerald" style={{ fontSize: "0.85rem" }}>💵</div>
-                      </div>
-                      <div className="kpi-primary-val" style={{ fontSize: "1.35rem", marginTop: "0.3rem" }}>
-                        ₹{(dailyReportData.paidAmountCents / 100).toLocaleString("en-IN", {
-                          minimumFractionDigits: 2,
-                          maximumFractionDigits: 2,
-                        })}
-                      </div>
-                      <div style={{ fontSize: "0.72rem", color: "var(--text-emerald)", marginTop: "0.25rem" }}>
-                        Cash / Online Collected
-                      </div>
-                    </div>
-
-                    {/* Card 3: Credit Amount */}
-                    <div className="panel-card dashboard-kpi-card" id="metric-credit-amount" style={{ padding: "0.85rem" }}>
-                      <div className="kpi-card-header">
-                        <span className="kpi-title" style={{ fontSize: "0.72rem" }}>CREDIT AMOUNT</span>
-                        <div className="kpi-icon-pill icon-amber" style={{ fontSize: "0.85rem" }}>💳</div>
-                      </div>
-                      <div className="kpi-primary-val text-amber" style={{ fontSize: "1.35rem", marginTop: "0.3rem" }}>
-                        ₹{(dailyReportData.creditAmountCents / 100).toLocaleString("en-IN", {
-                          minimumFractionDigits: 2,
-                          maximumFractionDigits: 2,
-                        })}
-                      </div>
-                      <div style={{ fontSize: "0.72rem", color: "var(--text-amber)", marginTop: "0.25rem" }}>
-                        {dailyReportData.creditTransactionCount} credit transaction{dailyReportData.creditTransactionCount === 1 ? "" : "s"}
-                      </div>
-                    </div>
-
-                    {/* Card 4: Markup % */}
-                    <div className="panel-card dashboard-kpi-card" id="metric-markup" style={{ padding: "0.85rem" }}>
-                      <div className="kpi-card-header">
-                        <span className="kpi-title" style={{ fontSize: "0.72rem" }}>MARKUP %</span>
-                        <div className="kpi-icon-pill icon-blue" style={{ fontSize: "0.85rem" }}>📈</div>
-                      </div>
-                      <div className="kpi-primary-val text-blue" style={{ fontSize: "1.35rem", marginTop: "0.3rem" }}>
-                        {dailyReportData.markupPercentage.toFixed(2)}%
-                      </div>
-                      <div style={{ fontSize: "0.72rem", color: "var(--text-tertiary)", marginTop: "0.25rem" }}>
-                        (Selling - Cost) / Cost
-                      </div>
-                    </div>
-                  </div>
-
-                  {/* Accounting Invariant Validation Alert */}
+              {/* Modal Body */}
+              <div className="modal-body daily-summary-body">
+                {dailyReportError && (
                   <div
-                    id="daily-report-invariant-badge"
+                    className="onboarding-error-alert"
+                    id="daily-report-error"
                     style={{
-                      padding: "0.6rem 0.9rem",
-                      borderRadius: "6px",
-                      fontSize: "0.8rem",
+                      margin: 0,
                       display: "flex",
                       alignItems: "center",
                       justifyContent: "space-between",
-                      gap: "0.5rem",
-                      background:
-                        dailyReportData.paidAmountCents + dailyReportData.creditAmountCents ===
-                        dailyReportData.totalSellingCents
-                          ? "rgba(16, 185, 129, 0.1)"
-                          : "rgba(239, 68, 68, 0.15)",
-                      border:
-                        dailyReportData.paidAmountCents + dailyReportData.creditAmountCents ===
-                        dailyReportData.totalSellingCents
-                          ? "1px solid rgba(16, 185, 129, 0.3)"
-                          : "1px solid rgba(239, 68, 68, 0.4)",
-                      color:
-                        dailyReportData.paidAmountCents + dailyReportData.creditAmountCents ===
-                        dailyReportData.totalSellingCents
-                          ? "var(--accent-emerald)"
-                          : "var(--accent-rose)",
+                      gap: "0.75rem",
                     }}
                   >
                     <div style={{ display: "flex", alignItems: "center", gap: "0.5rem" }}>
-                      <span>
-                        {dailyReportData.paidAmountCents + dailyReportData.creditAmountCents ===
-                        dailyReportData.totalSellingCents
-                          ? "✓"
-                          : "⚠️"}
-                      </span>
-                      <span style={{ fontWeight: 600 }}>
-                        {dailyReportData.paidAmountCents + dailyReportData.creditAmountCents ===
-                        dailyReportData.totalSellingCents
-                          ? "Accounting Invariant Verified"
-                          : "Accounting Invariant Discrepancy Detected"}
-                      </span>
+                      <span>⚠️</span>
+                      <span>{dailyReportError}</span>
                     </div>
-                    <div style={{ fontFamily: "var(--font-mono)", fontSize: "0.78rem" }}>
-                      ₹{(dailyReportData.paidAmountCents / 100).toFixed(2)} + ₹
-                      {(dailyReportData.creditAmountCents / 100).toFixed(2)} == ₹
-                      {(dailyReportData.totalSellingCents / 100).toFixed(2)}
-                    </div>
-                  </div>
-
-                  {/* Section A: Top 5 Sold Products */}
-                  <div className="panel-card" style={{ padding: "0.9rem" }}>
-                    <div
-                      style={{
-                        display: "flex",
-                        justifyContent: "space-between",
-                        alignItems: "center",
-                        marginBottom: "0.6rem",
-                      }}
+                    <button
+                      type="button"
+                      className="btn btn-secondary daily-summary-btn"
+                      onClick={() => void fetchDailyReport(dailyReportDate)}
                     >
-                      <div>
-                        <h4
-                          style={{
-                            margin: 0,
-                            fontSize: "0.95rem",
-                            fontWeight: 700,
-                            color: "var(--text-primary)",
-                          }}
-                        >
-                          Top 5 Sold Products (Ranked by Quantity)
-                        </h4>
-                        <p style={{ margin: "0.15rem 0 0", fontSize: "0.74rem", color: "var(--text-tertiary)" }}>
-                          Confirmed sales only • Sorted by SUM(sale_items.quantity) descending
-                        </p>
-                      </div>
-                      <span
-                        className="tab-badge"
-                        style={{ background: "rgba(56, 189, 248, 0.15)", color: "#38bdf8" }}
-                      >
-                        {dailyReportData.topSoldProducts.length} product
-                        {dailyReportData.topSoldProducts.length === 1 ? "" : "s"}
-                      </span>
-                    </div>
+                      Retry
+                    </button>
+                  </div>
+                )}
 
-                    {dailyReportData.topSoldProducts.length === 0 ? (
-                      <div
-                        style={{
-                          textAlign: "center",
-                          padding: "1.5rem",
-                          color: "var(--text-secondary)",
-                          fontSize: "0.85rem",
-                        }}
-                      >
-                        No products were sold on {dailyReportData.reportDate}.
-                      </div>
-                    ) : (
-                      <div className="table-responsive">
-                        <table className="data-table" id="daily-top-products-table">
-                          <thead>
-                            <tr>
-                              <th style={{ width: "60px", textAlign: "center" }}>Rank</th>
-                              <th>Product</th>
-                              <th style={{ textAlign: "right", width: "160px" }}>Quantity Sold</th>
-                              <th style={{ textAlign: "right", width: "160px" }}>Selling Value</th>
-                            </tr>
-                          </thead>
-                          <tbody>
-                            {dailyReportData.topSoldProducts.map((p, idx) => (
-                              <tr key={p.productId}>
-                                <td
-                                  style={{
-                                    textAlign: "center",
-                                    fontWeight: 700,
-                                    color: idx === 0 ? "#fbbf24" : "var(--text-secondary)",
-                                  }}
-                                >
-                                  #{idx + 1}
-                                </td>
-                                <td style={{ fontWeight: 600, color: "var(--text-primary)" }}>
-                                  {p.productName}
-                                </td>
-                                <td
-                                  style={{
-                                    textAlign: "right",
-                                    fontFamily: "var(--font-mono)",
-                                    fontWeight: 700,
-                                    color: "var(--accent-cyan)",
-                                  }}
-                                >
-                                  {(p.quantitySoldMillie / 1000).toFixed(p.unit === "pcs" ? 0 : 3)} {p.unit}
-                                </td>
-                                <td
-                                  style={{
-                                    textAlign: "right",
-                                    fontFamily: "var(--font-mono)",
-                                    fontWeight: 600,
-                                  }}
-                                >
-                                  ₹{(p.totalSellingCents / 100).toFixed(2)}
-                                </td>
-                              </tr>
-                            ))}
-                          </tbody>
-                        </table>
+                {loadingDailyReport && !dailyReportData && (
+                  <div style={{ textAlign: "center", padding: "3rem 1rem", color: "var(--text-secondary)" }}>
+                    <div className="spinner-inline" style={{ width: "24px", height: "24px", margin: "0 auto 1rem" }} />
+                    Generating daily sales summary...
+                  </div>
+                )}
+
+                {dailyReportData && (
+                  <>
+                    {isEmptyDay && (
+                      <div className="daily-summary-empty-banner" id="daily-report-empty-banner">
+                        <span>
+                          No completed sales or customer returns recorded for <strong>{dailyReportData.reportDate}</strong>.
+                        </span>
+                        <span style={{ fontSize: "0.76rem", color: "var(--text-muted)" }}>
+                          All counters below reflect zero activity for this date.
+                        </span>
                       </div>
                     )}
-                  </div>
 
-                  {/* Section B: Credit Transactions Summary & Detail Inspection */}
-                  <div className="panel-card" style={{ padding: "0.9rem" }}>
-                    <div
-                      style={{
-                        display: "flex",
-                        justifyContent: "space-between",
-                        alignItems: "center",
-                        marginBottom: "0.6rem",
-                      }}
-                    >
-                      <div>
-                        <h4
-                          style={{
-                            margin: 0,
-                            fontSize: "0.95rem",
-                            fontWeight: 700,
-                            color: "var(--text-primary)",
-                          }}
-                        >
-                          Credit Transactions ({dailyReportData.creditTransactionCount})
-                        </h4>
-                        <p style={{ margin: "0.15rem 0 0", fontSize: "0.74rem", color: "var(--text-tertiary)" }}>
-                          Confirmed sales with credit balance • Total ₹
-                          {(dailyReportData.creditAmountCents / 100).toFixed(2)}
-                        </p>
+                    {/* Section A: Sales Overview KPI Grid */}
+                    <div className="daily-summary-kpi-grid">
+                      <div className="daily-summary-kpi-card is-emerald" id="metric-selling-value">
+                        <div className="daily-summary-kpi-top">
+                          <span className="kpi-title">GROSS SALES</span>
+                          <div className="kpi-icon-pill icon-emerald">💰</div>
+                        </div>
+                        <div className="daily-summary-kpi-val is-emerald">
+                          {formatMoney(dailyReportData.totalSellingCents)}
+                        </div>
+                        <div className="daily-summary-kpi-meta">
+                          {completedSalesCount} sale{completedSalesCount === 1 ? "" : "s"} • Avg bill{" "}
+                          {formatMoney(dailyReportData.averageTransactionValueCents)}
+                        </div>
                       </div>
-                      <button
-                        id="toggle-credit-details-btn"
-                        type="button"
-                        className="btn btn-secondary"
-                        style={{ fontSize: "0.8rem", padding: "0.3rem 0.75rem" }}
-                        onClick={() => setShowCreditDetailsView(!showCreditDetailsView)}
-                      >
-                        {showCreditDetailsView ? "Hide Details" : "View Details"}
-                      </button>
+
+                      <div className="daily-summary-kpi-card is-blue" id="metric-net-sales">
+                        <div className="daily-summary-kpi-top">
+                          <span className="kpi-title">NET SALES</span>
+                          <div className="kpi-icon-pill icon-blue">🧾</div>
+                        </div>
+                        <div className="daily-summary-kpi-val">
+                          {formatMoney(netSalesCents)}
+                        </div>
+                        <div className="daily-summary-kpi-meta">
+                          Returns: {formatMoney(customerReturnsCents)} ({customerReturnsCount})
+                        </div>
+                      </div>
+
+                      <div className="daily-summary-kpi-card is-slate" id="metric-items-sold">
+                        <div className="daily-summary-kpi-top">
+                          <span className="kpi-title">TOTAL QUANTITY SOLD</span>
+                          <div className="kpi-icon-pill icon-emerald">📦</div>
+                        </div>
+                        <div className="daily-summary-kpi-val">
+                          {((dailyReportData.totalItemsSoldMillie ?? 0) / 1000).toLocaleString("en-IN", {
+                            maximumFractionDigits: 3,
+                          })}
+                        </div>
+                        <div className="daily-summary-kpi-meta">
+                          Across {completedSalesCount} bill{completedSalesCount === 1 ? "" : "s"}
+                        </div>
+                      </div>
+
+                      <div className="daily-summary-kpi-card is-blue" id="metric-gross-margin">
+                        <div className="daily-summary-kpi-top">
+                          <span className="kpi-title">GROSS MARGIN %</span>
+                          <div className="kpi-icon-pill icon-blue">📈</div>
+                        </div>
+                        <div className="daily-summary-kpi-val is-blue">
+                          {dailyReportData.hasReliableCost && dailyReportData.grossMarginPercentage != null
+                            ? `${dailyReportData.grossMarginPercentage.toFixed(2)}%`
+                            : "Unavailable"}
+                        </div>
+                        <div className="daily-summary-kpi-meta">
+                          {dailyReportData.hasReliableCost
+                            ? `Cost: ${formatMoney(dailyReportData.totalCostCents)} • Markup ${dailyReportData.markupPercentage.toFixed(1)}%`
+                            : completedSalesCount === 0
+                              ? "No sales for cost/margin"
+                              : "Historical item cost unavailable"}
+                        </div>
+                      </div>
                     </div>
 
-                    {showCreditDetailsView && (
-                      <div
-                        style={{
-                          marginTop: "0.75rem",
-                          borderTop: "1px solid var(--border-subtle)",
-                          paddingTop: "0.75rem",
-                        }}
-                      >
-                        {dailyReportData.creditTransactions.length === 0 ? (
-                          <div
-                            style={{
-                              textAlign: "center",
-                              padding: "1.5rem",
-                              color: "var(--text-secondary)",
-                              fontSize: "0.85rem",
-                            }}
-                          >
-                            No credit transactions recorded on {dailyReportData.reportDate}.
+                    {/* Section B & C: Payment Overview + Returns & Net Sales */}
+                    <div className="daily-summary-two-col">
+                      {/* Payment Overview */}
+                      <div className="daily-summary-card" id="daily-payment-overview">
+                        <div className="daily-summary-card-header">
+                          <h4 className="daily-summary-card-title">Payment Overview</h4>
+                          <span style={{ fontSize: "0.78rem", fontWeight: 700, color: "var(--accent-emerald)", fontFamily: "var(--font-mono)" }}>
+                            Collected: {formatMoney(totalCollectedCents)}
+                          </span>
+                        </div>
+                        <div className="daily-summary-payment-grid">
+                          <div className="daily-summary-stat-tile">
+                            <div className="daily-summary-stat-label">Cash Received</div>
+                            <div className="daily-summary-stat-value">{formatMoney(cashReceivedCents)}</div>
                           </div>
-                        ) : (
-                          <div className="table-responsive">
-                            <table className="data-table" id="daily-credit-details-table">
-                              <thead>
-                                <tr>
-                                  <th style={{ width: "130px" }}>Sale #</th>
-                                  <th>Customer</th>
-                                  <th style={{ width: "170px" }}>Time</th>
-                                  <th style={{ textAlign: "right", width: "140px" }}>Credit Amount</th>
-                                  <th style={{ textAlign: "right", width: "140px" }}>Total Amount</th>
-                                </tr>
-                              </thead>
-                              <tbody>
-                                {dailyReportData.creditTransactions.map((tx) => (
-                                  <tr key={tx.saleId}>
-                                    <td style={{ fontFamily: "var(--font-mono)", fontWeight: 600 }}>
-                                      {tx.saleNumber}
-                                    </td>
-                                    <td style={{ fontWeight: 600, color: "var(--text-primary)" }}>
-                                      {tx.customerName}
-                                    </td>
-                                    <td style={{ fontSize: "0.78rem", color: "var(--text-secondary)" }}>
-                                      {tx.timestamp}
-                                    </td>
-                                    <td
-                                      style={{
-                                        textAlign: "right",
-                                        fontFamily: "var(--font-mono)",
-                                        fontWeight: 700,
-                                        color: "var(--accent-amber)",
-                                      }}
-                                    >
-                                      ₹{(tx.creditAmountCents / 100).toFixed(2)}
-                                    </td>
-                                    <td
-                                      style={{
-                                        textAlign: "right",
-                                        fontFamily: "var(--font-mono)",
-                                        fontWeight: 600,
-                                      }}
-                                    >
-                                      ₹{(tx.totalAmountCents / 100).toFixed(2)}
-                                    </td>
-                                  </tr>
-                                ))}
-                              </tbody>
-                            </table>
+                          <div className="daily-summary-stat-tile">
+                            <div className="daily-summary-stat-label">UPI Received</div>
+                            <div className="daily-summary-stat-value">{formatMoney(upiReceivedCents)}</div>
+                          </div>
+                          <div className="daily-summary-stat-tile">
+                            <div className="daily-summary-stat-label">Bank / Card Received</div>
+                            <div className="daily-summary-stat-value">{formatMoney(bankCardReceivedCents)}</div>
+                          </div>
+                          <div className="daily-summary-stat-tile">
+                            <div className="daily-summary-stat-label">Credit Sales (Khata)</div>
+                            <div className="daily-summary-stat-value is-amber">
+                              {formatMoney(dailyReportData.creditAmountCents)}
+                            </div>
+                          </div>
+                        </div>
+                        {otherPaymentsCents > 0 && (
+                          <div className="daily-summary-note">
+                            Other / Recorded Sale Payments:{" "}
+                            <strong style={{ fontFamily: "var(--font-mono)" }}>{formatMoney(otherPaymentsCents)}</strong>
+                          </div>
+                        )}
+                        {creditSettlementsCollectedCents > 0 && (
+                          <div className="daily-summary-note">
+                            Khata Settlements Collected Today:{" "}
+                            <strong style={{ fontFamily: "var(--font-mono)" }}>
+                              {formatMoney(creditSettlementsCollectedCents)}
+                            </strong>{" "}
+                            (tracked separately from day&apos;s sales)
                           </div>
                         )}
                       </div>
-                    )}
-                  </div>
-                </>
-              )}
-            </div>
 
-            {/* Modal Footer */}
-            <div
-              className="modal-footer"
-              style={{
-                borderTop: "1px solid var(--border-color)",
-                display: "flex",
-                justifyContent: "space-between",
-                alignItems: "center",
-              }}
-            >
-              <div style={{ fontSize: "0.75rem", color: "var(--text-tertiary)" }}>
-                Report calculated on-demand from confirmed sales ledger.
+                      {/* Returns & Net Sales */}
+                      <div className="daily-summary-card" id="daily-returns-overview">
+                        <div className="daily-summary-card-header">
+                          <h4 className="daily-summary-card-title">Returns &amp; Net Sales</h4>
+                          <span style={{ fontSize: "0.72rem", color: "var(--text-muted)" }}>
+                            Customer returns only
+                          </span>
+                        </div>
+                        <div style={{ display: "flex", flexDirection: "column", gap: "0.5rem" }}>
+                          <div className="daily-summary-stat-row">
+                            <span style={{ color: "var(--text-secondary)" }}>
+                              Customer Returns ({customerReturnsCount})
+                            </span>
+                            <strong style={{ fontFamily: "var(--font-mono)" }}>{formatMoney(customerReturnsCents)}</strong>
+                          </div>
+                          <div className="daily-summary-stat-row">
+                            <span style={{ color: "var(--text-secondary)" }}>Refund Payouts Issued</span>
+                            <strong style={{ fontFamily: "var(--font-mono)" }}>{formatMoney(customerRefundsCents)}</strong>
+                          </div>
+                          <div className="daily-summary-stat-row is-net">
+                            <span style={{ fontWeight: 700, color: "var(--text-primary)" }}>Net Sales (Gross - Returns)</span>
+                            <strong style={{ fontFamily: "var(--font-mono)", color: "var(--accent-emerald)" }}>
+                              {formatMoney(netSalesCents)}
+                            </strong>
+                          </div>
+                        </div>
+                      </div>
+                    </div>
+
+                    {/* Accounting Invariant Validation Alert */}
+                    <div
+                      id="daily-report-invariant-badge"
+                      className={`daily-summary-invariant ${dailyReportData.paidAmountCents + dailyReportData.creditAmountCents ===
+                        dailyReportData.totalSellingCents
+                        ? "is-ok"
+                        : "is-warn"
+                        }`}
+                    >
+                      <div style={{ display: "flex", alignItems: "center", gap: "0.5rem" }}>
+                        <span>
+                          {dailyReportData.paidAmountCents + dailyReportData.creditAmountCents ===
+                            dailyReportData.totalSellingCents
+                            ? "✓"
+                            : "⚠️"}
+                        </span>
+                        <span style={{ fontWeight: 600 }}>
+                          {dailyReportData.paidAmountCents + dailyReportData.creditAmountCents ===
+                            dailyReportData.totalSellingCents
+                            ? "Sales & Payment Split Balanced"
+                            : "Accounting Invariant Discrepancy Detected"}
+                        </span>
+                      </div>
+                      <div style={{ fontFamily: "var(--font-mono)", fontSize: "0.78rem" }}>
+                        {formatMoney(dailyReportData.paidAmountCents)} + {formatMoney(dailyReportData.creditAmountCents)} =={" "}
+                        {formatMoney(dailyReportData.totalSellingCents)}
+                      </div>
+                    </div>
+
+                    {/* Section D: Top 5 Sold Products */}
+                    <div className="daily-summary-card">
+                      <div className="daily-summary-card-header">
+                        <div>
+                          <h4 className="daily-summary-card-title">
+                            Top 5 Selling Products (Ranked by Quantity)
+                          </h4>
+                          <p className="daily-summary-card-sub">
+                            Confirmed sales only • Margin = (Revenue - Cost) / Revenue
+                          </p>
+                        </div>
+                        <span
+                          className="tab-badge"
+                          style={{ background: "#EFF6FF", color: "#1D4ED8", border: "1px solid #BFDBFE" }}
+                        >
+                          {dailyReportData.topSoldProducts.length} product
+                          {dailyReportData.topSoldProducts.length === 1 ? "" : "s"}
+                        </span>
+                      </div>
+
+                      {dailyReportData.topSoldProducts.length === 0 ? (
+                        <div
+                          style={{
+                            textAlign: "center",
+                            padding: "1.25rem",
+                            color: "var(--text-secondary)",
+                            fontSize: "0.85rem",
+                          }}
+                        >
+                          No products were sold on {dailyReportData.reportDate}.
+                        </div>
+                      ) : (
+                        <div className="daily-summary-table-wrap">
+                          <table className="items-table daily-summary-table" id="daily-top-products-table">
+                            <thead>
+                              <tr>
+                                <th className="center" style={{ width: "56px" }}>Rank</th>
+                                <th>Product</th>
+                                <th className="num">Qty Sold</th>
+                                <th className="num">Selling Price</th>
+                                <th className="num">Selling Value</th>
+                                <th className="num">Margin %</th>
+                              </tr>
+                            </thead>
+                            <tbody>
+                              {dailyReportData.topSoldProducts.map((p, idx) => (
+                                <tr key={p.productId}>
+                                  <td
+                                    className="center"
+                                    style={{
+                                      fontWeight: 700,
+                                      color: idx === 0 ? "#D97706" : "var(--text-secondary)",
+                                    }}
+                                  >
+                                    #{idx + 1}
+                                  </td>
+                                  <td className="product-name">{p.productName}</td>
+                                  <td
+                                    className="num"
+                                    style={{
+                                      fontFamily: "var(--font-mono)",
+                                      fontWeight: 700,
+                                      color: "var(--accent-blue)",
+                                    }}
+                                  >
+                                    {formatStockWithUnit(p.quantitySoldMillie, p.unit)}
+                                  </td>
+                                  <td
+                                    className="num"
+                                    style={{
+                                      fontFamily: "var(--font-mono)",
+                                      color: "var(--text-secondary)",
+                                    }}
+                                  >
+                                    {p.unitSellingPriceCents != null
+                                      ? formatUnitPriceLabel(p.unitSellingPriceCents, p.unit)
+                                      : "—"}
+                                  </td>
+                                  <td
+                                    className="num"
+                                    style={{
+                                      fontFamily: "var(--font-mono)",
+                                      fontWeight: 600,
+                                    }}
+                                  >
+                                    {formatMoney(p.totalSellingCents)}
+                                  </td>
+                                  <td
+                                    className="num"
+                                    style={{
+                                      fontFamily: "var(--font-mono)",
+                                      fontWeight: 600,
+                                      color:
+                                        p.hasReliableCost && p.marginPercentage != null
+                                          ? "var(--accent-emerald)"
+                                          : "var(--text-muted)",
+                                    }}
+                                  >
+                                    {p.hasReliableCost && p.marginPercentage != null
+                                      ? `${p.marginPercentage.toFixed(1)}%`
+                                      : "Unavailable"}
+                                  </td>
+                                </tr>
+                              ))}
+                            </tbody>
+                          </table>
+                        </div>
+                      )}
+                    </div>
+
+                    {/* Credit Transactions Summary & Detail Inspection */}
+                    <div className="daily-summary-card">
+                      <div className="daily-summary-card-header">
+                        <div>
+                          <h4 className="daily-summary-card-title">
+                            Credit Transactions ({dailyReportData.creditTransactionCount})
+                          </h4>
+                          <p className="daily-summary-card-sub">
+                            Confirmed sales with credit balance • Total {formatMoney(dailyReportData.creditAmountCents)}
+                          </p>
+                        </div>
+                        <button
+                          id="toggle-credit-details-btn"
+                          type="button"
+                          className="btn btn-secondary daily-summary-btn"
+                          onClick={() => setShowCreditDetailsView(!showCreditDetailsView)}
+                        >
+                          {showCreditDetailsView ? "Hide Details" : "View Details"}
+                        </button>
+                      </div>
+
+                      {showCreditDetailsView && (
+                        <div style={{ paddingTop: "0.35rem", borderTop: "1px solid var(--border-subtle)" }}>
+                          {dailyReportData.creditTransactions.length === 0 ? (
+                            <div
+                              style={{
+                                textAlign: "center",
+                                padding: "1.1rem",
+                                color: "var(--text-secondary)",
+                                fontSize: "0.85rem",
+                              }}
+                            >
+                              No credit transactions recorded on {dailyReportData.reportDate}.
+                            </div>
+                          ) : (
+                            <div className="daily-summary-table-wrap">
+                              <table className="items-table daily-summary-table" id="daily-credit-details-table">
+                                <thead>
+                                  <tr>
+                                    <th>Sale #</th>
+                                    <th>Customer</th>
+                                    <th>Time</th>
+                                    <th className="num">Credit Amount</th>
+                                    <th className="num">Total Amount</th>
+                                  </tr>
+                                </thead>
+                                <tbody>
+                                  {dailyReportData.creditTransactions.map((tx) => (
+                                    <tr key={tx.saleId}>
+                                      <td style={{ fontFamily: "var(--font-mono)", fontWeight: 600, whiteSpace: "nowrap" }}>
+                                        {tx.saleNumber}
+                                      </td>
+                                      <td className="product-name">{tx.customerName}</td>
+                                      <td style={{ fontSize: "0.78rem", color: "var(--text-secondary)", whiteSpace: "nowrap" }}>
+                                        {formatHistoryDateTime(tx.timestamp)}
+                                      </td>
+                                      <td
+                                        className="num"
+                                        style={{
+                                          fontFamily: "var(--font-mono)",
+                                          fontWeight: 700,
+                                          color: "var(--accent-amber)",
+                                        }}
+                                      >
+                                        {formatMoney(tx.creditAmountCents)}
+                                      </td>
+                                      <td
+                                        className="num"
+                                        style={{
+                                          fontFamily: "var(--font-mono)",
+                                          fontWeight: 600,
+                                        }}
+                                      >
+                                        {formatMoney(tx.totalAmountCents)}
+                                      </td>
+                                    </tr>
+                                  ))}
+                                </tbody>
+                              </table>
+                            </div>
+                          )}
+                        </div>
+                      )}
+                    </div>
+                  </>
+                )}
               </div>
-              <button
-                type="button"
-                className="btn btn-secondary"
-                onClick={() => setShowDailyReportModal(false)}
-              >
-                Close
-              </button>
+
+              {/* Modal Footer */}
+              <div className="daily-summary-footer">
+                <div style={{ fontSize: "0.75rem", color: "var(--text-muted)" }}>
+                  Summary calculated on-demand from local SQLite transactions.
+                </div>
+                <button
+                  type="button"
+                  className="btn btn-secondary daily-summary-btn"
+                  onClick={() => setShowDailyReportModal(false)}
+                >
+                  Close
+                </button>
+              </div>
             </div>
           </div>
-        </div>
-      )}
+        );
+      })()}
+      {/* ======================================================================================== */}
+      {/* 10. MODALS: WHATSAPP ORDERING HUB */}
+      {/* ======================================================================================== */}
+      <WhatsAppOrderingModal
+        isOpen={isWhatsAppModalOpen}
+        onClose={() => setIsWhatsAppModalOpen(false)}
+        products={ordersFormData?.products || []}
+        customers={ordersFormData?.customers || []}
+        onOrderCreated={(orderId) => {
+          setSelectedOrderId(orderId);
+          void loadCustomerOrders();
+          void loadOrderDetail(orderId);
+          void loadNotifications();
+        }}
+        showNotification={showNotification}
+        isAdmin={currentUser?.role === "ADMIN"}
+      />
+
+      {/* ======================================================================================== */}
+      {/* 11. MODALS: ORDER NOTIFICATION CENTER (TASK 4) */}
+      {/* ======================================================================================== */}
+      <NotificationCenterModal
+        isOpen={isNotificationCenterOpen}
+        onClose={() => setIsNotificationCenterOpen(false)}
+        notifications={orderNotifications}
+        unreadCount={unreadNotificationsCount}
+        onRefresh={loadNotifications}
+        onNavigateToOrder={(orderId) => {
+          setActiveTab("orders");
+          setSelectedOrderId(orderId);
+          void loadCustomerOrders();
+          void loadOrderDetail(orderId);
+        }}
+        showNotification={showNotification}
+      />
     </div>
   );
 }
