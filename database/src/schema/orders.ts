@@ -10,12 +10,16 @@ export const customerOrders = sqliteTable("customer_orders", {
   status: text("status").notNull().default("DRAFT"), // 'DRAFT' | 'CONVERTED' | 'CANCELLED'
   convertedSaleId: text("converted_sale_id"), // populated when converted to a confirmed sale
   notes: text("notes"),
+  source: text("source").notNull().default("WALK_IN"), // 'WALK_IN' | 'WHATSAPP'
+  whatsappMessageId: text("whatsapp_message_id"),
   userId: text("user_id").notNull().references(() => users.id, { onDelete: "restrict" }),
   createdAt: text("created_at").notNull(),
   updatedAt: text("updated_at").notNull(),
 }, (table) => [
   index("idx_customer_orders_status").on(table.status),
   index("idx_customer_orders_customer").on(table.customerId),
+  index("idx_customer_orders_source").on(table.source),
+  index("idx_customer_orders_whatsapp_msg").on(table.whatsappMessageId),
 ]);
 
 export const customerOrderItems = sqliteTable("customer_order_items", {

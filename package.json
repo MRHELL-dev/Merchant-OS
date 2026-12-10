@@ -7,14 +7,24 @@
     "shared",
     "database",
     "apps/desktop",
+    "apps/admin-portal",
     "tests"
   ],
   "scripts": {
     "dev": "npm run dev --workspace=@merchant-os/desktop",
+    "dev:desktop": "powershell -NoProfile -ExecutionPolicy Bypass -File scripts/dev-desktop.ps1",
+    "dev:desktop:check": "powershell -NoProfile -ExecutionPolicy Bypass -File scripts/dev-desktop.ps1 -CheckOnly",
     "build": "npm run build --workspaces --if-present",
     "typecheck": "npm run typecheck --workspaces --if-present",
     "test": "npm run test --workspaces --if-present",
+    "portal:dev": "npm run dev --workspace=@merchant-os/admin-portal",
+    "portal:build": "npm run build --workspace=@merchant-os/admin-portal",
+    "portal:typecheck": "npm run typecheck --workspace=@merchant-os/admin-portal",
+    "portal:test": "npm run test --workspace=@merchant-os/admin-portal",
     "test:rust": "cargo test --manifest-path apps/desktop/src-tauri/Cargo.toml",
+    "cloud:start": "cargo run --manifest-path apps/desktop/src-tauri/Cargo.toml --bin merchant-os-cloud",
+    "cloud:build": "cargo build --release --manifest-path apps/desktop/src-tauri/Cargo.toml --bin merchant-os-cloud",
+    "cloud:test": "cargo test --manifest-path apps/desktop/src-tauri/Cargo.toml --test cloud_infrastructure_test",
     "tauri": "npm run tauri --workspace=@merchant-os/desktop --"
   },
   "devDependencies": {
