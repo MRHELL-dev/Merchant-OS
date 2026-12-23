@@ -1,0 +1,35 @@
+# Merchant OS — Development Roadmap
+
+## Platform Priorities
+
+1. **Android APK** (Primary target)
+2. **Windows Desktop** (Maintained without regression)
+3. **iOS** (Planned after Android and Windows stabilization)
+
+---
+
+## Phase Status
+
+| Phase | Feature / Milestone | Status |
+|---|---|---|
+| 7.1 | Android Compatibility Assessment | **Complete** |
+| 7.2A | Android Development Environment Setup | **Complete** |
+| 7.2B–7.2E | Android Scaffold, Edge-to-Edge UI, Session Fixes, Responsive Catalog | **Complete** |
+| 7.5A | Product Management (Creation & Editing) | **Complete** |
+| 7.5B | Inventory Management & Stock Adjustments | **Complete** |
+| 7.5C | Sales & Checkout (POS) | **Complete** |
+| 7.5D | Purchase Management & Supplier Payments | **Complete** |
+| 7.5E | Customer Credits (Khata) | **Complete** |
+| 7.6 (+ Follow-up) | Returns Management & Original Sale/Purchase Linking | **Complete** |
+| 7.7 | Expenses Management (Android Audit & Verification) | **Pending** |
+| 7.8 | Reports & Analytics (Android Audit & Verification) | **Pending** |
+| 7.9 | Backup & Restore (Android Audit & Verification) | **Pending** |
+
+---
+
+## Upcoming Milestones (After Phase 7.9)
+
+- Physical Android device verification via ADB (all Phases 7.5–7.6 were verified on `Medium_Phone_API_37.0` emulator).
+- Hardware integrations: Android camera barcode scanning and receipt printing.
+- Android release signing configuration (Play Store / distribution keystore).
+- iOS target initialization and verification.
