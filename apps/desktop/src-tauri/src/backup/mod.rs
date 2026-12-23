@@ -152,11 +152,21 @@ pub struct RestoreReport {
     pub message: String,
 }
 
+/// Application-managed writable backup & scratch directories resolved from Tauri `AppHandle::path()`.
+#[derive(Debug, Clone)]
+pub struct AppBackupPaths {
+    pub backup_dir: PathBuf,
+    pub scratch_dir: PathBuf,
+}
+
 pub struct BackupService;
 
 impl BackupService {
-    /// Resolves the default backup directory.
-    pub fn get_default_backup_dir(db: &DatabaseManager) -> PathBuf {
+    /// Resolves the default backup directory from the active database directory or optional Tauri app data dir.
+    pub fn get_default_backup_dir_or(
+        db: &DatabaseManager,
+        fallback_app_data_dir: Option<&Path>,
+    ) -> PathBuf {
         if let Some(path) = db.db_path() {
             if let Some(parent) = path.parent() {
                 let dir = parent.join("backups");
@@ -164,9 +174,53 @@ impl BackupService {
                 return dir;
             }
         }
+        if let Some(app_dir) = fallback_app_data_dir {
+            let dir = app_dir.join("backups");
+            let _ = fs::create_dir_all(&dir);
+            return dir;
+        }
         let dir = std::env::temp_dir().join("merchant_os_backups");
         let _ = fs::create_dir_all(&dir);
         dir
+    }
+
+    /// Resolves the default backup directory.
+    pub fn get_default_backup_dir(db: &DatabaseManager) -> PathBuf {
+        Self::get_default_backup_dir_or(db, None)
+    }
+
+    /// Resolves an app-writable scratch directory for sandboxed SQLite validation and restore staging.
+    ///
+    /// Resolution order avoids `std::env::temp_dir()` on sandboxed platforms like Android:
+    /// 1. Explicit Tauri-managed cache/scratch directory (`preferred`), when supplied.
+    /// 2. Sibling `.backup_scratch` directory next to the file-backed SQLite database.
+    /// 3. Host `std::env::temp_dir()` fallback for in-memory/unit test environments only.
+    pub fn resolve_backup_scratch_dir(
+        preferred: Option<&Path>,
+        db: Option<&DatabaseManager>,
+    ) -> PathBuf {
+        if let Some(dir) = preferred {
+            let _ = fs::create_dir_all(dir);
+            return dir.to_path_buf();
+        }
+        if let Some(db_mgr) = db {
+            if let Some(parent) = db_mgr.db_path().and_then(|p| p.parent().map(Path::to_path_buf)) {
+                let dir = parent.join(".backup_scratch");
+                let _ = fs::create_dir_all(&dir);
+                return dir;
+            }
+        }
+        let dir = std::env::temp_dir();
+        let _ = fs::create_dir_all(&dir);
+        dir
+    }
+
+    fn cleanup_sqlite_scratch_file(path: &Path) {
+        let _ = fs::remove_file(path);
+        if let Some(file_name) = path.file_name().and_then(|n| n.to_str()) {
+            let _ = fs::remove_file(path.with_file_name(format!("{}-wal", file_name)));
+            let _ = fs::remove_file(path.with_file_name(format!("{}-shm", file_name)));
+        }
     }
 
     /// Retrieves current backup settings stored in `system_metadata`.
@@ -576,6 +630,7 @@ impl BackupService {
     /// Validates in-memory backup JSON/checksum/sandbox pragmas and returns the verified SQLite bytes when valid.
     fn validate_and_extract_backup_content(
         content: &str,
+        scratch_dir: &Path,
     ) -> (BackupValidationReport, Option<Vec<u8>>) {
         let mut errors = Vec::new();
 
@@ -669,9 +724,9 @@ impl BackupService {
             );
         }
 
-        // Write to isolated temporary database file for pragma checks
-        let temp_dir = std::env::temp_dir();
-        let temp_check_path = temp_dir.join(format!("val_sandbox_{}.db", next_audit_token()));
+        // Write to isolated temporary database file inside the app-managed scratch directory for pragma checks
+        let _ = fs::create_dir_all(scratch_dir);
+        let temp_check_path = scratch_dir.join(format!("val_sandbox_{}.db", next_audit_token()));
         if let Err(e) = fs::write(&temp_check_path, &raw_bytes) {
             errors.push(format!("Failed to write sandbox database: {}", e));
             return (
@@ -694,7 +749,7 @@ impl BackupService {
         let isolated_conn = match isolated_conn {
             Ok(c) => c,
             Err(e) => {
-                let _ = fs::remove_file(&temp_check_path);
+                Self::cleanup_sqlite_scratch_file(&temp_check_path);
                 errors.push(format!("SQLite failed to open candidate database: {}", e));
                 return (
                     BackupValidationReport {
@@ -751,7 +806,7 @@ impl BackupService {
         }
 
         drop(isolated_conn);
-        let _ = fs::remove_file(&temp_check_path);
+        Self::cleanup_sqlite_scratch_file(&temp_check_path);
 
         let is_valid = errors.is_empty();
         let status = if is_valid {
@@ -776,7 +831,10 @@ impl BackupService {
         (report, verified_bytes)
     }
 
-    pub fn validate_backup_file(path: &Path) -> Result<BackupValidationReport, BusinessError> {
+    pub fn validate_backup_file_in_scratch(
+        path: &Path,
+        scratch_dir: Option<&Path>,
+    ) -> Result<BackupValidationReport, BusinessError> {
         let Some(content) = Self::open_and_read_backup_once(path)? else {
             return Ok(BackupValidationReport {
                 is_valid: false,
@@ -791,8 +849,13 @@ impl BackupService {
             });
         };
 
-        let (report, _) = Self::validate_and_extract_backup_content(&content);
+        let scratch = Self::resolve_backup_scratch_dir(scratch_dir, None);
+        let (report, _) = Self::validate_and_extract_backup_content(&content, &scratch);
         Ok(report)
+    }
+
+    pub fn validate_backup_file(path: &Path) -> Result<BackupValidationReport, BusinessError> {
+        Self::validate_backup_file_in_scratch(path, None)
     }
 
     /// Restores a backup file into the active database with durable rollback protection.
@@ -801,7 +864,23 @@ impl BackupService {
         identity: &AuthenticatedIdentity,
         file_path: &Path,
     ) -> Result<RestoreReport, BusinessError> {
-        Self::restore_backup_file_with_post_validation_hook(db, identity, file_path, || {})
+        Self::restore_backup_file_in_scratch(db, identity, file_path, None)
+    }
+
+    /// Restores a backup file using an explicit app-managed scratch directory.
+    pub fn restore_backup_file_in_scratch(
+        db: &DatabaseManager,
+        identity: &AuthenticatedIdentity,
+        file_path: &Path,
+        scratch_dir: Option<&Path>,
+    ) -> Result<RestoreReport, BusinessError> {
+        Self::restore_backup_file_with_post_validation_hook_and_scratch(
+            db,
+            identity,
+            file_path,
+            scratch_dir,
+            || {},
+        )
     }
 
     /// Single-read restore pipeline with an optional hook after validation for TOCTOU regression testing.
@@ -810,6 +889,27 @@ impl BackupService {
         db: &DatabaseManager,
         identity: &AuthenticatedIdentity,
         file_path: &Path,
+        after_validation_hook: F,
+    ) -> Result<RestoreReport, BusinessError>
+    where
+        F: FnOnce(),
+    {
+        Self::restore_backup_file_with_post_validation_hook_and_scratch(
+            db,
+            identity,
+            file_path,
+            None,
+            after_validation_hook,
+        )
+    }
+
+    /// Single-read restore pipeline with explicit app-managed scratch directory and TOCTOU test hook.
+    #[doc(hidden)]
+    pub fn restore_backup_file_with_post_validation_hook_and_scratch<F>(
+        db: &DatabaseManager,
+        identity: &AuthenticatedIdentity,
+        file_path: &Path,
+        scratch_dir: Option<&Path>,
         after_validation_hook: F,
     ) -> Result<RestoreReport, BusinessError>
     where
@@ -853,8 +953,10 @@ impl BackupService {
             Ok(())
         });
 
-        // 2. Pre-validate candidate in sandbox and retain the exact validated snapshot bytes
-        let (validation, validated_raw_bytes) = Self::validate_and_extract_backup_content(&content);
+        // 2. Pre-validate candidate in sandbox inside the app-managed scratch directory
+        let scratch = Self::resolve_backup_scratch_dir(scratch_dir, Some(db));
+        let (validation, validated_raw_bytes) =
+            Self::validate_and_extract_backup_content(&content, &scratch);
         if !validation.is_valid {
             let err_msg = validation.errors.join("; ");
             let _ = db.with_connection(|conn| {
@@ -890,16 +992,16 @@ impl BackupService {
         // Test seam: any post-validation file replacement on disk cannot swap the restored bytes below.
         after_validation_hook();
 
-        // 3. Write the exact validated snapshot bytes to an isolated candidate file for database switch
-        let temp_dir = std::env::temp_dir();
-        let candidate_path = temp_dir.join(format!("candidate_restore_{}.db", token));
+        // 3. Write the exact validated snapshot bytes to an isolated candidate file in app-managed scratch storage
+        let _ = fs::create_dir_all(&scratch);
+        let candidate_path = scratch.join(format!("candidate_restore_{}.db", token));
         fs::write(&candidate_path, &raw_bytes).map_err(|e| {
             BusinessError::DatabaseError(format!("Failed to write candidate database: {}", e))
         })?;
 
         // 4. Perform atomic switch with durable rollback guarantee
         let restore_res = db.restore_from_snapshot_file(&candidate_path);
-        let _ = fs::remove_file(&candidate_path);
+        Self::cleanup_sqlite_scratch_file(&candidate_path);
 
         if let Err(e) = restore_res {
             let _ = db.with_connection(|conn| {

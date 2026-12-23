@@ -6,9 +6,9 @@ use desktop_lib::auth_session::service::AuthSessionService;
 use desktop_lib::backup::BackupService;
 use desktop_lib::commands::{
     create_manual_backup_inner, get_backup_status_inner, restore_backup_inner,
-    toggle_auto_backup_inner, trigger_auto_backup_inner, validate_backup_inner, AuthSession,
-    CreateManualBackupPayload, RestoreBackupPayload, ToggleAutoBackupPayload,
-    TriggerAutoBackupPayload, ValidateBackupPayload,
+    restore_backup_inner_with_paths, toggle_auto_backup_inner, trigger_auto_backup_inner,
+    validate_backup_inner, validate_backup_inner_with_paths, AuthSession, CreateManualBackupPayload,
+    RestoreBackupPayload, ToggleAutoBackupPayload, TriggerAutoBackupPayload, ValidateBackupPayload,
 };
 use desktop_lib::db::DatabaseManager;
 use desktop_lib::device_auth::error::DeviceAuthError;
@@ -1227,4 +1227,122 @@ fn stab_be_03_auth_error_sanitization_prevents_token_leakage() {
         )
         .unwrap_or(0);
     assert_eq!(audit_hits, 0, "Audit log must never record raw forged token");
+}
+
+#[test]
+fn phase_72b_backup_uses_managed_scratch_dir_and_cleans_up() {
+    let (db, temp_dir, _backup_dir) = setup_isolated_backup_env("managed_scratch");
+    let custom_scratch = temp_dir.join("app_cache_scratch");
+    fs::create_dir_all(&custom_scratch).expect("create custom scratch dir");
+
+    // 1. Verify scratch directory resolution prefers Tauri-managed app cache path,
+    //    and falls back to sibling `.backup_scratch` for file-backed DBs instead of OS temp_dir.
+    assert_eq!(
+        BackupService::resolve_backup_scratch_dir(Some(&custom_scratch), Some(&db)),
+        custom_scratch
+    );
+    let db_sibling_scratch = db
+        .db_path()
+        .expect("file-backed test db")
+        .parent()
+        .expect("parent dir")
+        .join(".backup_scratch");
+    assert_eq!(
+        BackupService::resolve_backup_scratch_dir(None, Some(&db)),
+        db_sibling_scratch
+    );
+
+    let admin_session = AuthSession::default();
+    admin_session.set_identity(Some(auth_admin(&db)));
+
+    db.with_connection(|conn| {
+        conn.execute(
+            "UPDATE businesses SET name = 'ManagedScratchBaseline' WHERE id = 'biz_w6'",
+            [],
+        )
+        .map_err(|e| desktop_lib::db::operations::BusinessError::DatabaseError(e.to_string()))?;
+        Ok(())
+    })
+    .expect("seed business name");
+
+    let created = create_manual_backup_inner(
+        &db,
+        &admin_session,
+        CreateManualBackupPayload {
+            note: Some("scratch-dir-test".to_string()),
+        },
+    )
+    .expect("create manual backup");
+
+    // Copy into a distinct managed backup_dir so `*_with_paths` operates strictly on explicit app paths
+    let managed_backup_dir = temp_dir.join("managed_app_backups");
+    fs::create_dir_all(&managed_backup_dir).expect("create managed backup dir");
+    let default_file = BackupService::get_default_backup_dir(&db).join(&created.file_name);
+    let managed_file = managed_backup_dir.join(&created.file_name);
+    fs::copy(&default_file, &managed_file).expect("copy backup to managed backup_dir");
+
+    // 2. Validate through managed paths and confirm scratch dir is completely cleaned up
+    let report = validate_backup_inner_with_paths(
+        &db,
+        &admin_session,
+        &managed_backup_dir,
+        &custom_scratch,
+        ValidateBackupPayload {
+            file_name: created.file_name.clone(),
+        },
+    )
+    .expect("validate_backup_inner_with_paths should succeed");
+    assert!(report.is_valid, "Validation report should be valid");
+    let remaining_after_val: Vec<_> = fs::read_dir(&custom_scratch)
+        .expect("read custom scratch dir")
+        .collect();
+    assert!(
+        remaining_after_val.is_empty(),
+        "Scratch directory must contain zero leftover files after validation"
+    );
+
+    // 3. Mutate DB, then restore through managed paths and confirm DB state + clean scratch dir
+    db.with_connection(|conn| {
+        conn.execute(
+            "UPDATE businesses SET name = 'MutatedBeforeManagedRestore' WHERE id = 'biz_w6'",
+            [],
+        )
+        .map_err(|e| desktop_lib::db::operations::BusinessError::DatabaseError(e.to_string()))?;
+        Ok(())
+    })
+    .expect("mutate business name");
+
+    let restore = restore_backup_inner_with_paths(
+        &db,
+        &admin_session,
+        &managed_backup_dir,
+        &custom_scratch,
+        RestoreBackupPayload {
+            file_name: created.file_name,
+        },
+    )
+    .expect("restore_backup_inner_with_paths should succeed");
+    assert!(restore.success);
+
+    let restored_name: String = db
+        .with_connection(|conn| {
+            conn.query_row(
+                "SELECT name FROM businesses WHERE id = 'biz_w6'",
+                [],
+                |r| r.get(0),
+            )
+            .map_err(|e| desktop_lib::db::operations::BusinessError::DatabaseError(e.to_string()))
+        })
+        .expect("query restored name");
+    assert_eq!(restored_name, "ManagedScratchBaseline");
+
+    let remaining_after_restore: Vec<_> = fs::read_dir(&custom_scratch)
+        .expect("read custom scratch dir after restore")
+        .collect();
+    assert!(
+        remaining_after_restore.is_empty(),
+        "Scratch directory must contain zero leftover files after restore"
+    );
+
+    let _ = fs::remove_dir_all(&temp_dir);
 }

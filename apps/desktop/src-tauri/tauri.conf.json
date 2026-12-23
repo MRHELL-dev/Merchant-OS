@@ -37,9 +37,6 @@
       "icons/icon.icns",
       "icons/icon.ico"
     ],
-    "resources": [
-      "WebView2Loader.dll"
-    ],
     "windows": {
       "nsis": {
         "installMode": "currentUser"

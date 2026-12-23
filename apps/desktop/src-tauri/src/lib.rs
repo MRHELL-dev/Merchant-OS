@@ -185,14 +185,31 @@ pub fn run() {
     tauri::Builder::default()
         .plugin(tauri_plugin_opener::init())
         .setup(|app| {
+            let app_data_dir = app.path().app_data_dir().ok();
+            let app_cache_dir = app.path().app_cache_dir().ok();
+
             // Determine local persistent app database path
-            let db_path = resolve_db_path(app.path().app_data_dir().ok());
+            let db_path = resolve_db_path(app_data_dir.clone());
 
             let db_manager = match open_app_database(&db_path) {
                 Ok(manager) => manager,
                 Err(err_msg) => {
                     panic!("{}", err_msg);
                 }
+            };
+
+            let backup_dir = backup::BackupService::get_default_backup_dir_or(
+                &db_manager,
+                app_data_dir.as_deref(),
+            );
+            let scratch_dir = app_cache_dir
+                .or_else(|| app_data_dir.clone())
+                .unwrap_or_else(|| PathBuf::from("."))
+                .join("backup_scratch");
+            let _ = std::fs::create_dir_all(&scratch_dir);
+            let backup_paths = backup::AppBackupPaths {
+                backup_dir,
+                scratch_dir,
             };
 
             let auth_session = AuthSession::default();
@@ -206,7 +223,7 @@ pub fn run() {
             let return_cache = PreparedReturnCache::default();
             let stock_correction_cache = PreparedStockCorrectionCache::default();
 
-            let keystore_dir = app.path().app_data_dir().unwrap_or_else(|_| PathBuf::from(".")).join("keystore");
+            let keystore_dir = app_data_dir.unwrap_or_else(|| PathBuf::from(".")).join("keystore");
             let device_keystore = std::sync::Arc::new(keystore::DeviceKeystore::default_for_platform(keystore_dir));
             let auth_session_service = build_managed_auth_session_service(device_keystore.clone());
 
@@ -219,6 +236,7 @@ pub fn run() {
             }
 
             app.manage(db_manager);
+            app.manage(backup_paths);
             app.manage(device_keystore);
             app.manage(auth_session_service);
             app.manage(auth_session);

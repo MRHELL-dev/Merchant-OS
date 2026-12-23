@@ -9,10 +9,16 @@ use desktop_lib::device_auth::models::{
 use desktop_lib::device_auth::service::DeviceAuthService;
 use desktop_lib::identity::models::{BusinessUserRole, DeviceType};
 use desktop_lib::identity::service::IdentityService;
+use desktop_lib::commands::{
+    create_initial_admin_inner, save_business_profile_inner, AuthSession, CreateInitialAdminInput,
+    SaveBusinessProfileInput,
+};
+use desktop_lib::db::DatabaseManager;
 use desktop_lib::subscription::commands::{
-    subscription_activate_inner, subscription_create_inner, subscription_evaluate_access_inner,
-    subscription_get_overview_inner, subscription_list_plans_inner, subscription_start_trial_inner,
-    ActivateSubscriptionInput, CreateSubscriptionInput, EvaluateAccessInput, StartTrialInput,
+    subscription_activate_desktop_inner, subscription_activate_inner, subscription_create_inner,
+    subscription_evaluate_access_inner, subscription_get_overview_inner,
+    subscription_list_plans_inner, subscription_start_trial_inner, ActivateSubscriptionInput,
+    CancelSubscriptionInput, CreateSubscriptionInput, EvaluateAccessInput, StartTrialInput,
 };
 use desktop_lib::subscription::error::SubscriptionError;
 use desktop_lib::subscription::models::now_timestamp;
@@ -1320,4 +1326,90 @@ fn test_53_comprehensive_regression_verification() {
     let overview = subscription_get_overview_inner(&conn, &acct_id).expect("Overview");
     assert!(overview.can_access);
     assert_eq!(overview.effective_subscription_status, "ACTIVE");
+}
+
+#[test]
+fn test_54_subscription_inputs_accept_camel_case_and_first_run_desktop_context() {
+    // 1. Frontend camelCase payloads must deserialize cleanly (regression for `missing field 'session_token'`)
+    let act: ActivateSubscriptionInput = serde_json::from_str(
+        r#"{"sessionToken":"","planCodeOrId":"FREE"}"#,
+    )
+    .expect("Deserialize camelCase ActivateSubscriptionInput");
+    assert_eq!(act.session_token, "");
+    assert_eq!(act.plan_code_or_id, "FREE");
+
+    let trial: StartTrialInput = serde_json::from_str(
+        r#"{"sessionToken":"","durationDays":14}"#,
+    )
+    .expect("Deserialize camelCase StartTrialInput");
+    assert_eq!(trial.duration_days, Some(14));
+
+    let cancel: CancelSubscriptionInput = serde_json::from_str(
+        r#"{"sessionToken":"tok_1","merchantAccountId":"acct_1","reason":"done"}"#,
+    )
+    .expect("Deserialize camelCase CancelSubscriptionInput");
+    assert_eq!(cancel.merchant_account_id.as_deref(), Some("acct_1"));
+
+    let eval_in: EvaluateAccessInput = serde_json::from_str(
+        r#"{"sessionToken":"tok_1","deviceId":"dev_1"}"#,
+    )
+    .expect("Deserialize camelCase EvaluateAccessInput");
+    assert_eq!(eval_in.device_id.as_deref(), Some("dev_1"));
+
+    // Snake_case callers remain backward-compatible via serde aliases
+    let act_snake: ActivateSubscriptionInput = serde_json::from_str(
+        r#"{"session_token":"tok_s","plan_code_or_id":"PRO","duration_days":30}"#,
+    )
+    .expect("Deserialize snake_case ActivateSubscriptionInput");
+    assert_eq!(act_snake.session_token, "tok_s");
+    assert_eq!(act_snake.plan_code_or_id, "PRO");
+    assert_eq!(act_snake.duration_days, Some(30));
+
+    // 2. End-to-end first-run onboarding flow -> trusted AuthSession -> Free Tier activation
+    let db = DatabaseManager::open_in_memory().expect("Open in-memory DB");
+    db.with_connection(|conn| {
+        SubscriptionService::new()
+            .ensure_schema(conn)
+            .map_err(|e| desktop_lib::db::operations::BusinessError::DatabaseError(e.to_string()))
+    })
+    .expect("Run identity/device/subscription schema setup");
+    let unauth_session = AuthSession::default();
+    let admin_session = AuthSession::default();
+
+    create_initial_admin_inner(
+        &db,
+        &admin_session,
+        CreateInitialAdminInput {
+            username: "admin".to_string(),
+            password: "StrongPassword123".to_string(),
+            confirm_password: "StrongPassword123".to_string(),
+        },
+    )
+    .expect("Create initial admin");
+
+    save_business_profile_inner(
+        &db,
+        &admin_session,
+        SaveBusinessProfileInput {
+            name: "Test Store".to_string(),
+            phone: "+919876543210".to_string(),
+            address: "Market Street".to_string(),
+        },
+    )
+    .expect("Save business profile");
+
+    db.with_connection(|conn| {
+        // Unauthenticated desktop session must still be rejected cleanly
+        let unauth_err = subscription_activate_desktop_inner(conn, &unauth_session, act.clone())
+            .expect_err("Unauthenticated AuthSession must be rejected");
+        assert!(matches!(unauth_err, SubscriptionError::SubscriptionUnauthorized(_)));
+
+        // Authenticated first-run admin session activates FREE tier successfully
+        let dto = subscription_activate_desktop_inner(conn, &admin_session, act)
+            .expect("First-run admin activates FREE tier");
+        assert_eq!(dto.plan_code.as_deref(), Some("FREE"));
+        assert_eq!(dto.status, "ACTIVE");
+        Ok::<(), desktop_lib::db::operations::BusinessError>(())
+    })
+    .expect("DB verification");
 }

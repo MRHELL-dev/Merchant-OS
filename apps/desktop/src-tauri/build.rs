@@ -167,6 +167,12 @@ fn main() {
                 println!("cargo:rustc-link-arg={}", manifest_o.display());
             }
 
+            // Prevent GNU ld from auto-exporting static dependency symbols into desktop_lib.dll
+            // when `cdylib` is enabled for Android, avoiding PE/COFF's 65,535 export ordinal limit.
+            if std::env::var("CARGO_CFG_TARGET_ENV").as_deref() == Ok("gnu") {
+                println!("cargo:rustc-cdylib-link-arg=-Wl,--exclude-libs,ALL");
+            }
+
             // Stage WebView2Loader.dll BEFORE tauri_build validates bundle.resources
             if let Some(loader_source) = find_webview2_loader(&manifest_dir) {
                 let manifest_loader = manifest_dir.join("WebView2Loader.dll");

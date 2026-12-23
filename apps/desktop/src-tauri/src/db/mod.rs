@@ -178,11 +178,16 @@ impl DatabaseManager {
         // 1. Checkpoint current WAL
         let _ = conn.execute("PRAGMA wal_checkpoint(PASSIVE)", []);
 
-        // 2. Determine durable rollback file path
-        let temp_dir = std::env::temp_dir();
+        // 2. Determine durable rollback file path (only fall back to temp_dir for in-memory DBs)
         let rollback_path = match &self.db_path {
             Some(live_path) => live_path.with_extension("rollback_durable.db"),
-            None => temp_dir.join(format!("merchant_os_rollback_{}.db", std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_millis())),
+            None => std::env::temp_dir().join(format!(
+                "merchant_os_rollback_{}.db",
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap()
+                    .as_millis()
+            )),
         };
 
         if rollback_path.exists() {

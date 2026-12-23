@@ -17,46 +17,68 @@ use super::service::SubscriptionService;
 // ================================================================================================
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct CreateSubscriptionPlanInput {
     pub code: String,
     pub name: String,
     pub description: Option<String>,
+    #[serde(alias = "is_active")]
     pub is_active: Option<bool>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct CreateSubscriptionInput {
+    #[serde(alias = "session_token")]
     pub session_token: String,
+    #[serde(alias = "merchant_account_id")]
     pub merchant_account_id: Option<String>,
+    #[serde(alias = "plan_code_or_id")]
     pub plan_code_or_id: String,
+    #[serde(alias = "duration_days")]
     pub duration_days: Option<u32>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct ActivateSubscriptionInput {
+    #[serde(alias = "session_token")]
     pub session_token: String,
+    #[serde(alias = "merchant_account_id")]
     pub merchant_account_id: Option<String>,
+    #[serde(alias = "plan_code_or_id")]
     pub plan_code_or_id: String,
+    #[serde(alias = "duration_days")]
     pub duration_days: Option<u32>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct StartTrialInput {
+    #[serde(alias = "session_token")]
     pub session_token: String,
+    #[serde(alias = "merchant_account_id")]
     pub merchant_account_id: Option<String>,
+    #[serde(alias = "duration_days")]
     pub duration_days: Option<u32>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct CancelSubscriptionInput {
+    #[serde(alias = "session_token")]
     pub session_token: String,
+    #[serde(alias = "merchant_account_id")]
     pub merchant_account_id: Option<String>,
     pub reason: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct EvaluateAccessInput {
+    #[serde(alias = "session_token")]
     pub session_token: String,
+    #[serde(alias = "device_id")]
     pub device_id: Option<String>,
 }
 
