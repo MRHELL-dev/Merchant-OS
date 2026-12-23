@@ -158,9 +158,42 @@ export interface ReturnDetail {
   createdAt: string;
 }
 
+export interface ReturnReferenceItemDto {
+  productId: string;
+  productName: string;
+  productType: ProductType;
+  unit: string;
+  originalQuantity: number;
+  alreadyReturnedQuantity: number;
+  remainingReturnableQuantity: number;
+  unitPriceCents: number;
+}
+
+export interface ReturnReferenceSaleDto {
+  id: string;
+  saleNumber: string;
+  customerId: string | null;
+  customerName: string | null;
+  saleDate: string;
+  totalAmountCents: number;
+  items: ReturnReferenceItemDto[];
+}
+
+export interface ReturnReferencePurchaseDto {
+  id: string;
+  purchaseNumber: string;
+  supplierId: string;
+  supplierName: string;
+  purchaseDate: string;
+  totalAmountCents: number;
+  items: ReturnReferenceItemDto[];
+}
+
 export interface ReturnsFormData {
   customers: CustomerSummary[];
   suppliers: SupplierSummary[];
   products: ProductForSale[];
+  sales?: ReturnReferenceSaleDto[];
+  purchases?: ReturnReferencePurchaseDto[];
 }
 

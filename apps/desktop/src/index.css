@@ -69,8 +69,9 @@ body {
 /* --- Notification Toast --- */
 .notification-toast {
   position: fixed;
-  top: 1.25rem;
-  right: 1.5rem;
+  top: calc(1rem + env(safe-area-inset-top, 0px));
+  right: calc(1rem + env(safe-area-inset-right, 0px));
+  max-width: calc(100vw - 2rem);
   z-index: 9999;
   padding: 0.75rem 1.25rem;
   border-radius: 0.5rem;
@@ -2906,10 +2907,13 @@ body {
 
 .onboarding-center {
   display: flex;
-  align-items: center;
+  align-items: flex-start;
   justify-content: center;
-  height: 100vh;
-  width: 100vw;
+  height: 100%;
+  width: 100%;
+  padding: max(1rem, env(safe-area-inset-top, 0px)) max(1rem, env(safe-area-inset-right, 0px)) max(1rem, env(safe-area-inset-bottom, 0px)) max(1rem, env(safe-area-inset-left, 0px));
+  overflow-y: auto;
+  overflow-x: hidden;
   background: var(--bg-primary);
 }
 
@@ -2918,11 +2922,18 @@ body {
   z-index: 10;
   width: 100%;
   max-width: 440px;
+  margin: auto;
   background: #FFFFFF;
   border: 1px solid var(--border-medium);
   border-radius: 12px;
   padding: 36px 32px;
   box-shadow: 0 4px 6px -1px rgba(0, 0, 0, 0.05), 0 2px 4px -2px rgba(0, 0, 0, 0.05);
+}
+
+@media (max-width: 640px) {
+  .onboarding-card {
+    padding: 24px 20px;
+  }
 }
 
 .onboarding-header {
@@ -3856,15 +3867,17 @@ body {
 
 .catalog-toolbar-card {
   display: flex;
+  flex-direction: row;
   align-items: center;
   gap: 1rem;
   padding: 0.75rem 1rem;
   flex-wrap: wrap;
+  flex-shrink: 0;
 }
 
 .catalog-search-wrap {
-  flex: 1;
-  min-width: 250px;
+  flex: 1 1 250px;
+  min-width: 0;
   position: relative;
   display: flex;
   align-items: center;
@@ -5926,14 +5939,21 @@ body {
 
   .stock-corrections-layout-grid {
     grid-template-columns: minmax(0, 1fr);
+    flex: 0 0 auto;
     height: auto;
+    min-height: auto;
+    overflow-y: visible;
   }
 
   .stock-corrections-layout-grid>.panel-card {
+    height: auto;
+    min-height: auto;
     overflow-y: visible;
   }
 
   .stock-audit-panel {
+    height: auto;
+    min-height: auto;
     overflow: visible !important;
   }
 
@@ -6441,13 +6461,44 @@ body {
     grid-template-columns: minmax(0, 1fr);
   }
 
+  .catalog-workspace {
+    padding: 1rem 0.75rem;
+  }
+
   .catalog-toolbar-card {
     flex-direction: column;
+    flex-wrap: nowrap;
+    flex-shrink: 0;
     align-items: stretch;
+    gap: 0.75rem;
   }
 
   .catalog-search-wrap {
-    min-width: 100%;
+    flex: none;
+    width: 100%;
+    min-width: 0;
+  }
+
+  .catalog-filter-group {
+    width: 100%;
+    min-width: 0;
+    justify-content: space-between;
+    gap: 0.6rem;
+  }
+
+  .catalog-filter-label {
+    flex-shrink: 0;
+    min-width: 48px;
+  }
+
+  .catalog-select {
+    flex: 1;
+    min-width: 0;
+    max-width: 100%;
+  }
+
+  .catalog-clear-btn {
+    width: 100%;
   }
 
   /* Full-width touch-friendly modals */
@@ -6478,6 +6529,60 @@ body {
 
   .draft-table-wrapper {
     margin: 0.75rem 1rem;
+  }
+
+  .draft-products-table,
+  .draft-products-table tbody,
+  .draft-products-table tr,
+  .draft-products-table td {
+    display: block;
+    width: 100%;
+  }
+
+  .draft-products-table thead {
+    display: none;
+  }
+
+  .draft-products-table tbody tr {
+    padding: 0.75rem;
+    border-bottom: 2px solid var(--border-medium);
+    background: #FFFFFF;
+  }
+
+  .draft-products-table tbody tr:last-child {
+    border-bottom: none;
+  }
+
+  .draft-products-table td {
+    padding: 0.35rem 0;
+    border-bottom: none;
+  }
+
+  .draft-products-table td.draft-row-index-cell {
+    display: none;
+  }
+
+  .draft-products-table td[data-label]::before {
+    content: attr(data-label);
+    display: block;
+    font-size: 0.68rem;
+    font-weight: 700;
+    text-transform: uppercase;
+    letter-spacing: 0.04em;
+    color: var(--text-muted);
+    margin-bottom: 0.25rem;
+  }
+
+  .draft-input,
+  .draft-select {
+    width: 100%;
+    min-height: 40px;
+    font-size: 16px;
+  }
+
+  .draft-products-table td.draft-row-remove-cell {
+    text-align: right !important;
+    padding-top: 0.25rem;
   }
 
   .stock-correction-modal-dialog .modal-header {

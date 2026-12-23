@@ -1488,10 +1488,49 @@ pub struct ReturnDetail {
 
 #[derive(Serialize, Deserialize, Clone, Debug)]
 #[serde(rename_all = "camelCase")]
+pub struct ReturnReferenceItemDto {
+    pub product_id: String,
+    pub product_name: String,
+    pub product_type: String,
+    pub unit: String,
+    pub original_quantity: i64,
+    pub already_returned_quantity: i64,
+    pub remaining_returnable_quantity: i64,
+    pub unit_price_cents: i64,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug)]
+#[serde(rename_all = "camelCase")]
+pub struct ReturnReferenceSaleDto {
+    pub id: String,
+    pub sale_number: String,
+    pub customer_id: Option<String>,
+    pub customer_name: Option<String>,
+    pub sale_date: String,
+    pub total_amount_cents: i64,
+    pub items: Vec<ReturnReferenceItemDto>,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug)]
+#[serde(rename_all = "camelCase")]
+pub struct ReturnReferencePurchaseDto {
+    pub id: String,
+    pub purchase_number: String,
+    pub supplier_id: String,
+    pub supplier_name: String,
+    pub purchase_date: String,
+    pub total_amount_cents: i64,
+    pub items: Vec<ReturnReferenceItemDto>,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug)]
+#[serde(rename_all = "camelCase")]
 pub struct ReturnsFormData {
     pub customers: Vec<CustomerSummary>,
     pub suppliers: Vec<SupplierSummary>,
     pub products: Vec<ProductForSale>,
+    pub sales: Vec<ReturnReferenceSaleDto>,
+    pub purchases: Vec<ReturnReferencePurchaseDto>,
 }
 
 
@@ -5635,10 +5674,152 @@ pub fn get_returns_form_data_inner(
             .query_map([], map_product_for_sale_row)?
             .collect::<rusqlite::Result<Vec<_>>>()?;
 
+        // Load recent sales with remaining returnable quantities
+        let mut sales_stmt = conn.prepare(
+            "SELECT s.id, s.sale_number, s.customer_id, c.name, s.sale_date, s.total_amount_cents
+             FROM sales s
+             LEFT JOIN customers c ON s.customer_id = c.id
+             ORDER BY s.created_at DESC, s.id DESC
+             LIMIT 100",
+        )?;
+        let raw_sales = sales_stmt
+            .query_map([], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, Option<String>>(2)?,
+                    r.get::<_, Option<String>>(3)?,
+                    r.get::<_, String>(4)?,
+                    r.get::<_, i64>(5)?,
+                ))
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+
+        let mut sale_items_stmt = conn.prepare(
+            "SELECT si.product_id, p.name, p.product_type, p.unit,
+                    SUM(si.quantity) as orig_qty,
+                    MAX(si.unit_price_cents) as unit_price_cents,
+                    COALESCE((
+                        SELECT SUM(ri.quantity)
+                        FROM return_items ri
+                        JOIN returns r ON r.id = ri.return_id
+                        WHERE r.return_type = 'CUSTOMER_RETURN'
+                          AND r.reference_id = si.sale_id
+                          AND ri.product_id = si.product_id
+                    ), 0) as returned_qty
+             FROM sale_items si
+             JOIN products p ON p.id = si.product_id
+             WHERE si.sale_id = ?1
+             GROUP BY si.product_id, p.name, p.product_type, p.unit
+             ORDER BY MIN(si.id) ASC",
+        )?;
+
+        let mut sales = Vec::with_capacity(raw_sales.len());
+        for (id, sale_number, customer_id, customer_name, sale_date, total_amount_cents) in raw_sales {
+            let items = sale_items_stmt
+                .query_map(params![&id], |r| {
+                    let orig_qty: i64 = r.get(4)?;
+                    let returned_qty: i64 = r.get(6)?;
+                    Ok(ReturnReferenceItemDto {
+                        product_id: r.get(0)?,
+                        product_name: r.get(1)?,
+                        product_type: r.get(2)?,
+                        unit: r.get(3)?,
+                        original_quantity: orig_qty,
+                        already_returned_quantity: returned_qty,
+                        remaining_returnable_quantity: std::cmp::max(0, orig_qty - returned_qty),
+                        unit_price_cents: r.get(5)?,
+                    })
+                })?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+
+            sales.push(ReturnReferenceSaleDto {
+                id,
+                sale_number,
+                customer_id,
+                customer_name,
+                sale_date: format_timestamp_to_iso(&sale_date),
+                total_amount_cents,
+                items,
+            });
+        }
+
+        // Load recent purchases with remaining returnable quantities
+        let mut pur_stmt = conn.prepare(
+            "SELECT p.id, p.purchase_number, p.supplier_id, s.name, p.purchase_date, p.total_amount_cents
+             FROM purchases p
+             JOIN suppliers s ON p.supplier_id = s.id
+             ORDER BY p.created_at DESC, p.id DESC
+             LIMIT 100",
+        )?;
+        let raw_purchases = pur_stmt
+            .query_map([], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                    r.get::<_, String>(3)?,
+                    r.get::<_, String>(4)?,
+                    r.get::<_, i64>(5)?,
+                ))
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+
+        let mut pur_items_stmt = conn.prepare(
+            "SELECT pi.product_id, pr.name, pr.product_type, pr.unit,
+                    SUM(pi.quantity) as orig_qty,
+                    MAX(pi.unit_cost_cents) as unit_cost_cents,
+                    COALESCE((
+                        SELECT SUM(ri.quantity)
+                        FROM return_items ri
+                        JOIN returns r ON r.id = ri.return_id
+                        WHERE r.return_type = 'SUPPLIER_RETURN'
+                          AND r.reference_id = pi.purchase_id
+                          AND ri.product_id = pi.product_id
+                    ), 0) as returned_qty
+             FROM purchase_items pi
+             JOIN products pr ON pr.id = pi.product_id
+             WHERE pi.purchase_id = ?1
+             GROUP BY pi.product_id, pr.name, pr.product_type, pr.unit
+             ORDER BY MIN(pi.id) ASC",
+        )?;
+
+        let mut purchases = Vec::with_capacity(raw_purchases.len());
+        for (id, purchase_number, supplier_id, supplier_name, purchase_date, total_amount_cents) in raw_purchases {
+            let items = pur_items_stmt
+                .query_map(params![&id], |r| {
+                    let orig_qty: i64 = r.get(4)?;
+                    let returned_qty: i64 = r.get(6)?;
+                    Ok(ReturnReferenceItemDto {
+                        product_id: r.get(0)?,
+                        product_name: r.get(1)?,
+                        product_type: r.get(2)?,
+                        unit: r.get(3)?,
+                        original_quantity: orig_qty,
+                        already_returned_quantity: returned_qty,
+                        remaining_returnable_quantity: std::cmp::max(0, orig_qty - returned_qty),
+                        unit_price_cents: r.get(5)?,
+                    })
+                })?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+
+            purchases.push(ReturnReferencePurchaseDto {
+                id,
+                purchase_number,
+                supplier_id,
+                supplier_name,
+                purchase_date: format_timestamp_to_iso(&purchase_date),
+                total_amount_cents,
+                items,
+            });
+        }
+
         Ok(ReturnsFormData {
             customers,
             suppliers,
             products,
+            sales,
+            purchases,
         })
     })
     .map_err(|e| e.to_string())
@@ -5886,12 +6067,31 @@ pub fn prepare_customer_return_inner(
             (None, None, 0)
         };
 
-        // 2. Validate products and calculate quote using catalog selling prices
+        // 1b. Verify referenced sale if provided
+        if let Some(ref s_id) = reference_sale_id {
+            let sale_cust_id: Option<String> = conn
+                .query_row(
+                    "SELECT customer_id FROM sales WHERE id = ?1",
+                    params![s_id],
+                    |r| r.get(0),
+                )
+                .map_err(|_| EngineError::EntityNotFound(format!("Sale {}", s_id)))?;
+
+            if let Some(ref c_id) = customer_id {
+                if sale_cust_id.as_deref() != Some(c_id.as_str()) {
+                    return Err(EngineError::DatabaseError(
+                        "Selected customer does not match the referenced sale".to_string(),
+                    ));
+                }
+            }
+        }
+
+        // 2. Validate products and calculate quote using original sale price (when linked) or catalog selling price
         let mut quote_items = Vec::new();
         let mut total_amount_cents: i64 = 0;
 
         for (p_id, qty) in &consolidated {
-            let (is_active, name, p_type, unit, selling_price_cents): (i64, String, String, String, i64) = conn
+            let (is_active, name, p_type, unit, catalog_selling_price_cents): (i64, String, String, String, i64) = conn
                 .query_row(
                     "SELECT is_active, name, product_type, unit, selling_price_cents FROM products WHERE id = ?1",
                     params![p_id],
@@ -5903,7 +6103,45 @@ pub fn prepare_customer_return_inner(
                 return Err(EngineError::DatabaseError(format!("Product {} is inactive", p_id)));
             }
 
-            let line_total = calculate_line_total(*qty, selling_price_cents)
+            let effective_unit_price_cents = if let Some(ref s_id) = reference_sale_id {
+                let (sold_qty, sale_unit_price): (i64, Option<i64>) = conn.query_row(
+                    "SELECT COALESCE(SUM(quantity), 0), MAX(unit_price_cents)
+                     FROM sale_items
+                     WHERE sale_id = ?1 AND product_id = ?2",
+                    params![s_id, p_id],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )?;
+                let unit_price = sale_unit_price.filter(|_| sold_qty > 0).ok_or_else(|| {
+                    EngineError::DatabaseError(format!(
+                        "Product {} was not part of sale {}",
+                        name, s_id
+                    ))
+                })?;
+
+                let already_returned: i64 = conn.query_row(
+                    "SELECT COALESCE(SUM(ri.quantity), 0)
+                     FROM return_items ri
+                     JOIN returns r ON r.id = ri.return_id
+                     WHERE r.return_type = 'CUSTOMER_RETURN'
+                       AND r.reference_id = ?1
+                       AND ri.product_id = ?2",
+                    params![s_id, p_id],
+                    |r| r.get(0),
+                )?;
+
+                let remaining = std::cmp::max(0, sold_qty - already_returned);
+                if *qty > remaining {
+                    return Err(EngineError::DatabaseError(format!(
+                        "Return quantity ({}) exceeds remaining returnable quantity ({}) for {} on sale {}",
+                        *qty, remaining, name, s_id
+                    )));
+                }
+                unit_price
+            } else {
+                catalog_selling_price_cents
+            };
+
+            let line_total = calculate_line_total(*qty, effective_unit_price_cents)
                 .map_err(|e| EngineError::MathError(e.to_string()))?;
             total_amount_cents += line_total;
 
@@ -5913,7 +6151,7 @@ pub fn prepare_customer_return_inner(
                 product_type: p_type,
                 unit,
                 quantity: *qty,
-                unit_price_cents: selling_price_cents,
+                unit_price_cents: effective_unit_price_cents,
                 line_total_cents: line_total,
             });
         }
@@ -6027,9 +6265,8 @@ pub fn confirm_customer_return_inner(
     db.with_connection(|conn| {
         AuthorizationService::authorize(conn, &identity, PermissionKey::Returns.as_str())?;
 
-        let tx = conn.transaction()?;
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         let now = crate::db::time::now_utc_iso();
-
         // GUARDRAIL 3 — LIVE REVALIDATION: customer existence and LIVE debt balance
         let (customer_name, live_customer_debt) = if let Some(ref c_id) = customer_id {
             let (is_active, name, debt): (i64, String, i64) = tx
@@ -6048,12 +6285,12 @@ pub fn confirm_customer_return_inner(
             (None, 0)
         };
 
-        // GUARDRAIL 3 — LIVE REVALIDATION: product existence, active status, and LIVE catalog selling price
+        // GUARDRAIL 3 — LIVE REVALIDATION: product existence, active status, linked-sale cumulative eligibility, and selling price
         let mut enriched_items = Vec::new();
         let mut live_total_amount_cents: i64 = 0;
 
         for (p_id, qty) in &items {
-            let (is_active, name, p_type, unit, selling_price_cents): (i64, String, String, String, i64) = tx
+            let (is_active, name, p_type, unit, catalog_selling_price_cents): (i64, String, String, String, i64) = tx
                 .query_row(
                     "SELECT is_active, name, product_type, unit, selling_price_cents FROM products WHERE id = ?1",
                     params![p_id],
@@ -6065,7 +6302,45 @@ pub fn confirm_customer_return_inner(
                 return Err(EngineError::DatabaseError(format!("Product {} is inactive", p_id)));
             }
 
-            let line_total = calculate_line_total(*qty, selling_price_cents)
+            let effective_unit_price_cents = if let Some(ref s_id) = reference_sale_id {
+                let (sold_qty, sale_unit_price): (i64, Option<i64>) = tx.query_row(
+                    "SELECT COALESCE(SUM(quantity), 0), MAX(unit_price_cents)
+                     FROM sale_items
+                     WHERE sale_id = ?1 AND product_id = ?2",
+                    params![s_id, p_id],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )?;
+                let unit_price = sale_unit_price.filter(|_| sold_qty > 0).ok_or_else(|| {
+                    EngineError::DatabaseError(format!(
+                        "Product {} was not part of sale {}",
+                        name, s_id
+                    ))
+                })?;
+
+                let already_returned: i64 = tx.query_row(
+                    "SELECT COALESCE(SUM(ri.quantity), 0)
+                     FROM return_items ri
+                     JOIN returns r ON r.id = ri.return_id
+                     WHERE r.return_type = 'CUSTOMER_RETURN'
+                       AND r.reference_id = ?1
+                       AND ri.product_id = ?2",
+                    params![s_id, p_id],
+                    |r| r.get(0),
+                )?;
+
+                let remaining = std::cmp::max(0, sold_qty - already_returned);
+                if *qty > remaining {
+                    return Err(EngineError::DatabaseError(format!(
+                        "Return quantity ({}) exceeds remaining returnable quantity ({}) for {} on sale {}",
+                        *qty, remaining, name, s_id
+                    )));
+                }
+                unit_price
+            } else {
+                catalog_selling_price_cents
+            };
+
+            let line_total = calculate_line_total(*qty, effective_unit_price_cents)
                 .map_err(|e| EngineError::MathError(e.to_string()))?;
             live_total_amount_cents += line_total;
 
@@ -6075,7 +6350,7 @@ pub fn confirm_customer_return_inner(
                 p_type,
                 unit,
                 *qty,
-                selling_price_cents,
+                effective_unit_price_cents,
                 line_total,
             ));
         }
@@ -6365,12 +6640,31 @@ pub fn prepare_supplier_return_inner(
             (None, 0)
         };
 
-        // 2. Validate products and calculate quote using catalog cost prices and check stock
+        // 1b. Verify referenced purchase if provided
+        if let Some(ref pur_id) = reference_purchase_id {
+            let pur_supplier_id: String = conn
+                .query_row(
+                    "SELECT supplier_id FROM purchases WHERE id = ?1",
+                    params![pur_id],
+                    |r| r.get(0),
+                )
+                .map_err(|_| EngineError::EntityNotFound(format!("Purchase {}", pur_id)))?;
+
+            if let Some(ref s_id) = supplier_id {
+                if s_id != &pur_supplier_id {
+                    return Err(EngineError::DatabaseError(
+                        "Selected supplier does not match the referenced purchase".to_string(),
+                    ));
+                }
+            }
+        }
+
+        // 2. Validate products and calculate quote using original purchase cost (when linked) or catalog cost price
         let mut quote_items = Vec::new();
         let mut total_amount_cents: i64 = 0;
 
         for (p_id, qty) in &consolidated {
-            let (is_active, name, p_type, unit, cost_price_cents): (i64, String, String, String, i64) = conn
+            let (is_active, name, p_type, unit, catalog_cost_price_cents): (i64, String, String, String, i64) = conn
                 .query_row(
                     "SELECT is_active, name, product_type, unit, cost_price_cents FROM products WHERE id = ?1",
                     params![p_id],
@@ -6382,6 +6676,44 @@ pub fn prepare_supplier_return_inner(
                 return Err(EngineError::DatabaseError(format!("Product {} is inactive", p_id)));
             }
 
+            let effective_unit_cost_cents = if let Some(ref pur_id) = reference_purchase_id {
+                let (purchased_qty, pur_unit_cost): (i64, Option<i64>) = conn.query_row(
+                    "SELECT COALESCE(SUM(quantity), 0), MAX(unit_cost_cents)
+                     FROM purchase_items
+                     WHERE purchase_id = ?1 AND product_id = ?2",
+                    params![pur_id, p_id],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )?;
+                let unit_cost = pur_unit_cost.filter(|_| purchased_qty > 0).ok_or_else(|| {
+                    EngineError::DatabaseError(format!(
+                        "Product {} was not part of purchase {}",
+                        name, pur_id
+                    ))
+                })?;
+
+                let already_returned: i64 = conn.query_row(
+                    "SELECT COALESCE(SUM(ri.quantity), 0)
+                     FROM return_items ri
+                     JOIN returns r ON r.id = ri.return_id
+                     WHERE r.return_type = 'SUPPLIER_RETURN'
+                       AND r.reference_id = ?1
+                       AND ri.product_id = ?2",
+                    params![pur_id, p_id],
+                    |r| r.get(0),
+                )?;
+
+                let remaining = std::cmp::max(0, purchased_qty - already_returned);
+                if *qty > remaining {
+                    return Err(EngineError::DatabaseError(format!(
+                        "Return quantity ({}) exceeds remaining returnable quantity ({}) for {} on purchase {}",
+                        *qty, remaining, name, pur_id
+                    )));
+                }
+                unit_cost
+            } else {
+                catalog_cost_price_cents
+            };
+
             let available_stock: i64 = conn
                 .query_row(
                     "SELECT current_quantity FROM inventory WHERE product_id = ?1",
@@ -6390,7 +6722,7 @@ pub fn prepare_supplier_return_inner(
                 )
                 .unwrap_or(0);
 
-            let line_total = calculate_line_total(*qty, cost_price_cents)
+            let line_total = calculate_line_total(*qty, effective_unit_cost_cents)
                 .map_err(|e| EngineError::MathError(e.to_string()))?;
             total_amount_cents += line_total;
 
@@ -6400,7 +6732,7 @@ pub fn prepare_supplier_return_inner(
                 product_type: p_type,
                 unit,
                 quantity: *qty,
-                unit_cost_cents: cost_price_cents,
+                unit_cost_cents: effective_unit_cost_cents,
                 line_total_cents: line_total,
                 available_stock,
             });
@@ -6482,7 +6814,7 @@ pub fn confirm_supplier_return_inner(
     db.with_connection(|conn| {
         AuthorizationService::authorize(conn, &identity, PermissionKey::Returns.as_str())?;
 
-        let tx = conn.transaction()?;
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         let now = crate::db::time::now_utc_iso();
 
         // GUARDRAIL 3 — LIVE REVALIDATION: supplier existence and LIVE balance
@@ -6503,12 +6835,12 @@ pub fn confirm_supplier_return_inner(
             (None, 0)
         };
 
-        // GUARDRAIL 3 — LIVE REVALIDATION: product existence, active status, and LIVE catalog cost price
+        // GUARDRAIL 3 — LIVE REVALIDATION: product existence, active status, linked-purchase cumulative eligibility, and cost price
         let mut enriched_items = Vec::new();
         let mut live_total_amount_cents: i64 = 0;
 
         for (p_id, qty) in &items {
-            let (is_active, name, p_type, unit, cost_price_cents): (i64, String, String, String, i64) = tx
+            let (is_active, name, p_type, unit, catalog_cost_price_cents): (i64, String, String, String, i64) = tx
                 .query_row(
                     "SELECT is_active, name, product_type, unit, cost_price_cents FROM products WHERE id = ?1",
                     params![p_id],
@@ -6520,7 +6852,45 @@ pub fn confirm_supplier_return_inner(
                 return Err(EngineError::DatabaseError(format!("Product {} is inactive", p_id)));
             }
 
-            let line_total = calculate_line_total(*qty, cost_price_cents)
+            let effective_unit_cost_cents = if let Some(ref pur_id) = reference_purchase_id {
+                let (purchased_qty, pur_unit_cost): (i64, Option<i64>) = tx.query_row(
+                    "SELECT COALESCE(SUM(quantity), 0), MAX(unit_cost_cents)
+                     FROM purchase_items
+                     WHERE purchase_id = ?1 AND product_id = ?2",
+                    params![pur_id, p_id],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )?;
+                let unit_cost = pur_unit_cost.filter(|_| purchased_qty > 0).ok_or_else(|| {
+                    EngineError::DatabaseError(format!(
+                        "Product {} was not part of purchase {}",
+                        name, pur_id
+                    ))
+                })?;
+
+                let already_returned: i64 = tx.query_row(
+                    "SELECT COALESCE(SUM(ri.quantity), 0)
+                     FROM return_items ri
+                     JOIN returns r ON r.id = ri.return_id
+                     WHERE r.return_type = 'SUPPLIER_RETURN'
+                       AND r.reference_id = ?1
+                       AND ri.product_id = ?2",
+                    params![pur_id, p_id],
+                    |r| r.get(0),
+                )?;
+
+                let remaining = std::cmp::max(0, purchased_qty - already_returned);
+                if *qty > remaining {
+                    return Err(EngineError::DatabaseError(format!(
+                        "Return quantity ({}) exceeds remaining returnable quantity ({}) for {} on purchase {}",
+                        *qty, remaining, name, pur_id
+                    )));
+                }
+                unit_cost
+            } else {
+                catalog_cost_price_cents
+            };
+
+            let line_total = calculate_line_total(*qty, effective_unit_cost_cents)
                 .map_err(|e| EngineError::MathError(e.to_string()))?;
             live_total_amount_cents += line_total;
 
@@ -6530,7 +6900,7 @@ pub fn confirm_supplier_return_inner(
                 p_type,
                 unit,
                 *qty,
-                cost_price_cents,
+                effective_unit_cost_cents,
                 line_total,
             ));
         }
@@ -7291,17 +7661,50 @@ pub fn trigger_auto_backup_inner(
         .map_err(|e| e.to_string())
 }
 
+pub fn validate_backup_inner_with_paths(
+    db: &DatabaseManager,
+    session: &AuthSession,
+    backup_dir: &std::path::Path,
+    scratch_dir: &std::path::Path,
+    input: ValidateBackupPayload,
+) -> Result<crate::backup::BackupValidationReport, String> {
+    let _identity = require_backup_permission(db, session)?;
+    let target_file = crate::backup::BackupService::resolve_backup_path(backup_dir, &input.file_name)
+        .map_err(|e| e.to_string())?;
+    crate::backup::BackupService::validate_backup_file_in_scratch(&target_file, Some(scratch_dir))
+        .map_err(|e| e.to_string())
+}
+
 pub fn validate_backup_inner(
     db: &DatabaseManager,
     session: &AuthSession,
     input: ValidateBackupPayload,
 ) -> Result<crate::backup::BackupValidationReport, String> {
-    let _identity = require_backup_permission(db, session)?;
     let backup_dir = crate::backup::BackupService::get_default_backup_dir(db);
-    let target_file = crate::backup::BackupService::resolve_backup_path(&backup_dir, &input.file_name)
+    let scratch_dir = crate::backup::BackupService::resolve_backup_scratch_dir(None, Some(db));
+    validate_backup_inner_with_paths(db, session, &backup_dir, &scratch_dir, input)
+}
+
+pub fn restore_backup_inner_with_paths(
+    db: &DatabaseManager,
+    session: &AuthSession,
+    backup_dir: &std::path::Path,
+    scratch_dir: &std::path::Path,
+    input: RestoreBackupPayload,
+) -> Result<crate::backup::RestoreReport, String> {
+    let identity = session.get_identity()?;
+    if !identity.is_admin() {
+        return Err("Restore operation requires Admin privileges".to_string());
+    }
+    let target_file = crate::backup::BackupService::resolve_backup_path(backup_dir, &input.file_name)
         .map_err(|e| e.to_string())?;
-    crate::backup::BackupService::validate_backup_file(&target_file)
-        .map_err(|e| e.to_string())
+    crate::backup::BackupService::restore_backup_file_in_scratch(
+        db,
+        &identity,
+        &target_file,
+        Some(scratch_dir),
+    )
+    .map_err(|e| e.to_string())
 }
 
 pub fn restore_backup_inner(
@@ -7309,68 +7712,113 @@ pub fn restore_backup_inner(
     session: &AuthSession,
     input: RestoreBackupPayload,
 ) -> Result<crate::backup::RestoreReport, String> {
-    let identity = session.get_identity()?;
-    if !identity.is_admin() {
-        return Err("Restore operation requires Admin privileges".to_string());
-    }
     let backup_dir = crate::backup::BackupService::get_default_backup_dir(db);
-    let target_file = crate::backup::BackupService::resolve_backup_path(&backup_dir, &input.file_name)
-        .map_err(|e| e.to_string())?;
-    crate::backup::BackupService::restore_backup_file(db, &identity, &target_file)
-        .map_err(|e| e.to_string())
+    let scratch_dir = crate::backup::BackupService::resolve_backup_scratch_dir(None, Some(db));
+    restore_backup_inner_with_paths(db, session, &backup_dir, &scratch_dir, input)
 }
 
 #[tauri::command]
 pub fn get_backup_status(
     db: tauri::State<DatabaseManager>,
     session: tauri::State<AuthSession>,
+    backup_paths: tauri::State<crate::backup::AppBackupPaths>,
 ) -> Result<BackupStatusDto, String> {
-    get_backup_status_inner(&db, &session)
+    let _identity = require_backup_permission(&db, &session)?;
+    let settings = crate::backup::BackupService::get_settings(&db, &backup_paths.backup_dir)
+        .map_err(|e| e.to_string())?;
+    let backups = crate::backup::BackupService::list_backups(&backup_paths.backup_dir)
+        .map_err(|e| e.to_string())?;
+    Ok(BackupStatusDto { settings, backups })
 }
 
 #[tauri::command]
 pub fn toggle_auto_backup(
     db: tauri::State<DatabaseManager>,
     session: tauri::State<AuthSession>,
+    backup_paths: tauri::State<crate::backup::AppBackupPaths>,
     input: ToggleAutoBackupPayload,
 ) -> Result<crate::backup::BackupSettings, String> {
-    toggle_auto_backup_inner(&db, &session, input)
+    let identity = session.get_identity()?;
+    if !identity.is_admin() {
+        return Err("Only an Admin can change automatic backup settings".to_string());
+    }
+    crate::backup::BackupService::update_auto_backup_setting(
+        &db,
+        input.enabled,
+        &backup_paths.backup_dir,
+    )
+    .map_err(|e| e.to_string())
 }
 
 #[tauri::command]
 pub fn create_manual_backup(
     db: tauri::State<DatabaseManager>,
     session: tauri::State<AuthSession>,
+    backup_paths: tauri::State<crate::backup::AppBackupPaths>,
     input: CreateManualBackupPayload,
 ) -> Result<crate::backup::BackupMetadata, String> {
-    create_manual_backup_inner(&db, &session, input)
+    let identity = require_backup_permission(&db, &session)?;
+    crate::backup::BackupService::create_backup(
+        &db,
+        &identity,
+        "MANUAL",
+        input.note.as_deref(),
+        Some(&backup_paths.backup_dir),
+    )
+    .map_err(|e| e.to_string())
 }
 
 #[tauri::command]
 pub fn trigger_auto_backup(
     db: tauri::State<DatabaseManager>,
     session: tauri::State<AuthSession>,
+    backup_paths: tauri::State<crate::backup::AppBackupPaths>,
     input: TriggerAutoBackupPayload,
 ) -> Result<Option<crate::backup::BackupMetadata>, String> {
-    trigger_auto_backup_inner(&db, &session, input)
+    let identity = session.get_identity()?;
+    if !identity.is_admin() {
+        return Err("Only an Admin can trigger automatic backups via IPC".to_string());
+    }
+    let internet = input.is_internet_available.unwrap_or(true);
+    crate::backup::BackupService::trigger_auto_backup(
+        &db,
+        &identity,
+        internet,
+        Some(&backup_paths.backup_dir),
+    )
+    .map_err(|e| e.to_string())
 }
 
 #[tauri::command]
 pub fn validate_backup(
     db: tauri::State<DatabaseManager>,
     session: tauri::State<AuthSession>,
+    backup_paths: tauri::State<crate::backup::AppBackupPaths>,
     input: ValidateBackupPayload,
 ) -> Result<crate::backup::BackupValidationReport, String> {
-    validate_backup_inner(&db, &session, input)
+    validate_backup_inner_with_paths(
+        &db,
+        &session,
+        &backup_paths.backup_dir,
+        &backup_paths.scratch_dir,
+        input,
+    )
 }
 
 #[tauri::command]
 pub fn restore_backup(
     db: tauri::State<DatabaseManager>,
     session: tauri::State<AuthSession>,
+    backup_paths: tauri::State<crate::backup::AppBackupPaths>,
     input: RestoreBackupPayload,
 ) -> Result<crate::backup::RestoreReport, String> {
-    restore_backup_inner(&db, &session, input)
+    restore_backup_inner_with_paths(
+        &db,
+        &session,
+        &backup_paths.backup_dir,
+        &backup_paths.scratch_dir,
+        input,
+    )
 }
 
 // ==============================================================================================

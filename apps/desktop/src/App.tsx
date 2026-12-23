@@ -725,6 +725,7 @@ export default function App() {
 
   // Customer Return Form Modal State
   const [showCustomerReturnModal, setShowCustomerReturnModal] = useState(false);
+  const [custReturnSaleId, setCustReturnSaleId] = useState<string>("");
   const [custReturnCustomerId, setCustReturnCustomerId] = useState<string>("");
   const [custReturnItems, setCustReturnItems] = useState<LocalReturnItem[]>([]);
   const [custReturnRefundMethod, setCustReturnRefundMethod] = useState<PaymentMethod>("CASH");
@@ -735,6 +736,7 @@ export default function App() {
 
   // Supplier Return Form Modal State
   const [showSupplierReturnModal, setShowSupplierReturnModal] = useState(false);
+  const [suppReturnPurchaseId, setSuppReturnPurchaseId] = useState<string>("");
   const [suppReturnSupplierId, setSuppReturnSupplierId] = useState<string>("");
   const [suppReturnItems, setSuppReturnItems] = useState<LocalReturnItem[]>([]);
   const [suppReturnReason, setSuppReturnReason] = useState<string>("");
@@ -2952,12 +2954,15 @@ export default function App() {
   };
 
   const handleConfirmPayment = async () => {
-    if (!preparedCustomerPaymentQuote) return;
+    if (!preparedCustomerPaymentQuote || confirmingPayment) return;
+    const token = preparedCustomerPaymentQuote.preparationToken;
+    if (activeConfirmTokensRef.current.has(token)) return;
+    activeConfirmTokensRef.current.add(token);
     setConfirmingPayment(true);
     try {
       if (isTauri) {
         const receipt = await creditsService.confirmCustomerPayment({
-          preparationToken: preparedCustomerPaymentQuote.preparationToken,
+          preparationToken: token,
         });
         setCompletedCustomerPaymentReceipt(receipt);
         setPreparedCustomerPaymentQuote(null);
@@ -3749,6 +3754,7 @@ export default function App() {
   // --- Customer Return Actions ---
   const openCustomerReturnModal = async () => {
     await fetchReturnsFormData();
+    setCustReturnSaleId("");
     setCustReturnCustomerId("");
     setCustReturnItems([]);
     setCustReturnRefundMethod("CASH");
@@ -3757,31 +3763,52 @@ export default function App() {
 
   const addCustomerReturnProduct = (productId: string) => {
     if (!returnsFormData) return;
+    const selectedSale = custReturnSaleId
+      ? returnsFormData.sales?.find((s) => s.id === custReturnSaleId)
+      : undefined;
+    const saleItem = selectedSale?.items.find((it) => it.productId === productId);
     const prod = returnsFormData.products.find((p) => p.id === productId);
-    if (!prod) return;
+    if (!prod && !saleItem) return;
 
-    const existingIdx = custReturnItems.findIndex((i) => i.productId === prod.id);
+    const unitPriceCents = saleItem ? saleItem.unitPriceCents : (prod?.sellingPriceCents ?? 0);
+    const maxReturnable = saleItem ? saleItem.remainingReturnableQuantity : Number.MAX_SAFE_INTEGER;
+    const pType = saleItem?.productType ?? prod!.productType;
+    const pName = saleItem?.productName ?? prod!.name;
+    const pUnit = saleItem?.unit ?? prod!.unit;
+    const pStock = prod?.currentQuantity ?? 0;
+
+    if (saleItem && maxReturnable <= 0) {
+      showNotification(`All sold quantities of "${pName}" on ${selectedSale?.saleNumber} have already been returned.`, "error");
+      return;
+    }
+
+    const existingIdx = custReturnItems.findIndex((i) => i.productId === productId);
     if (existingIdx >= 0) {
       const updated = [...custReturnItems];
       const it = updated[existingIdx]!;
       const step = it.productType === "LOOSE" ? 500 : 1000;
+      if (saleItem && it.quantityMillie + step > maxReturnable) {
+        showNotification(`Cannot exceed remaining returnable quantity (${formatStockWithUnit(maxReturnable, pUnit)})`, "error");
+        return;
+      }
       it.quantityMillie += step;
       it.quantityDisplay = (it.quantityMillie / 1000).toString();
       setCustReturnItems(updated);
     } else {
-      const initialQty = prod.productType === "LOOSE" ? 500 : 1000;
+      const defaultStep = pType === "LOOSE" ? 500 : 1000;
+      const initialQty = saleItem ? Math.min(defaultStep, maxReturnable) : defaultStep;
       setCustReturnItems([
         ...custReturnItems,
         {
           id: `cr_${Date.now()}_${Math.random().toString(36).substring(2, 7)}`,
-          productId: prod.id,
-          productName: prod.name,
-          productType: prod.productType,
-          unit: prod.unit,
+          productId,
+          productName: pName,
+          productType: pType,
+          unit: pUnit,
           quantityDisplay: (initialQty / 1000).toString(),
           quantityMillie: initialQty,
-          unitPriceCents: prod.sellingPriceCents,
-          availableStockMillie: prod.currentQuantity,
+          unitPriceCents,
+          availableStockMillie: saleItem ? maxReturnable : pStock,
         },
       ]);
     }
@@ -3815,6 +3842,13 @@ export default function App() {
         showNotification(`Quantity for ${item.productName} must be greater than zero.`, "error");
         return;
       }
+      if (custReturnSaleId && item.quantityMillie > item.availableStockMillie) {
+        showNotification(
+          `Return quantity for "${item.productName}" exceeds remaining returnable quantity (${formatStockWithUnit(item.availableStockMillie, item.unit)}).`,
+          "error"
+        );
+        return;
+      }
     }
 
     setPreparingCustReturn(true);
@@ -3822,6 +3856,7 @@ export default function App() {
       if (isTauri) {
         const input: PrepareCustomerReturnIpcInput = {
           customerId: custReturnCustomerId.trim() ? custReturnCustomerId : null,
+          referenceSaleId: custReturnSaleId.trim() ? custReturnSaleId : null,
           items: custReturnItems.map((it) => ({
             productId: it.productId,
             quantity: it.quantityMillie,
@@ -3874,6 +3909,7 @@ export default function App() {
     } else {
       setSuppReturnSupplierId("");
     }
+    setSuppReturnPurchaseId("");
     setSuppReturnItems([]);
     setSuppReturnReason("");
     setShowSupplierReturnModal(true);
@@ -3881,40 +3917,58 @@ export default function App() {
 
   const addSupplierReturnProduct = (productId: string) => {
     if (!returnsFormData) return;
+    const selectedPurchase = suppReturnPurchaseId
+      ? returnsFormData.purchases?.find((pur) => pur.id === suppReturnPurchaseId)
+      : undefined;
+    const purItem = selectedPurchase?.items.find((it) => it.productId === productId);
     const prod = returnsFormData.products.find((p) => p.id === productId);
-    if (!prod) return;
+    if (!prod && !purItem) return;
 
-    if (prod.currentQuantity <= 0) {
-      showNotification(`"${prod.name}" has zero inventory stock. Cannot return to supplier.`, "error");
+    const currentStock = prod?.currentQuantity ?? 0;
+    const pName = purItem?.productName ?? prod!.name;
+    const pType = purItem?.productType ?? prod!.productType;
+    const pUnit = purItem?.unit ?? prod!.unit;
+    const unitCostCents = purItem ? purItem.unitPriceCents : (prod?.costPriceCents ?? 0);
+
+    if (currentStock <= 0) {
+      showNotification(`"${pName}" has zero inventory stock. Cannot return to supplier.`, "error");
       return;
     }
 
-    const existingIdx = suppReturnItems.findIndex((i) => i.productId === prod.id);
+    const maxEligible = purItem
+      ? Math.min(currentStock, purItem.remainingReturnableQuantity)
+      : currentStock;
+    if (purItem && purItem.remainingReturnableQuantity <= 0) {
+      showNotification(`All purchased quantities of "${pName}" on ${selectedPurchase?.purchaseNumber} have already been returned.`, "error");
+      return;
+    }
+
+    const existingIdx = suppReturnItems.findIndex((i) => i.productId === productId);
     if (existingIdx >= 0) {
       const updated = [...suppReturnItems];
       const it = updated[existingIdx]!;
       const step = it.productType === "LOOSE" ? 500 : 1000;
-      if (it.quantityMillie + step > prod.currentQuantity) {
-        showNotification(`Cannot exceed current stock (${formatStockWithUnit(prod.currentQuantity, prod.unit)})`, "error");
+      if (it.quantityMillie + step > maxEligible) {
+        showNotification(`Cannot exceed eligible stock (${formatStockWithUnit(maxEligible, pUnit)})`, "error");
         return;
       }
       it.quantityMillie += step;
       it.quantityDisplay = (it.quantityMillie / 1000).toString();
       setSuppReturnItems(updated);
     } else {
-      const initialQty = Math.min(prod.currentQuantity, prod.productType === "LOOSE" ? 500 : 1000);
+      const initialQty = Math.min(maxEligible, pType === "LOOSE" ? 500 : 1000);
       setSuppReturnItems([
         ...suppReturnItems,
         {
           id: `sr_${Date.now()}_${Math.random().toString(36).substring(2, 7)}`,
-          productId: prod.id,
-          productName: prod.name,
-          productType: prod.productType,
-          unit: prod.unit,
+          productId,
+          productName: pName,
+          productType: pType,
+          unit: pUnit,
           quantityDisplay: (initialQty / 1000).toString(),
           quantityMillie: initialQty,
-          unitPriceCents: prod.costPriceCents,
-          availableStockMillie: prod.currentQuantity,
+          unitPriceCents: unitCostCents,
+          availableStockMillie: maxEligible,
         },
       ]);
     }
@@ -3963,6 +4017,7 @@ export default function App() {
       if (isTauri) {
         const input: PrepareSupplierReturnIpcInput = {
           supplierId: suppReturnSupplierId,
+          referencePurchaseId: suppReturnPurchaseId.trim() ? suppReturnPurchaseId : null,
           items: suppReturnItems.map((it) => ({
             productId: it.productId,
             quantity: it.quantityMillie,
@@ -5727,7 +5782,14 @@ export default function App() {
                   <span className="kpi-meta-sep">•</span>
                   <span className="kpi-meta-item text-amber font-medium">{dashboardSummary.stockAlerts.lowStockCount} Low Stock</span>
                 </div>
-                <button type="button" className="kpi-quick-link" onClick={() => setActiveTab("corrections")}>
+                <button
+                  type="button"
+                  className="kpi-quick-link"
+                  onClick={() => {
+                    setActiveTab("corrections");
+                    void loadCorrectionsData();
+                  }}
+                >
                   Manage Stock &rarr;
                 </button>
               </div>
@@ -6498,7 +6560,7 @@ export default function App() {
                             <td>
                               <span className="line-total">{lineTotal}</span>
                             </td>
-                            <td style={{ textAlign: "center" }}>
+                            <td className="draft-row-remove-cell" style={{ textAlign: "center" }}>
                               <button
                                 type="button"
                                 className="delete-row-btn"
@@ -6902,7 +6964,7 @@ export default function App() {
                             <td>
                               <span className="line-total">{lineTotal}</span>
                             </td>
-                            <td style={{ textAlign: "center" }}>
+                            <td className="draft-row-remove-cell" style={{ textAlign: "center" }}>
                               <button
                                 type="button"
                                 className="delete-row-btn"
@@ -7784,7 +7846,7 @@ export default function App() {
                             <td style={{ textAlign: "right", fontWeight: 700, whiteSpace: "nowrap" }}>
                               {formatCurrencyInr(tx.totalAmountCents)}
                             </td>
-                            <td style={{ textAlign: "center" }}>
+                            <td className="draft-row-remove-cell" style={{ textAlign: "center" }}>
                               <span
                                 style={{
                                   display: "inline-block",
@@ -7806,7 +7868,7 @@ export default function App() {
                             <td style={{ fontSize: "0.8rem", color: "var(--text-secondary)" }}>
                               {tx.userName}
                             </td>
-                            <td style={{ textAlign: "center" }}>
+                            <td className="draft-row-remove-cell" style={{ textAlign: "center" }}>
                               <button
                                 type="button"
                                 className="btn btn-secondary"
@@ -12332,7 +12394,7 @@ export default function App() {
                                 style={{ padding: "0.3rem 0.5rem", fontSize: "0.8rem" }}
                               />
                             </td>
-                            <td style={{ textAlign: "center" }}>
+                            <td className="draft-row-remove-cell" style={{ textAlign: "center" }}>
                               <button
                                 type="button"
                                 className="delete-row-btn"
@@ -12615,12 +12677,38 @@ export default function App() {
             </div>
 
             <div className="modal-body">
+              {/* Original Sale Reference Row */}
+              <div className="form-group" style={{ marginBottom: "1rem" }}>
+                <label className="field-label">Original Sale Invoice (Recommended)</label>
+                <select
+                  value={custReturnSaleId}
+                  onChange={(e) => {
+                    const saleId = e.target.value;
+                    setCustReturnSaleId(saleId);
+                    setCustReturnItems([]);
+                    if (saleId) {
+                      const sale = returnsFormData?.sales?.find((s) => s.id === saleId);
+                      setCustReturnCustomerId(sale?.customerId ?? "");
+                    }
+                  }}
+                  className="select-field"
+                >
+                  <option value="">-- Standalone Return (No Sale Reference) --</option>
+                  {returnsFormData?.sales?.map((s) => (
+                    <option key={s.id} value={s.id}>
+                      {s.saleNumber} — {s.customerName || "Walk-in"} — {formatCurrencyInr(s.totalAmountCents)}
+                    </option>
+                  ))}
+                </select>
+              </div>
+
               {/* Customer Selection Row */}
               <div className="form-group" style={{ marginBottom: "1rem" }}>
                 <label className="field-label">Customer Account</label>
                 <select
                   value={custReturnCustomerId}
                   onChange={(e) => setCustReturnCustomerId(e.target.value)}
+                  disabled={Boolean(custReturnSaleId)}
                   className="select-field"
                 >
                   <option value="">Walk-in Customer (No Khata — Direct Cash/UPI Refund)</option>
@@ -12676,12 +12764,26 @@ export default function App() {
                       }
                     }}
                   >
-                    <option value="">-- Choose product from catalog --</option>
-                    {returnsFormData?.products.map((p) => (
-                      <option key={p.id} value={p.id}>
-                        {p.name}{formatProductOptionSuffix(p.unit)} — {formatCurrencyInr(p.sellingPriceCents)}
-                      </option>
-                    ))}
+                    <option value="">
+                      {custReturnSaleId ? "-- Choose product from selected sale --" : "-- Choose product from catalog --"}
+                    </option>
+                    {custReturnSaleId
+                      ? returnsFormData?.sales
+                          ?.find((s) => s.id === custReturnSaleId)
+                          ?.items.map((it) => (
+                            <option
+                              key={it.productId}
+                              value={it.productId}
+                              disabled={it.remainingReturnableQuantity <= 0}
+                            >
+                              {it.productName} — Remaining: {formatStockWithUnit(it.remainingReturnableQuantity, it.unit)} / {formatStockWithUnit(it.originalQuantity, it.unit)} — {formatCurrencyInr(it.unitPriceCents)}
+                            </option>
+                          ))
+                      : returnsFormData?.products.map((p) => (
+                          <option key={p.id} value={p.id}>
+                            {p.name}{formatProductOptionSuffix(p.unit)} — {formatCurrencyInr(p.sellingPriceCents)}
+                          </option>
+                        ))}
                   </select>
                 </div>
               </div>
@@ -12737,7 +12839,7 @@ export default function App() {
                             <td>
                               <span className="readonly-price" style={{ color: "var(--accent-emerald)" }}>{lineTotal}</span>
                             </td>
-                            <td style={{ textAlign: "center" }}>
+                            <td className="draft-row-remove-cell" style={{ textAlign: "center" }}>
                               <button
                                 type="button"
                                 className="btn-table-del"
@@ -13059,6 +13161,31 @@ export default function App() {
             </div>
 
             <div className="modal-body">
+              {/* Original Purchase Reference Row */}
+              <div className="form-group" style={{ marginBottom: "1rem" }}>
+                <label className="field-label">Original Purchase Order (Recommended)</label>
+                <select
+                  value={suppReturnPurchaseId}
+                  onChange={(e) => {
+                    const purId = e.target.value;
+                    setSuppReturnPurchaseId(purId);
+                    setSuppReturnItems([]);
+                    if (purId) {
+                      const pur = returnsFormData?.purchases?.find((p) => p.id === purId);
+                      if (pur) setSuppReturnSupplierId(pur.supplierId);
+                    }
+                  }}
+                  className="select-field"
+                >
+                  <option value="">-- Standalone Return (No Purchase Reference) --</option>
+                  {returnsFormData?.purchases?.map((p) => (
+                    <option key={p.id} value={p.id}>
+                      {p.purchaseNumber} — {p.supplierName} — {formatCurrencyInr(p.totalAmountCents)}
+                    </option>
+                  ))}
+                </select>
+              </div>
+
               {/* Supplier Selection Row */}
               <div className="form-group" style={{ marginBottom: "1rem" }}>
                 <label className="field-label">
@@ -13067,6 +13194,7 @@ export default function App() {
                 <select
                   value={suppReturnSupplierId}
                   onChange={(e) => setSuppReturnSupplierId(e.target.value)}
+                  disabled={Boolean(suppReturnPurchaseId)}
                   className="select-field"
                 >
                   <option value="">-- Select Supplier --</option>
@@ -13126,12 +13254,31 @@ export default function App() {
                       }
                     }}
                   >
-                    <option value="">-- Choose in-stock product from catalog --</option>
-                    {returnsFormData?.products.map((p) => (
-                      <option key={p.id} value={p.id} disabled={p.currentQuantity <= 0}>
-                        {p.name} — Stock: {formatStockWithUnit(p.currentQuantity, p.unit)} — Cost: {formatCurrencyInr(p.costPriceCents)}
-                      </option>
-                    ))}
+                    <option value="">
+                      {suppReturnPurchaseId ? "-- Choose product from selected purchase --" : "-- Choose in-stock product from catalog --"}
+                    </option>
+                    {suppReturnPurchaseId
+                      ? returnsFormData?.purchases
+                          ?.find((pur) => pur.id === suppReturnPurchaseId)
+                          ?.items.map((it) => {
+                            const prod = returnsFormData.products.find((p) => p.id === it.productId);
+                            const stockQty = prod?.currentQuantity ?? 0;
+                            const eligibleQty = Math.min(stockQty, it.remainingReturnableQuantity);
+                            return (
+                              <option
+                                key={it.productId}
+                                value={it.productId}
+                                disabled={eligibleQty <= 0}
+                              >
+                                {it.productName} — Remaining: {formatStockWithUnit(it.remainingReturnableQuantity, it.unit)} / {formatStockWithUnit(it.originalQuantity, it.unit)} — Stock: {formatStockWithUnit(stockQty, it.unit)} — Cost: {formatCurrencyInr(it.unitPriceCents)}
+                              </option>
+                            );
+                          })
+                      : returnsFormData?.products.map((p) => (
+                          <option key={p.id} value={p.id} disabled={p.currentQuantity <= 0}>
+                            {p.name} — Stock: {formatStockWithUnit(p.currentQuantity, p.unit)} — Cost: {formatCurrencyInr(p.costPriceCents)}
+                          </option>
+                        ))}
                   </select>
                 </div>
               </div>
@@ -13194,7 +13341,7 @@ export default function App() {
                             <td>
                               <span className="readonly-price" style={{ color: "var(--accent-amber)" }}>{lineTotal}</span>
                             </td>
-                            <td style={{ textAlign: "center" }}>
+                            <td className="draft-row-remove-cell" style={{ textAlign: "center" }}>
                               <button
                                 type="button"
                                 className="btn-table-del"
@@ -14204,10 +14351,10 @@ export default function App() {
                 <tbody>
                   {draftRows.map((row, idx) => (
                     <tr key={row.id}>
-                      <td style={{ color: "var(--text-muted)", fontSize: "0.75rem", paddingTop: "0.6rem" }}>
+                      <td className="draft-row-index-cell" style={{ color: "var(--text-muted)", fontSize: "0.75rem", paddingTop: "0.6rem" }}>
                         {idx + 1}
                       </td>
-                      <td>
+                      <td data-label="Product Name *">
                         <input
                           type="text"
                           className="draft-input"
@@ -14222,7 +14369,7 @@ export default function App() {
                           disabled={submittingBatch}
                         />
                       </td>
-                      <td>
+                      <td data-label="Type">
                         <select
                           className="draft-select"
                           value={row.productType}
@@ -14246,7 +14393,7 @@ export default function App() {
                           <option value="LOOSE">LOOSE</option>
                         </select>
                       </td>
-                      <td>
+                      <td data-label="Unit *">
                         <input
                           type="text"
                           className="draft-input"
@@ -14278,7 +14425,7 @@ export default function App() {
                           ))}
                         </div>
                       </td>
-                      <td>
+                      <td data-label="Barcode">
                         <input
                           type="text"
                           className="draft-input mono-input"
@@ -14293,7 +14440,7 @@ export default function App() {
                           disabled={submittingBatch}
                         />
                       </td>
-                      <td>
+                      <td data-label="Cost (₹)">
                         <input
                           type="number"
                           step="0.01"
@@ -14310,7 +14457,7 @@ export default function App() {
                           disabled={submittingBatch}
                         />
                       </td>
-                      <td>
+                      <td data-label="Sell (₹)">
                         <input
                           type="number"
                           step="0.01"
@@ -14327,7 +14474,7 @@ export default function App() {
                           disabled={submittingBatch}
                         />
                       </td>
-                      <td>
+                      <td data-label="Initial Qty">
                         <input
                           type="number"
                           step={row.productType === "LOOSE" ? "0.001" : "1"}
@@ -14344,7 +14491,7 @@ export default function App() {
                           disabled={submittingBatch}
                         />
                       </td>
-                      <td>
+                      <td data-label="Min Stock">
                         <input
                           type="number"
                           step={row.productType === "LOOSE" ? "0.001" : "1"}
@@ -14361,7 +14508,7 @@ export default function App() {
                           disabled={submittingBatch}
                         />
                       </td>
-                      <td style={{ textAlign: "center" }}>
+                      <td className="draft-row-remove-cell" style={{ textAlign: "center" }}>
                         <button
                           type="button"
                           className="draft-delete-row-btn"

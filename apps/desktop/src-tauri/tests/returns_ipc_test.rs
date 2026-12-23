@@ -1509,3 +1509,298 @@ fn test_26_unauthorized_employee_permission_denial() {
         err
     );
 }
+
+#[test]
+fn test_27_linked_customer_return_cumulative_qty_and_original_price() {
+    use desktop_lib::commands::{get_returns_form_data_inner, get_return_detail_inner};
+
+    let (db, session, cache, admin, _, _) = setup_test_context();
+    let admin_uid = admin.user_id().to_string();
+
+    // Seed a completed sale of 10.000 kg (10000 milli) prod_rice @ ₹320.00 (32000 cents)
+    db.with_connection(|conn| {
+        conn.execute(
+            "INSERT INTO sales (id, sale_number, customer_id, total_amount_cents, paid_amount_cents, credit_amount_cents, payment_status, user_id, sale_date, created_at)
+             VALUES ('sale_link_1', 'INV-LINK-001', 'cust_rahul', 320000, 320000, 0, 'PAID', ?1, '2026-09-14T10:00:00Z', '2026-09-14T10:00:00Z')",
+            rusqlite::params![admin_uid],
+        )?;
+        conn.execute(
+            "INSERT INTO sale_items (id, sale_id, product_id, quantity, unit_price_cents, cost_price_cents, total_cents)
+             VALUES ('si_link_1', 'sale_link_1', 'prod_rice', 10000, 32000, 4500, 320000)",
+            [],
+        )?;
+        // Change catalog selling price after sale to ensure linked return uses historical sale_items price (32000), NOT 45000
+        conn.execute(
+            "UPDATE products SET selling_price_cents = 45000 WHERE id = 'prod_rice'",
+            [],
+        )?;
+        Ok(())
+    })
+    .unwrap();
+
+    // 1. First partial return: 4.000 kg (4000 milli)
+    let q1 = prepare_customer_return_inner(
+        &db,
+        &session,
+        &cache,
+        PrepareCustomerReturnIpcInput {
+            customer_id: Some("cust_rahul".to_string()),
+            reference_sale_id: Some("sale_link_1".to_string()),
+            items: vec![ReturnItemInput {
+                product_id: "prod_rice".to_string(),
+                quantity: 4000,
+                notes: None,
+            }],
+            reason: "Partial customer return 1".to_string(),
+            refund_payment_method: Some("CASH".to_string()),
+        },
+    )
+    .expect("First partial return of 4 kg should prepare");
+
+    assert_eq!(q1.items[0].unit_price_cents, 32000, "Must use original sale price 32000, not catalog 45000");
+    assert_eq!(q1.total_amount_cents, 128000);
+
+    let r1 = confirm_customer_return_inner(
+        &db,
+        &session,
+        &cache,
+        ConfirmCustomerReturnIpcInput {
+            preparation_token: q1.preparation_token,
+        },
+    )
+    .expect("First partial return should confirm");
+
+    let detail1 = get_return_detail_inner(&db, &session, r1.return_id).unwrap();
+    assert_eq!(detail1.reference_id.as_deref(), Some("sale_link_1"));
+
+    // 2. Verify ReturnsFormData reports remaining = 6000 (10000 - 4000)
+    let form_data = get_returns_form_data_inner(&db, &session).unwrap();
+    let linked_sale = form_data.sales.iter().find(|s| s.id == "sale_link_1").unwrap();
+    assert_eq!(linked_sale.items[0].original_quantity, 10000);
+    assert_eq!(linked_sale.items[0].already_returned_quantity, 4000);
+    assert_eq!(linked_sale.items[0].remaining_returnable_quantity, 6000);
+
+    // 3. Second return attempt: 8.000 kg (exceeds remaining 6.000 kg) -> must be rejected
+    let err = prepare_customer_return_inner(
+        &db,
+        &session,
+        &cache,
+        PrepareCustomerReturnIpcInput {
+            customer_id: Some("cust_rahul".to_string()),
+            reference_sale_id: Some("sale_link_1".to_string()),
+            items: vec![ReturnItemInput {
+                product_id: "prod_rice".to_string(),
+                quantity: 8000,
+                notes: None,
+            }],
+            reason: "Excessive second return".to_string(),
+            refund_payment_method: Some("CASH".to_string()),
+        },
+    )
+    .expect_err("Second return of 8 kg when 6 kg remain must be rejected");
+    assert!(
+        err.contains("exceeds remaining returnable quantity"),
+        "Unexpected error: {}",
+        err
+    );
+
+    // 4. Reject product not in referenced sale
+    let err_wrong_prod = prepare_customer_return_inner(
+        &db,
+        &session,
+        &cache,
+        PrepareCustomerReturnIpcInput {
+            customer_id: Some("cust_rahul".to_string()),
+            reference_sale_id: Some("sale_link_1".to_string()),
+            items: vec![ReturnItemInput {
+                product_id: "prod_oil".to_string(),
+                quantity: 1000,
+                notes: None,
+            }],
+            reason: "Unrelated item".to_string(),
+            refund_payment_method: Some("CASH".to_string()),
+        },
+    )
+    .expect_err("Unrelated product must be rejected for linked sale return");
+    assert!(err_wrong_prod.contains("not part of sale"), "Got: {}", err_wrong_prod);
+}
+
+#[test]
+fn test_28_linked_supplier_return_cumulative_qty_and_original_cost() {
+    use desktop_lib::commands::{get_returns_form_data_inner, get_return_detail_inner};
+
+    let (db, session, cache, admin, _, _) = setup_test_context();
+    let admin_uid = admin.user_id().to_string();
+
+    // Seed a completed purchase of 10.000 kg (10000 milli) prod_rice @ ₹250.00 (25000 cents)
+    db.with_connection(|conn| {
+        conn.execute(
+            "INSERT INTO purchases (id, purchase_number, supplier_id, total_amount_cents, paid_amount_cents, credit_amount_cents, payment_method, user_id, purchase_date, created_at)
+             VALUES ('pur_link_1', 'PO-LINK-001', 'sup_agro', 250000, 0, 250000, 'CREDIT', ?1, '2026-09-14T10:00:00Z', '2026-09-14T10:00:00Z')",
+            rusqlite::params![admin_uid],
+        )?;
+        conn.execute(
+            "INSERT INTO purchase_items (id, purchase_id, product_id, quantity, unit_cost_cents, total_cents)
+             VALUES ('pi_link_1', 'pur_link_1', 'prod_rice', 10000, 25000, 250000)",
+            [],
+        )?;
+        // Change catalog cost price after purchase to ensure linked return uses historical purchase_items cost (25000), NOT 29000
+        conn.execute(
+            "UPDATE products SET cost_price_cents = 29000 WHERE id = 'prod_rice'",
+            [],
+        )?;
+        Ok(())
+    })
+    .unwrap();
+
+    // 1. First partial supplier return: 3.000 kg (3000 milli)
+    let q1 = prepare_supplier_return_inner(
+        &db,
+        &session,
+        &cache,
+        PrepareSupplierReturnIpcInput {
+            supplier_id: Some("sup_agro".to_string()),
+            reference_purchase_id: Some("pur_link_1".to_string()),
+            items: vec![ReturnItemInput {
+                product_id: "prod_rice".to_string(),
+                quantity: 3000,
+                notes: None,
+            }],
+            reason: "Partial supplier return 1".to_string(),
+        },
+    )
+    .expect("First partial supplier return of 3 kg should prepare");
+
+    assert_eq!(q1.items[0].unit_cost_cents, 25000, "Must use original purchase cost 25000, not catalog 29000");
+    assert_eq!(q1.total_amount_cents, 75000);
+
+    let r1 = confirm_supplier_return_inner(
+        &db,
+        &session,
+        &cache,
+        ConfirmSupplierReturnIpcInput {
+            preparation_token: q1.preparation_token,
+        },
+    )
+    .expect("First partial supplier return should confirm");
+
+    let detail1 = get_return_detail_inner(&db, &session, r1.return_id).unwrap();
+    assert_eq!(detail1.reference_id.as_deref(), Some("pur_link_1"));
+
+    // 2. Verify ReturnsFormData reports remaining = 7000 (10000 - 3000)
+    let form_data = get_returns_form_data_inner(&db, &session).unwrap();
+    let linked_pur = form_data.purchases.iter().find(|p| p.id == "pur_link_1").unwrap();
+    assert_eq!(linked_pur.items[0].original_quantity, 10000);
+    assert_eq!(linked_pur.items[0].already_returned_quantity, 3000);
+    assert_eq!(linked_pur.items[0].remaining_returnable_quantity, 7000);
+
+    // 3. Second attempt: 8.000 kg (exceeds remaining 7.000 kg) -> must be rejected
+    let err = prepare_supplier_return_inner(
+        &db,
+        &session,
+        &cache,
+        PrepareSupplierReturnIpcInput {
+            supplier_id: Some("sup_agro".to_string()),
+            reference_purchase_id: Some("pur_link_1".to_string()),
+            items: vec![ReturnItemInput {
+                product_id: "prod_rice".to_string(),
+                quantity: 8000,
+                notes: None,
+            }],
+            reason: "Excessive second supplier return".to_string(),
+        },
+    )
+    .expect_err("Second supplier return of 8 kg when 7 kg remain must be rejected");
+    assert!(
+        err.contains("exceeds remaining returnable quantity"),
+        "Unexpected error: {}",
+        err
+    );
+}
+
+#[test]
+fn test_29_linked_return_concurrent_confirmation_serialized() {
+    let (db, session, cache, admin, _, _) = setup_test_context();
+    let admin_uid = admin.user_id().to_string();
+
+    // Seed a completed sale of 5.000 kg (5000 milli)
+    db.with_connection(|conn| {
+        conn.execute(
+            "INSERT INTO sales (id, sale_number, customer_id, total_amount_cents, paid_amount_cents, credit_amount_cents, payment_status, user_id, sale_date, created_at)
+             VALUES ('sale_conc_1', 'INV-CONC-001', NULL, 160000, 160000, 0, 'PAID', ?1, '2026-09-14T10:00:00Z', '2026-09-14T10:00:00Z')",
+            rusqlite::params![admin_uid],
+        )?;
+        conn.execute(
+            "INSERT INTO sale_items (id, sale_id, product_id, quantity, unit_price_cents, cost_price_cents, total_cents)
+             VALUES ('si_conc_1', 'sale_conc_1', 'prod_rice', 5000, 32000, 4500, 160000)",
+            [],
+        )?;
+        Ok(())
+    })
+    .unwrap();
+
+    // Prepare two quotes for 4.000 kg each against the same 5.000 kg sale
+    let q1 = prepare_customer_return_inner(
+        &db,
+        &session,
+        &cache,
+        PrepareCustomerReturnIpcInput {
+            customer_id: None,
+            reference_sale_id: Some("sale_conc_1".to_string()),
+            items: vec![ReturnItemInput {
+                product_id: "prod_rice".to_string(),
+                quantity: 4000,
+                notes: None,
+            }],
+            reason: "Concurrent quote 1".to_string(),
+            refund_payment_method: Some("CASH".to_string()),
+        },
+    )
+    .unwrap();
+
+    let q2 = prepare_customer_return_inner(
+        &db,
+        &session,
+        &cache,
+        PrepareCustomerReturnIpcInput {
+            customer_id: None,
+            reference_sale_id: Some("sale_conc_1".to_string()),
+            items: vec![ReturnItemInput {
+                product_id: "prod_rice".to_string(),
+                quantity: 4000,
+                notes: None,
+            }],
+            reason: "Concurrent quote 2".to_string(),
+            refund_payment_method: Some("CASH".to_string()),
+        },
+    )
+    .unwrap();
+
+    // Confirm q1 succeeds
+    confirm_customer_return_inner(
+        &db,
+        &session,
+        &cache,
+        ConfirmCustomerReturnIpcInput {
+            preparation_token: q1.preparation_token,
+        },
+    )
+    .expect("First confirmation should succeed");
+
+    // Confirm q2 must be rejected inside transaction (4 + 4 > 5)
+    let err2 = confirm_customer_return_inner(
+        &db,
+        &session,
+        &cache,
+        ConfirmCustomerReturnIpcInput {
+            preparation_token: q2.preparation_token,
+        },
+    )
+    .expect_err("Second confirmation must be rejected when cumulative qty exceeds sale qty");
+
+    assert!(
+        err2.contains("exceeds remaining returnable quantity"),
+        "Expected cumulative qty rejection, got: {}",
+        err2
+    );
+}
