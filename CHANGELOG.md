@@ -4,6 +4,13 @@ All notable changes to Merchant OS are documented in this file based on verified
 
 ---
 
+## [Unreleased] — Phase 7.7 Expenses
+
+- Expense entry now parses decimal rupees and Indian grouping directly into paise. The ledger distinguishes loading from a confirmed zero balance.
+- Cancelling a review discards its server-side quote. Signing out or switching users invalidates pending quotes across all eight transaction caches.
+- Android expense dialogs support a reduced keyboard viewport and landscape scrolling. Receipts use the stored actor.
+- See [Phase 7.7 verification](docs/reviews/PHASE-7.7-EXPENSES-VERIFICATION.md).
+
 ## [Unreleased] — Android Compatibility & Core Merchant Workflows (Phases 7.1–7.6)
 
 ### Added & Improved

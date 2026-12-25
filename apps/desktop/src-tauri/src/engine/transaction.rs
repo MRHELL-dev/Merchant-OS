@@ -1034,6 +1034,20 @@ impl TransactionEngine {
         let tx = conn.transaction()?;
         let now = crate::db::time::now_utc_iso();
 
+        // The UI contract transports integer paise as JavaScript numbers.
+        let total: i64 = tx.query_row(
+            "SELECT COALESCE(SUM(amount_cents), 0) FROM expenses", [], |row| row.get(0),
+        )?;
+        if cmd.amount_cents <= 0 || total.checked_add(cmd.amount_cents)
+            .is_none_or(|sum| sum > crate::db::math::MAX_SAFE_PAISE)
+        {
+            return Err(EngineError::InvalidAmount {
+                field: "amount_cents".into(),
+                amount: cmd.amount_cents,
+                message: "Expense total exceeds the exact display range".into(),
+            });
+        }
+
         // 1. Insert into expenses
         tx.execute(
             "INSERT INTO expenses (id, expense_name, amount_cents, category, expense_date, notes, user_id, created_at)

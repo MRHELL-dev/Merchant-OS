@@ -27,6 +27,7 @@ Merchant OS solves this by keeping **local SQLite on the merchant's device as th
 - **Purchase Management & Supplier Payables:** Multi-item inbound purchases (`PAID`, `PARTIAL`, `CREDIT`), inline supplier registration, automatic inventory restocking, supplier ledger tracking, and partial/full debt settlements.
 - **Customer Credits (Khata):** Customer-wise outstanding balances, partial and full debt settlements, overpayment prevention, and deterministic append-only ledger audit trails.
 - **Returns & Stock Reversals:** Standalone and **original-transaction-linked** Customer Returns and Supplier Returns with historical price/cost preservation and cumulative returnable quantity validation.
+- **Operating Expenses:** Review and confirm vouchers offline, search by title, note or actor, and filter by category. Amounts are recorded in integer paise.
 - **Unified Transaction History & Dashboard:** Chronological audit trail across sales, purchases, and returns, plus real-time KPIs and stockout alerts.
 - **Cloud Control Center & Admin Portal (Infrastructure):** Optional multi-device pairing, encrypted cloud sync foundation, and separate `@merchant-os/admin-portal` workspace.
 
@@ -144,7 +145,7 @@ cargo test --manifest-path apps/desktop/src-tauri/Cargo.toml --test returns_ipc_
 | 7.5D | Purchase Management | **Complete** |
 | 7.5E | Customer Credits | **Complete** |
 | 7.6 (+ Follow-up) | Returns Management & Transaction Linking | **Complete** |
-| 7.7 | Expenses Management | Pending |
+| 7.7 | [Expenses Management](docs/reviews/PHASE-7.7-EXPENSES-VERIFICATION.md) | **Complete** |
 | 7.8 | Reports & Analytics | Pending |
 | 7.9 | Backup & Restore | Pending |
 

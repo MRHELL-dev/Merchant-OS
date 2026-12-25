@@ -26,6 +26,7 @@ import {
 } from "./utils/stock-display";
 import {
   formatCurrencyInr,
+  parseExpensePaise,
   formatLineTotalInr,
   formatRupeesInr,
   formatSignedCurrencyInr,
@@ -1554,7 +1555,39 @@ export default function App() {
     }
   };
 
+  const expenseEpoch = useRef(0);
+  const expenseRequest = useRef(0);
+  const expenseBusy = useRef(false);
+
+  const clearExpenseSession = useCallback(() => {
+    expenseEpoch.current++;
+    expenseRequest.current++;
+    expenseBusy.current = false;
+    setShowAddExpenseModal(false);
+    setPreparedExpenseQuote(null);
+    setCompletedExpenseReceipt(null);
+    setExpensesSummary(null);
+    setExpenseSearchQuery("");
+    setExpenseCategoryFilter("ALL");
+    setExpenseNameInput("");
+    setExpenseAmountRupees("");
+    setExpenseCategoryInput("MISCELLANEOUS");
+    setExpenseDateInput("");
+    setExpenseTimeInput("");
+    setExpenseNotesInput("");
+    setLoadingExpenses(false);
+    setPreparingExpense(false);
+    setConfirmingExpense(false);
+    setUnifiedHistorySummary(null);
+    setSelectedHistoryItem(null);
+    setLoadingHistory(false);
+  }, []);
+
+  useEffect(clearExpenseSession, [currentUser, clearExpenseSession]);
+
   const handleLogout = async () => {
+    clearExpenseSession();
+    setActiveTab("dashboard");
     try {
       const savedToken = localStorage.getItem("merchant_session_token");
       if (savedToken) {
@@ -3187,11 +3220,12 @@ export default function App() {
   // ==============================================================================================
 
   const loadExpensesSummary = useCallback(async () => {
+    const request = ++expenseRequest.current;
     setLoadingExpenses(true);
     try {
       if (isTauri) {
         const summary = await expensesService.getExpensesSummary();
-        setExpensesSummary(summary);
+        if (request === expenseRequest.current) setExpensesSummary(summary);
       } else {
         setExpensesSummary({
           expenses: [
@@ -3218,9 +3252,9 @@ export default function App() {
         });
       }
     } catch (err: any) {
-      showNotification(err?.toString() || "Failed to load expenses summary", "error");
+      if (request === expenseRequest.current) showNotification(err?.toString() || "Failed to load expenses summary", "error");
     } finally {
-      setLoadingExpenses(false);
+      if (request === expenseRequest.current) setLoadingExpenses(false);
     }
   }, [isTauri]);
 
@@ -3244,15 +3278,17 @@ export default function App() {
   const handlePrepareExpense = async (e: React.FormEvent) => {
     e.preventDefault();
 
+    if (expenseBusy.current) return;
+    const epoch = expenseEpoch.current;
     const trimmedName = expenseNameInput.trim();
     if (!trimmedName) {
       showNotification("Expense name cannot be empty", "error");
       return;
     }
 
-    const parsedRupees = parseFloat(expenseAmountRupees);
-    if (isNaN(parsedRupees) || parsedRupees <= 0) {
-      showNotification("Please enter a valid expense amount greater than zero", "error");
+    const amountCents = parseExpensePaise(expenseAmountRupees);
+    if (amountCents === null) {
+      showNotification("Enter a positive rupee amount with up to two decimal places.", "error");
       return;
     }
 
@@ -3266,8 +3302,7 @@ export default function App() {
       return;
     }
 
-    const amountCents = Math.round(parsedRupees * 100);
-
+    expenseBusy.current = true;
     setPreparingExpense(true);
     try {
       if (isTauri) {
@@ -3279,6 +3314,7 @@ export default function App() {
           expenseTime: expenseTimeInput,
           notes: expenseNotesInput.trim() ? expenseNotesInput.trim() : null,
         });
+        if (epoch !== expenseEpoch.current) return;
         setPreparedExpenseQuote(quote);
         setShowAddExpenseModal(false);
       } else {
@@ -3296,20 +3332,38 @@ export default function App() {
         setShowAddExpenseModal(false);
       }
     } catch (err: any) {
-      showNotification(err?.toString() || "Failed to prepare expense quote", "error");
+      if (epoch === expenseEpoch.current) showNotification(err?.toString() || "Failed to prepare expense quote", "error");
     } finally {
-      setPreparingExpense(false);
+      if (epoch === expenseEpoch.current) {
+        expenseBusy.current = false;
+        setPreparingExpense(false);
+      }
     }
   };
 
+  const discardExpense = () => {
+    if (!preparedExpenseQuote || expenseBusy.current) return;
+    const epoch = expenseEpoch.current;
+    if (isTauri) {
+      void expensesService.cancelExpense({ preparationToken: preparedExpenseQuote.preparationToken })
+        .catch(() => {
+          if (epoch === expenseEpoch.current) showNotification("Could not discard the pending review. Sign out to clear it.", "error");
+        });
+    }
+    setPreparedExpenseQuote(null);
+  };
+
   const handleConfirmExpense = async () => {
-    if (!preparedExpenseQuote) return;
+    if (!preparedExpenseQuote || expenseBusy.current) return;
+    const epoch = expenseEpoch.current;
+    expenseBusy.current = true;
     setConfirmingExpense(true);
     try {
       if (isTauri) {
         const receipt = await expensesService.confirmExpense({
           preparationToken: preparedExpenseQuote.preparationToken,
         });
+        if (epoch !== expenseEpoch.current) return;
         setCompletedExpenseReceipt(receipt);
         setPreparedExpenseQuote(null);
         showNotification(`Expense "${receipt.expenseName}" for ${formatCurrencyInr(receipt.amountCents)} recorded successfully!`, "success");
@@ -3332,9 +3386,15 @@ export default function App() {
         showNotification("Expense recorded in preview mode!", "success");
       }
     } catch (err: any) {
-      showNotification(err?.toString() || "Expense confirmation failed", "error");
+      if (epoch !== expenseEpoch.current) return;
+      setPreparedExpenseQuote(null);
+      void loadExpensesSummary();
+      showNotification("Check the ledger before trying again. " + String(err), "error");
     } finally {
-      setConfirmingExpense(false);
+      if (epoch === expenseEpoch.current) {
+        expenseBusy.current = false;
+        setConfirmingExpense(false);
+      }
     }
   };
 
@@ -3343,11 +3403,12 @@ export default function App() {
   // ==============================================================================================
 
   const loadUnifiedHistory = useCallback(async () => {
+    const epoch = expenseEpoch.current;
     setLoadingHistory(true);
     try {
       if (isTauri) {
         const summary = await unifiedHistoryService.getUnifiedTransactions();
-        setUnifiedHistorySummary(summary);
+        if (epoch === expenseEpoch.current) setUnifiedHistorySummary(summary);
       } else {
         setUnifiedHistorySummary({
           transactions: [],
@@ -3359,9 +3420,9 @@ export default function App() {
         });
       }
     } catch (err: any) {
-      showNotification(err?.toString() || "Failed to load transaction history", "error");
+      if (epoch === expenseEpoch.current) showNotification(err?.toString() || "Failed to load transaction history", "error");
     } finally {
-      setLoadingHistory(false);
+      if (epoch === expenseEpoch.current) setLoadingHistory(false);
     }
   }, [isTauri]);
 
@@ -7316,7 +7377,7 @@ export default function App() {
       {/* PACKAGE B / FEATURE 2: EXPENSES WORKSPACE                                                */}
       {/* ======================================================================================== */}
       {activeTab === "expenses" && (
-        <main className="purchase-workspace workspace-scrollable">
+        <main className="purchase-workspace workspace-scrollable expenses-workspace">
           <div style={{ display: "flex", flexDirection: "column", gap: "1.25rem", width: "100%", minWidth: 0 }}>
             {/* Header with Title, Description, and Actions */}
             <div className="panel-card" style={{ marginBottom: 0 }}>
@@ -7350,17 +7411,22 @@ export default function App() {
               </div>
             </div>
 
-            {/* Metric KPI Banner */}
+            {!expensesSummary ? (
+              <div className="panel-card" role="status">
+                {loadingExpenses ? "Loading expenses…" : "Expenses unavailable. Select Refresh to try again."}
+              </div>
+            ) : (
+            <>
             <div className="khata-summary-banner expenses-summary-banner">
               <div className="banner-metric">
-                <span className="banner-label">Total Operating Expenses Recorded</span>
+                <span className="banner-label">Total expenses · All records</span>
                 <div className="banner-amount">
-                  ₹{((expensesSummary?.totalAmountCents ?? 0) / 100).toLocaleString("en-IN", { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
+                  {formatCurrencyInr(expensesSummary?.totalExpenseCents ?? expensesSummary?.totalAmountCents)}
                 </div>
               </div>
               <div className="banner-badge-group">
                 <div className="banner-sub-pill">
-                  {expensesSummary?.expenses.length ?? 0} Recorded Vouchers
+                  {formatCountLabel(expensesSummary.expenses.length, "recorded voucher", "recorded vouchers")}
                 </div>
                 <div className="banner-sub-pill">
                   {(expensesSummary?.categories ?? []).length} Categories Available
@@ -7476,9 +7542,11 @@ export default function App() {
                                   ? "No expenses matched your filter criteria."
                                   : "No business expenses recorded yet."}
                               </div>
-                              <div style={{ fontSize: "0.8rem" }}>
-                                Click <strong>+ Record Expense</strong> above to record your first operational expense.
-                              </div>
+                              {!expenseSearchQuery && expenseCategoryFilter === "ALL" && (
+                                <div style={{ fontSize: "0.8rem" }}>
+                                  Select <strong>+ Record Expense</strong> above to record your first expense.
+                                </div>
+                              )}
                             </td>
                           </tr>
                         );
@@ -7519,7 +7587,7 @@ export default function App() {
                           </td>
                           <td>
                             <div style={{ fontSize: "0.82rem", color: "var(--text-primary)", whiteSpace: "nowrap" }}>
-                              👤 {item.userName || "Admin"}
+                              👤 {item.userName || item.userId}
                             </div>
                             <div style={{ fontSize: "0.7rem", color: "var(--text-tertiary)", fontFamily: "var(--font-mono)", overflowWrap: "anywhere" }}>
                               {item.userId}
@@ -7539,6 +7607,8 @@ export default function App() {
                 </table>
               </div>
             </section>
+            </>
+            )}
           </div>
         </main>
       )}
@@ -11535,7 +11605,7 @@ export default function App() {
       {/* PACKAGE B / FEATURE 2: MODALS - ADD EXPENSE FORM                                         */}
       {/* ======================================================================================== */}
       {showAddExpenseModal && (
-        <div className="modal-backdrop">
+        <div className="modal-backdrop expense-overlay">
           <div className="modal-dialog expense-modal-dialog" style={{ maxWidth: "520px" }}>
             <div className="modal-header">
               <div>
@@ -11547,6 +11617,7 @@ export default function App() {
                 className="btn-modal-close"
                 aria-label="Close modal"
                 onClick={() => setShowAddExpenseModal(false)}
+                disabled={preparingExpense}
               >
                 &times;
               </button>
@@ -11577,9 +11648,9 @@ export default function App() {
                       Amount (₹) <span className="label-required">* Mandatory</span>
                     </label>
                     <input
-                      type="number"
-                      step="0.01"
-                      min="0.01"
+                      type="text"
+                      inputMode="decimal"
+                      aria-label="Amount in rupees"
                       required
                       placeholder="0.00"
                       value={expenseAmountRupees}
@@ -11670,7 +11741,7 @@ export default function App() {
                   type="submit"
                   className="btn btn-primary"
                   style={{ background: "linear-gradient(135deg, #ec4899 0%, #be185d 100%)", borderColor: "#f472b6" }}
-                  disabled={preparingExpense || !expenseNameInput.trim() || !expenseAmountRupees || parseFloat(expenseAmountRupees) <= 0}
+                  disabled={preparingExpense || !expenseNameInput.trim() || !expenseAmountRupees.trim()}
                 >
                   {preparingExpense ? "Preparing..." : "Review Expense →"}
                 </button>
@@ -11684,7 +11755,7 @@ export default function App() {
       {/* PACKAGE B / FEATURE 2: MODALS - REVIEW EXPENSE QUOTE BOUNDARY                            */}
       {/* ======================================================================================== */}
       {preparedExpenseQuote && (
-        <div className="modal-backdrop">
+        <div className="modal-backdrop expense-overlay">
           <div className="modal-dialog expense-modal-dialog" style={{ maxWidth: "480px" }}>
             <div className="modal-header">
               <div>
@@ -11695,7 +11766,8 @@ export default function App() {
                 type="button"
                 className="btn-modal-close"
                 aria-label="Close modal"
-                onClick={() => setPreparedExpenseQuote(null)}
+                onClick={discardExpense}
+                disabled={confirmingExpense}
               >
                 &times;
               </button>
@@ -11750,7 +11822,7 @@ export default function App() {
               <button
                 type="button"
                 className="btn btn-secondary"
-                onClick={() => setPreparedExpenseQuote(null)}
+                onClick={discardExpense}
                 disabled={confirmingExpense}
               >
                 Cancel &amp; Discard
@@ -11773,7 +11845,7 @@ export default function App() {
       {/* PACKAGE B / FEATURE 2: MODALS - COMPLETED EXPENSE RECEIPT                                */}
       {/* ======================================================================================== */}
       {completedExpenseReceipt && (
-        <div className="modal-backdrop">
+        <div className="modal-backdrop expense-overlay">
           <div className="modal-dialog expense-modal-dialog" style={{ maxWidth: "460px" }}>
             <div className="modal-header">
               <div className="receipt-header">
@@ -11827,7 +11899,7 @@ export default function App() {
                 <div className="expense-review-row">
                   <span className="expense-review-label">Recorded By</span>
                   <span className="expense-review-val">
-                    {currentUser?.username || "Admin"}
+                    {completedExpenseReceipt.userName || completedExpenseReceipt.userId}
                   </span>
                 </div>
                 {completedExpenseReceipt.notes && (

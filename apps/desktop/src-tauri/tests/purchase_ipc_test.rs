@@ -279,10 +279,11 @@ fn test_04_session_bound_prepared_cache_isolation() {
     let prep_token = quote.preparation_token;
 
     // 2. User B (admin) attempts to confirm User A's token
-    session.set_identity(Some(admin));
+    let other_session = AuthSession::default();
+    other_session.set_identity(Some(admin));
     let err_cross_user = confirm_purchase_inner(
         &db,
-        &session,
+        &other_session,
         &cache,
         ConfirmPurchaseIpcInput {
             preparation_token: prep_token.clone(),
@@ -296,7 +297,6 @@ fn test_04_session_bound_prepared_cache_isolation() {
     );
 
     // 3. Verify User B's unauthorized attempt did NOT evict User A's token from cache
-    session.set_identity(Some(emp_purchases));
     let receipt = confirm_purchase_inner(
         &db,
         &session,
@@ -633,7 +633,7 @@ fn test_10_logout_session_invalidation() {
     let prep_token = quote.preparation_token;
 
     // 2. User logs out / session destroyed
-    session.logout(&cache);
+    desktop_lib::commands::logout_inner(&session).unwrap();
 
     // 3. Attempt confirmation with old token while logged out -> fails (Unauthenticated)
     let err_logged_out = confirm_purchase_inner(

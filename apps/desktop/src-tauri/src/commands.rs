@@ -1,5 +1,5 @@
 use crate::auth::{AuthenticatedIdentity, AuthorizationService, PermissionKey};
-use crate::db::math::calculate_line_total;
+use crate::db::math::{calculate_line_total, MAX_SAFE_PAISE};
 use crate::db::DatabaseManager;
 use crate::engine::{
     BusinessEngine, ConfirmPurchaseRequest, ConfirmSaleRequest, ConvertOrderToSaleRequest,
@@ -13,23 +13,28 @@ use argon2::password_hash::rand_core::{OsRng, RngCore};
 use rusqlite::params;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 // ================================================================================================
 // 1. SESSION & CACHE INFRASTRUCTURE
 // ================================================================================================
 
+type PendingEntries<T> = Arc<Mutex<HashMap<(String, String), T>>>;
+type SessionCaches = HashMap<usize, Box<dyn Fn(&str) + Send + Sync>>;
+
 /// Thread-safe active authentication session for the local Tauri application.
 /// Derived strictly on the backend — never accepted from client payload.
 pub struct AuthSession {
-    pub current_user: Mutex<Option<AuthenticatedIdentity>>,
+    current_user: Mutex<Option<AuthenticatedIdentity>>,
+    preparations: Mutex<SessionCaches>,
 }
 
 impl Default for AuthSession {
     fn default() -> Self {
         Self {
             current_user: Mutex::new(None),
+            preparations: Mutex::new(HashMap::new()),
         }
     }
 }
@@ -42,104 +47,33 @@ impl AuthSession {
             .ok_or_else(|| "Unauthenticated: No active user session".to_string())
     }
 
-    pub fn set_identity(&self, identity: Option<AuthenticatedIdentity>) {
-        if let Ok(mut guard) = self.current_user.lock() {
-            *guard = identity;
-        }
-    }
-
-    /// Explicitly terminates active session and purges any prepared purchases owned by this user.
-    pub fn logout(&self, cache: &PreparedPurchaseCache) {
-        if let Ok(mut guard) = self.current_user.lock() {
-            if let Some(user) = guard.take() {
-                cache.clear_for_user(user.user_id());
-            }
-        }
-    }
-
-    /// Explicitly terminates active session and purges any prepared sales owned by this user.
-    pub fn logout_sales(&self, cache: &PreparedSaleCache) {
-        if let Ok(mut guard) = self.current_user.lock() {
-            if let Some(user) = guard.take() {
-                cache.clear_for_user(user.user_id());
-            }
-        }
-    }
-
-    /// Explicitly terminates active session and purges any prepared customer payments owned by this user.
-    pub fn logout_customer_payments(&self, cache: &PreparedCustomerPaymentCache) {
-        if let Ok(mut guard) = self.current_user.lock() {
-            if let Some(user) = guard.take() {
-                cache.clear_for_user(user.user_id());
-            }
-        }
-    }
-
-    /// Explicitly terminates active session and purges any prepared supplier payments owned by this user.
-    pub fn logout_supplier_payments(&self, cache: &PreparedSupplierPaymentCache) {
-        if let Ok(mut guard) = self.current_user.lock() {
-            if let Some(user) = guard.take() {
-                cache.clear_for_user(user.user_id());
-            }
-        }
-    }
-
-    /// Explicitly terminates active session and purges any prepared expenses owned by this user.
-    pub fn logout_expenses(&self, cache: &PreparedExpenseCache) {
-        if let Ok(mut guard) = self.current_user.lock() {
-            if let Some(user) = guard.take() {
-                cache.clear_for_user(user.user_id());
-            }
-        }
-    }
-
-    /// Explicitly terminates active session and purges any prepared order conversions owned by this user.
-    pub fn logout_order_conversions(&self, cache: &PreparedOrderConversionCache) {
-        if let Ok(mut guard) = self.current_user.lock() {
-            if let Some(user) = guard.take() {
-                cache.clear_for_user(user.user_id());
-            }
-        }
-    }
-
-    /// Explicitly terminates active session and purges any prepared returns owned by this user.
-    pub fn logout_returns(&self, cache: &PreparedReturnCache) {
-        if let Ok(mut guard) = self.current_user.lock() {
-            if let Some(user) = guard.take() {
-                cache.clear_for_user(user.user_id());
-            }
-        }
-    }
-
-    /// Explicitly terminates active session and purges any prepared stock corrections owned by this user.
-    pub fn logout_stock_corrections(&self, cache: &PreparedStockCorrectionCache) {
-        if let Ok(mut guard) = self.current_user.lock() {
-            if let Some(user) = guard.take() {
-                cache.clear_for_user(user.user_id());
-            }
-        }
-    }
-
-    /// Explicitly terminates active session and purges all prepared purchases, sales, customer payments, order conversions, returns, and stock corrections owned by this user.
-    pub fn logout_all(
+    // Hold through insertion or commit so identity changes wait for in-flight work.
+    // Always acquire before SQLite. Never change identity while holding the DB lock.
+    fn preparation_guard<T: Send + 'static>(
         &self,
-        purchase_cache: &PreparedPurchaseCache,
-        sale_cache: &PreparedSaleCache,
-        payment_cache: &PreparedCustomerPaymentCache,
-        order_conversion_cache: &PreparedOrderConversionCache,
-        return_cache: &PreparedReturnCache,
-        stock_correction_cache: &PreparedStockCorrectionCache,
-    ) {
-        if let Ok(mut guard) = self.current_user.lock() {
-            if let Some(user) = guard.take() {
-                purchase_cache.clear_for_user(user.user_id());
-                sale_cache.clear_for_user(user.user_id());
-                payment_cache.clear_for_user(user.user_id());
-                order_conversion_cache.clear_for_user(user.user_id());
-                return_cache.clear_for_user(user.user_id());
-                stock_correction_cache.clear_for_user(user.user_id());
+        entries: &PendingEntries<T>,
+    ) -> Result<MutexGuard<'_, SessionCaches>, String> {
+        let mut caches = self.preparations.lock().map_err(|e| e.to_string())?;
+        caches.entry(Arc::as_ptr(entries) as usize).or_insert_with(|| {
+            let entries = Arc::clone(entries);
+            Box::new(move |owner| {
+                entries.lock().unwrap_or_else(|e| e.into_inner())
+                    .retain(|(uid, _), _| uid != owner);
+            })
+        });
+        Ok(caches)
+    }
+
+    pub fn set_identity(&self, identity: Option<AuthenticatedIdentity>) {
+        let mut caches = self.preparations.lock().unwrap_or_else(|e| e.into_inner());
+        let mut current = self.current_user.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(user) = current.as_ref() {
+            for purge in caches.values() {
+                purge(user.user_id());
             }
         }
+        caches.clear();
+        *current = identity;
     }
 }
 
@@ -159,13 +93,13 @@ pub struct CachedPreparedPurchase {
 /// Bound strictly to session ownership: keyed by (owner_user_id, preparation_token).
 /// Single-use lifecycle: consumed on confirmation; evicted on logout.
 pub struct PreparedPurchaseCache {
-    pub entries: Mutex<HashMap<(String, String), CachedPreparedPurchase>>,
+    pub entries: PendingEntries<CachedPreparedPurchase>,
 }
 
 impl Default for PreparedPurchaseCache {
     fn default() -> Self {
         Self {
-            entries: Mutex::new(HashMap::new()),
+            entries: Arc::default(),
         }
     }
 }
@@ -197,13 +131,13 @@ pub struct CachedPreparedSale {
 /// Bound strictly to session ownership: keyed by (owner_user_id, preparation_token).
 /// Single-use lifecycle: consumed on confirmation; evicted on logout.
 pub struct PreparedSaleCache {
-    pub entries: Mutex<HashMap<(String, String), CachedPreparedSale>>,
+    pub entries: PendingEntries<CachedPreparedSale>,
 }
 
 impl Default for PreparedSaleCache {
     fn default() -> Self {
         Self {
-            entries: Mutex::new(HashMap::new()),
+            entries: Arc::default(),
         }
     }
 }
@@ -236,13 +170,13 @@ pub struct CachedPreparedCustomerPayment {
 /// Bound strictly to session ownership: keyed by (owner_user_id, preparation_token).
 /// Single-use lifecycle: consumed on confirmation; evicted on logout.
 pub struct PreparedCustomerPaymentCache {
-    pub entries: Mutex<HashMap<(String, String), CachedPreparedCustomerPayment>>,
+    pub entries: PendingEntries<CachedPreparedCustomerPayment>,
 }
 
 impl Default for PreparedCustomerPaymentCache {
     fn default() -> Self {
         Self {
-            entries: Mutex::new(HashMap::new()),
+            entries: Arc::default(),
         }
     }
 }
@@ -275,13 +209,13 @@ pub struct CachedPreparedSupplierPayment {
 /// Bound strictly to session ownership: keyed by (owner_user_id, preparation_token).
 /// Single-use lifecycle: consumed on confirmation; evicted on logout.
 pub struct PreparedSupplierPaymentCache {
-    pub entries: Mutex<HashMap<(String, String), CachedPreparedSupplierPayment>>,
+    pub entries: PendingEntries<CachedPreparedSupplierPayment>,
 }
 
 impl Default for PreparedSupplierPaymentCache {
     fn default() -> Self {
         Self {
-            entries: Mutex::new(HashMap::new()),
+            entries: Arc::default(),
         }
     }
 }
@@ -312,13 +246,13 @@ pub struct CachedPreparedExpense {
 /// Bound strictly to session ownership: keyed by (owner_user_id, preparation_token).
 /// Single-use lifecycle: consumed on confirmation; evicted on logout.
 pub struct PreparedExpenseCache {
-    pub entries: Mutex<HashMap<(String, String), CachedPreparedExpense>>,
+    pub entries: PendingEntries<CachedPreparedExpense>,
 }
 
 impl Default for PreparedExpenseCache {
     fn default() -> Self {
         Self {
-            entries: Mutex::new(HashMap::new()),
+            entries: Arc::default(),
         }
     }
 }
@@ -352,13 +286,13 @@ pub struct CachedPreparedOrderConversion {
 /// Bound strictly to session ownership: keyed by (owner_user_id, preparation_token).
 /// Single-use lifecycle: consumed on confirmation; evicted on logout.
 pub struct PreparedOrderConversionCache {
-    pub entries: Mutex<HashMap<(String, String), CachedPreparedOrderConversion>>,
+    pub entries: PendingEntries<CachedPreparedOrderConversion>,
 }
 
 impl Default for PreparedOrderConversionCache {
     fn default() -> Self {
         Self {
-            entries: Mutex::new(HashMap::new()),
+            entries: Arc::default(),
         }
     }
 }
@@ -402,13 +336,13 @@ pub struct CachedPreparedReturn {
 /// Bound strictly to session ownership: keyed by (owner_user_id, preparation_token).
 /// Single-use lifecycle: consumed on confirmation; evicted on logout.
 pub struct PreparedReturnCache {
-    pub entries: Mutex<HashMap<(String, String), CachedPreparedReturn>>,
+    pub entries: PendingEntries<CachedPreparedReturn>,
 }
 
 impl Default for PreparedReturnCache {
     fn default() -> Self {
         Self {
-            entries: Mutex::new(HashMap::new()),
+            entries: Arc::default(),
         }
     }
 }
@@ -444,13 +378,13 @@ pub struct CachedPreparedStockCorrection {
 /// Bound strictly to session ownership: keyed by (owner_user_id, preparation_token).
 /// Single-use lifecycle: consumed on confirmation; evicted on logout.
 pub struct PreparedStockCorrectionCache {
-    pub entries: Mutex<HashMap<(String, String), CachedPreparedStockCorrection>>,
+    pub entries: PendingEntries<CachedPreparedStockCorrection>,
 }
 
 impl Default for PreparedStockCorrectionCache {
     fn default() -> Self {
         Self {
-            entries: Mutex::new(HashMap::new()),
+            entries: Arc::default(),
         }
     }
 }
@@ -1712,6 +1646,7 @@ pub fn prepare_purchase_inner(
     cache: &PreparedPurchaseCache,
     input: PreparePurchaseIpcInput,
 ) -> Result<PreparedPurchaseQuote, String> {
+    let _guard = session.preparation_guard(&cache.entries)?;
     let identity = session.get_identity()?;
 
     if input.items.is_empty() {
@@ -1913,6 +1848,7 @@ pub fn confirm_purchase_inner(
     cache: &PreparedPurchaseCache,
     input: ConfirmPurchaseIpcInput,
 ) -> Result<PurchaseReceipt, String> {
+    let _guard = session.preparation_guard(&cache.entries)?;
     let identity = session.get_identity()?;
 
     // 1. Race-Safe Single-Use Consumption:
@@ -2421,6 +2357,7 @@ pub fn prepare_sale_inner(
     cache: &PreparedSaleCache,
     input: PrepareSaleIpcInput,
 ) -> Result<PreparedSaleQuote, String> {
+    let _guard = session.preparation_guard(&cache.entries)?;
     let identity = session.get_identity()?;
 
     if input.items.is_empty() {
@@ -2706,6 +2643,7 @@ pub fn confirm_sale_inner(
     cache: &PreparedSaleCache,
     input: ConfirmSaleIpcInput,
 ) -> Result<SaleReceipt, String> {
+    let _guard = session.preparation_guard(&cache.entries)?;
     let identity = session.get_identity()?;
 
     // 1. Race-Safe Single-Use Consumption:
@@ -3192,6 +3130,7 @@ pub fn prepare_customer_payment_inner(
     cache: &PreparedCustomerPaymentCache,
     input: PrepareCustomerPaymentIpcInput,
 ) -> Result<PreparedCustomerPaymentQuote, String> {
+    let _guard = session.preparation_guard(&cache.entries)?;
     let identity = session.get_identity()?;
 
     if input.amount_cents <= 0 {
@@ -3294,6 +3233,7 @@ pub fn confirm_customer_payment_inner(
     cache: &PreparedCustomerPaymentCache,
     input: ConfirmCustomerPaymentIpcInput,
 ) -> Result<CustomerPaymentReceipt, String> {
+    let _guard = session.preparation_guard(&cache.entries)?;
     let identity = session.get_identity()?;
 
     // 1. Single-use consumption
@@ -3532,6 +3472,7 @@ pub fn prepare_supplier_payment_inner(
     cache: &PreparedSupplierPaymentCache,
     input: PrepareSupplierPaymentIpcInput,
 ) -> Result<PreparedSupplierPaymentQuote, String> {
+    let _guard = session.preparation_guard(&cache.entries)?;
     let identity = session.get_identity()?;
 
     if input.amount_cents <= 0 {
@@ -3634,6 +3575,7 @@ pub fn confirm_supplier_payment_inner(
     cache: &PreparedSupplierPaymentCache,
     input: ConfirmSupplierPaymentIpcInput,
 ) -> Result<SupplierPaymentReceipt, String> {
+    let _guard = session.preparation_guard(&cache.entries)?;
     let identity = session.get_identity()?;
 
     // 1. Single-use consumption
@@ -3786,7 +3728,8 @@ pub fn normalize_expense_category(cat: &str) -> Result<String, String> {
 
 pub fn validate_expense_date(date_str: &str) -> Result<(), String> {
     let parts: Vec<&str> = date_str.split('-').collect();
-    if parts.len() != 3 || parts[0].len() != 4 || parts[1].len() != 2 || parts[2].len() != 2 {
+    if parts.iter().any(|p| !p.bytes().all(|b| b.is_ascii_digit()))
+        || parts.len() != 3 || parts[0].len() != 4 || parts[1].len() != 2 || parts[2].len() != 2 {
         return Err("Expense date must be in YYYY-MM-DD format".to_string());
     }
     let year: i32 = parts[0].parse().map_err(|_| "Invalid year in expense date".to_string())?;
@@ -3820,7 +3763,9 @@ pub fn validate_expense_time(time_str: &str) -> Result<String, String> {
         return Err("Expense time cannot be empty".to_string());
     }
     let parts: Vec<&str> = trimmed.split(':').collect();
-    if parts.len() != 2 && parts.len() != 3 {
+    if !(2..=3).contains(&parts.len())
+        || parts.iter().any(|p| p.len() != 2 || !p.bytes().all(|b| b.is_ascii_digit()))
+    {
         return Err("Expense time must be in HH:MM or HH:MM:SS format".to_string());
     }
     let hours: u32 = parts[0].parse().map_err(|_| "Invalid hours in expense time".to_string())?;
@@ -3891,7 +3836,13 @@ pub fn get_expenses_summary_inner(
             })?
             .collect::<Result<Vec<_>, _>>()?;
 
-        let total_amount_cents = expenses.iter().map(|e| e.amount_cents).sum();
+        let total_amount_cents = expenses.iter().try_fold(0_i64, |sum, e| {
+            sum.checked_add(e.amount_cents)
+                .filter(|n| n.unsigned_abs() <= MAX_SAFE_PAISE as u64)
+                .ok_or_else(|| crate::db::operations::BusinessError::DatabaseError(
+                    "Expense total exceeds the exact display range".into(),
+                ))
+        })?;
         let total_count = expenses.len() as i64;
         let categories = VALID_EXPENSE_CATEGORIES.iter().map(|s| s.to_string()).collect();
 
@@ -3912,6 +3863,7 @@ pub fn prepare_expense_inner(
     cache: &PreparedExpenseCache,
     input: PrepareExpenseIpcInput,
 ) -> Result<PreparedExpenseQuote, String> {
+    let _guard = session.preparation_guard(&cache.entries)?;
     let identity = session.get_identity()?;
 
     let trimmed_name = input.expense_name.trim();
@@ -3923,6 +3875,9 @@ pub fn prepare_expense_inner(
         return Err("Expense amount must be strictly positive".to_string());
     }
 
+    if input.amount_cents > MAX_SAFE_PAISE {
+        return Err("Expense amount exceeds the exact display range".into());
+    }
     let norm_category = normalize_expense_category(&input.category)?;
     validate_expense_date(&input.expense_date)?;
     let norm_time = validate_expense_time(&input.expense_time)?;
@@ -3933,13 +3888,7 @@ pub fn prepare_expense_inner(
         .with_connection(|conn| {
             AuthorizationService::authorize(conn, &identity, PermissionKey::Expenses.as_str())?;
 
-            let expense_id = format!(
-                "exp_{}",
-                SystemTime::now()
-                    .duration_since(UNIX_EPOCH)
-                    .unwrap()
-                    .as_nanos()
-            );
+            let expense_id = format!("exp_{:016x}{:016x}", OsRng.next_u64(), OsRng.next_u64());
 
             let engine_req = RecordExpenseRequest {
                 expense_id: expense_id.clone(),
@@ -3994,6 +3943,7 @@ pub fn confirm_expense_inner(
     cache: &PreparedExpenseCache,
     input: ConfirmExpenseIpcInput,
 ) -> Result<ExpenseReceipt, String> {
+    let _guard = session.preparation_guard(&cache.entries)?;
     let identity = session.get_identity()?;
 
     // 1. Single-use consumption
@@ -4069,6 +4019,27 @@ pub fn confirm_expense_inner(
         Ok(receipt)
     })
     .map_err(|e| e.to_string())
+}
+
+pub fn cancel_expense_inner(
+    session: &AuthSession,
+    cache: &PreparedExpenseCache,
+    input: ConfirmExpenseIpcInput,
+) -> Result<(), String> {
+    let _guard = session.preparation_guard(&cache.entries)?;
+    let identity = session.get_identity()?;
+    cache.entries.lock().map_err(|e| e.to_string())?
+        .remove(&(identity.user_id().to_string(), input.preparation_token));
+    Ok(())
+}
+
+#[tauri::command]
+pub fn cancel_expense(
+    session: tauri::State<AuthSession>,
+    cache: tauri::State<PreparedExpenseCache>,
+    input: ConfirmExpenseIpcInput,
+) -> Result<(), String> {
+    cancel_expense_inner(&session, &cache, input)
 }
 
 #[tauri::command]
@@ -5143,6 +5114,7 @@ pub fn prepare_order_conversion_inner(
     cache: &PreparedOrderConversionCache,
     input: PrepareOrderConversionIpcInput,
 ) -> Result<PreparedOrderConversionQuote, String> {
+    let _guard = session.preparation_guard(&cache.entries)?;
     let identity = session.get_identity()?;
 
     let mode = input.settlement_mode.trim().to_uppercase();
@@ -5375,6 +5347,7 @@ pub fn confirm_order_conversion_inner(
     cache: &PreparedOrderConversionCache,
     input: ConfirmOrderConversionIpcInput,
 ) -> Result<SaleReceipt, String> {
+    let _guard = session.preparation_guard(&cache.entries)?;
     let identity = session.get_identity()?;
 
     let cached = {
@@ -5993,6 +5966,7 @@ pub fn prepare_customer_return_inner(
     cache: &PreparedReturnCache,
     input: PrepareCustomerReturnIpcInput,
 ) -> Result<PreparedCustomerReturnQuote, String> {
+    let _guard = session.preparation_guard(&cache.entries)?;
     let identity = session.get_identity()?;
 
     if input.items.is_empty() {
@@ -6240,6 +6214,7 @@ pub fn confirm_customer_return_inner(
     cache: &PreparedReturnCache,
     input: ConfirmCustomerReturnIpcInput,
 ) -> Result<CustomerReturnReceipt, String> {
+    let _guard = session.preparation_guard(&cache.entries)?;
     let identity = session.get_identity()?;
 
     let cached = {
@@ -6567,6 +6542,7 @@ pub fn prepare_supplier_return_inner(
     cache: &PreparedReturnCache,
     input: PrepareSupplierReturnIpcInput,
 ) -> Result<PreparedSupplierReturnQuote, String> {
+    let _guard = session.preparation_guard(&cache.entries)?;
     let identity = session.get_identity()?;
 
     if input.items.is_empty() {
@@ -6790,6 +6766,7 @@ pub fn confirm_supplier_return_inner(
     cache: &PreparedReturnCache,
     input: ConfirmSupplierReturnIpcInput,
 ) -> Result<SupplierReturnReceipt, String> {
+    let _guard = session.preparation_guard(&cache.entries)?;
     let identity = session.get_identity()?;
 
     let cached = {
@@ -7313,6 +7290,7 @@ pub fn prepare_stock_correction_inner(
     cache: &PreparedStockCorrectionCache,
     input: PrepareStockCorrectionPayload,
 ) -> Result<PreparedStockCorrectionQuoteDto, String> {
+    let _guard = session.preparation_guard(&cache.entries)?;
     let identity = session.get_identity()?;
 
     // 1. Authorize: Admin role strictly required for physical stock correction
@@ -7414,6 +7392,7 @@ pub fn confirm_stock_correction_inner(
     cache: &PreparedStockCorrectionCache,
     input: ConfirmStockCorrectionPayload,
 ) -> Result<StockCorrectionReceiptDto, String> {
+    let _guard = session.preparation_guard(&cache.entries)?;
     let identity = session.get_identity()?;
 
     if identity.role() != crate::auth::Role::Admin {
@@ -8188,7 +8167,7 @@ pub fn create_initial_admin_inner(
         return Err("Passwords do not match".to_string());
     }
 
-    db.with_connection(|conn| {
+    let identity = db.with_connection(|conn| {
         // Authoritative backend check: reject if an Admin already exists
         let admin_count: i64 = conn.query_row(
             "SELECT COUNT(*) FROM users WHERE role = 'ADMIN'",
@@ -8226,19 +8205,19 @@ pub fn create_initial_admin_inner(
             other => crate::db::operations::BusinessError::DatabaseError(other.to_string()),
         })?;
 
-        // Immediately establish authenticated session for the new initial admin
-        session.set_identity(Some(identity.clone()));
-
-        Ok(AuthenticatedUserDto {
-            user_id: identity.user_id().to_string(),
-            username: identity.username().to_string(),
-            role: identity.role().as_str().to_string(),
-        })
+        Ok(identity)
     })
     .map_err(|e| match e {
         crate::db::operations::BusinessError::DatabaseError(msg) => msg,
         other => other.to_string(),
-    })
+    })?;
+    let user = AuthenticatedUserDto {
+        user_id: identity.user_id().to_string(),
+        username: identity.username().to_string(),
+        role: identity.role().as_str().to_string(),
+    };
+    session.set_identity(Some(identity));
+    Ok(user)
 }
 
 pub fn login_inner(
@@ -8254,7 +8233,7 @@ pub fn login_inner(
         return Err("Password cannot be empty".to_string());
     }
 
-    db.with_connection(|conn| {
+    let identity = db.with_connection(|conn| {
         let identity = crate::auth::AuthService::authenticate(conn, trimmed_user, &input.password)
             .map_err(|e| match e {
                 crate::auth::AuthError::InvalidCredentials => {
@@ -8270,18 +8249,19 @@ pub fn login_inner(
                 other => crate::db::operations::BusinessError::DatabaseError(other.to_string()),
             })?;
 
-        session.set_identity(Some(identity.clone()));
-
-        Ok(AuthenticatedUserDto {
-            user_id: identity.user_id().to_string(),
-            username: identity.username().to_string(),
-            role: identity.role().as_str().to_string(),
-        })
+        Ok(identity)
     })
     .map_err(|e| match e {
         crate::db::operations::BusinessError::DatabaseError(msg) => msg,
         other => other.to_string(),
-    })
+    })?;
+    let user = AuthenticatedUserDto {
+        user_id: identity.user_id().to_string(),
+        username: identity.username().to_string(),
+        role: identity.role().as_str().to_string(),
+    };
+    session.set_identity(Some(identity));
+    Ok(user)
 }
 
 pub fn logout_inner(session: &AuthSession) -> Result<(), String> {

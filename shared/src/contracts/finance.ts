@@ -32,7 +32,7 @@ export interface PrepareExpenseIpcInput {
   amountCents: number;
   category: string;
   expenseDate: string;
-  expenseTime?: string | null;
+  expenseTime: string;
   notes?: string | null;
 }
 

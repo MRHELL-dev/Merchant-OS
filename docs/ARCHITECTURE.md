@@ -66,6 +66,6 @@ All state-changing financial and inventory workflows follow a strict **Prepare â
 ## 4. Security Boundaries
 
 - **Session & RBAC Isolation:** Every IPC command checks `AuthSession::get_identity()` and `AuthorizationService::authorize()` against explicit `PermissionKey` grants.
-- **Anti-Replay & Session Binding:** Preparation tokens cannot be reused or confirmed by a different user session, and caches are cleared on logout.
+- **Anti-Replay & Session Binding:** Preparation tokens cannot be reused or confirmed by a different user session, and the active session clears registered caches whenever its identity is replaced or removed. Prepare and confirm hold the session preparation guard until insertion or completion. Acquire the guard before the database lock and release the database lock before changing identity. Expense cancellation removes the userâ€™s quote without writing to SQLite.
 - **No Client-Trusted Totals:** Prices, totals, balances, and sequential voucher numbers are computed or revalidated authoritatively on the Rust backend.
 - **Backup Path Containment:** Backup filenames are sanitized and canonicalized to prevent path traversal and symlink escapes.

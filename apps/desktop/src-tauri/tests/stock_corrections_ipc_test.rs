@@ -525,7 +525,7 @@ fn test_14_logout_cache_invalidation() {
     .unwrap();
 
     // Explicit logout clears stock corrections for this user
-    session.logout_stock_corrections(&cache);
+    desktop_lib::commands::logout_inner(&session).unwrap();
 
     // Confirmation now fails
     session.set_identity(Some(admin.clone()));

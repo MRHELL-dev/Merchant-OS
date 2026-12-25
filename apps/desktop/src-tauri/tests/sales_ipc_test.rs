@@ -497,13 +497,14 @@ fn test_06_session_bound_cache_isolation() {
     )
     .expect("Prepare failed");
 
-    // 2. Switch session to emp_sales
-    session.set_identity(Some(emp_sales));
+    // 2. Keep the original session active while another user attempts confirmation.
+    let other_session = AuthSession::default();
+    other_session.set_identity(Some(emp_sales));
 
     // 3. emp_sales attempts to confirm admin's prepared token -> must be rejected
     let stolen_res = confirm_sale_inner(
         &db,
-        &session,
+        &other_session,
         &cache,
         ConfirmSaleIpcInput {
             preparation_token: quote.preparation_token.clone(),
@@ -517,8 +518,7 @@ fn test_06_session_bound_cache_isolation() {
         err
     );
 
-    // 4. Switch back to admin -> confirmation succeeds
-    session.set_identity(Some(admin));
+    // 4. The original admin session can still confirm its own quote.
     let admin_res = confirm_sale_inner(
         &db,
         &session,
@@ -801,7 +801,7 @@ fn test_11_logout_cache_invalidation() {
     .expect("Prepare failed");
 
     // Merchant logs out
-    session.logout_sales(&cache);
+    desktop_lib::commands::logout_inner(&session).unwrap();
 
     // Merchant logs back in
     session.set_identity(Some(admin));

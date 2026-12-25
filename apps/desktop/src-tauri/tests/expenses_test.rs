@@ -16,7 +16,17 @@ fn setup_test_context() -> (
     desktop_lib::auth::AuthenticatedIdentity,
     desktop_lib::auth::AuthenticatedIdentity,
 ) {
-    let db = DatabaseManager::open_in_memory().expect("Failed to open test database");
+    setup_with_db(DatabaseManager::open_in_memory().unwrap())
+}
+
+fn setup_with_db(db: DatabaseManager) -> (
+    DatabaseManager,
+    AuthSession,
+    PreparedExpenseCache,
+    desktop_lib::auth::AuthenticatedIdentity,
+    desktop_lib::auth::AuthenticatedIdentity,
+    desktop_lib::auth::AuthenticatedIdentity,
+) {
     let session = AuthSession::default();
     let cache = PreparedExpenseCache::default();
 
@@ -685,6 +695,23 @@ fn test_expenses_do_not_alter_sales_purchases_outstanding_or_inventory() {
     assert_eq!(base_cust_cred, 250000);
     assert_eq!(base_stock, 42000);
 
+    // Fail on any write, including edits that preserve counts or balances.
+    db.with_connection(|conn| {
+        for table in [
+            "sales", "sale_items", "purchases", "purchase_items", "products", "inventory",
+            "stock_movements", "stock_corrections", "supplier_ledger", "customer_ledger",
+            "payments", "returns", "return_items", "suppliers", "customers",
+        ] {
+            for action in ["INSERT", "UPDATE", "DELETE"] {
+                conn.execute_batch(&format!(
+                    "CREATE TEMP TRIGGER guard_{table}_{action} BEFORE {action} ON {table}
+                     BEGIN SELECT RAISE(ABORT, 'Unexpected {action} on {table}'); END;"
+                ))?;
+            }
+        }
+        Ok(())
+    }).unwrap();
+
     // Record an expense
     let prep = prepare_expense_inner(
         &db,
@@ -851,4 +878,114 @@ fn test_multiple_expenses_recorded_independently_and_summary_list_correct() {
     assert_eq!(r1_item.user_name.as_deref(), Some("admin_test"));
     assert_eq!(r1_item.category, "ELECTRICITY");
     assert_eq!(r1_item.amount_cents, 750000);
+}
+
+fn expense() -> PrepareExpenseIpcInput {
+    PrepareExpenseIpcInput {
+        expense_name: "  चाय  ".into(),
+        amount_cents: 29,
+        category: "tea snacks".into(),
+        expense_date: "2028-02-29".into(),
+        expense_time: "08:05:03".into(),
+        notes: None,
+    }
+}
+
+fn token(value: &str) -> ConfirmExpenseIpcInput {
+    ConfirmExpenseIpcInput { preparation_token: value.into() }
+}
+
+#[test]
+fn session_change_cancellation_and_revocation_invalidate_quotes() {
+    use desktop_lib::commands::{cancel_expense_inner, logout_inner};
+    let (db, session, cache, admin, employee, _) = setup_test_context();
+    session.set_identity(Some(admin.clone()));
+    let prepare = || prepare_expense_inner(&db, &session, &cache, expense()).unwrap().preparation_token;
+    let rejected = |key: &str| assert!(confirm_expense_inner(&db, &session, &cache, token(key)).is_err());
+
+    let cancelled = prepare();
+    cancel_expense_inner(&session, &cache, token(&cancelled)).unwrap();
+    rejected(&cancelled);
+
+    // A single runtime logout must purge multiple registered caches together.
+    use desktop_lib::commands::{
+        prepare_supplier_payment_inner, PrepareSupplierPaymentIpcInput, PreparedSupplierPaymentCache,
+    };
+    let supplier_cache = PreparedSupplierPaymentCache::default();
+    prepare_supplier_payment_inner(&db, &session, &supplier_cache, PrepareSupplierPaymentIpcInput {
+        supplier_id: "supp_base".into(),
+        amount_cents: 100,
+        payment_method: "CASH".into(),
+        notes: None,
+    }).unwrap();
+    assert_eq!(supplier_cache.entries.lock().unwrap().len(), 1);
+    let stale = prepare();
+    logout_inner(&session).unwrap();
+    assert!(cache.entries.lock().unwrap().is_empty());
+    assert!(supplier_cache.entries.lock().unwrap().is_empty());
+    rejected(&stale);
+    session.set_identity(Some(admin.clone()));
+    rejected(&stale);
+    let switched = prepare();
+    session.set_identity(Some(employee.clone()));
+    rejected(&switched);
+    rejected(&stale);
+
+    let revoked = prepare();
+    db.with_connection(|conn| {
+        AuthService::set_employee_permission(conn, &admin, employee.user_id(), "EXPENSES", false)?;
+        Ok(())
+    }).unwrap();
+    rejected(&revoked);
+    session.set_identity(Some(admin));
+    assert_eq!(get_expenses_summary_inner(&db, &session).unwrap().total_count, 0);
+}
+
+#[test]
+fn concurrent_confirm_commits_once_and_survives_reopen() {
+    use desktop_lib::commands::get_unified_transactions_inner;
+    let path = std::env::temp_dir().join(format!("expense-{}-{}.sqlite", std::process::id(),
+        std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
+    let (db, session, cache, admin, _, _) = setup_with_db(DatabaseManager::open_desktop(&path).unwrap());
+    session.set_identity(Some(admin));
+    let quote = prepare_expense_inner(&db, &session, &cache, expense()).unwrap();
+    let confirm = || confirm_expense_inner(&db, &session, &cache, token(&quote.preparation_token));
+    std::thread::scope(|scope| {
+        let first = scope.spawn(confirm);
+        let second = scope.spawn(confirm);
+        assert_ne!(first.join().unwrap().is_ok(), second.join().unwrap().is_ok());
+    });
+    drop(db);
+    let db = DatabaseManager::open_desktop(&path).unwrap();
+    let summary = get_expenses_summary_inner(&db, &session).unwrap();
+    assert_eq!(summary.total_amount_cents, 29);
+    assert_eq!(summary.total_count, 1);
+    assert_eq!(summary.expenses[0].expense_name, "चाय");
+    let history = get_unified_transactions_inner(&db, &session).unwrap();
+    assert_eq!(history.total_expenses_cents, 29);
+    assert_eq!(history.transactions.iter().filter(|t| t.transaction_type == "EXPENSE" && t.id == quote.expense_id).count(), 1);
+    drop(db);
+    std::fs::remove_file(path).unwrap();
+}
+
+#[test]
+fn invalid_inputs_and_audit_failure_leave_no_expense() {
+    let (db, session, cache, admin, _, _) = setup_test_context();
+    session.set_identity(Some(admin));
+    for invalid in [
+        PrepareExpenseIpcInput { expense_date: "2027-02-29".into(), ..expense() },
+        PrepareExpenseIpcInput { expense_time: "8:5".into(), ..expense() },
+        PrepareExpenseIpcInput { amount_cents: 1_i64 << 53, ..expense() },
+    ] {
+        assert!(prepare_expense_inner(&db, &session, &cache, invalid).is_err());
+    }
+    db.with_connection(|conn| {
+        conn.execute_batch("CREATE TEMP TRIGGER fail_expense_audit BEFORE INSERT ON audit_logs
+            WHEN NEW.action = 'EXPENSE_RECORDED' BEGIN SELECT RAISE(ABORT, 'audit failure'); END;")?;
+        Ok(())
+    }).unwrap();
+    let quote = prepare_expense_inner(&db, &session, &cache, expense()).unwrap();
+    let result = confirm_expense_inner(&db, &session, &cache, token(&quote.preparation_token));
+    assert!(result.unwrap_err().contains("audit failure"));
+    assert_eq!(get_expenses_summary_inner(&db, &session).unwrap().total_count, 0);
 }

@@ -4,9 +4,9 @@
   "private": true,
   "type": "module",
   "scripts": {
-    "test": "node --test dist/contracts.test.js",
+    "test": "node --test dist/contracts.test.js expense-currency.test.mjs",
     "typecheck": "tsc --noEmit",
-    "build": "tsc"
+    "build": "tsc && tsc ../apps/desktop/src/utils/currency-display.ts --target ES2022 --module ESNext --skipLibCheck --outDir dist"
   },
   "dependencies": {
     "@merchant-os/shared": "*",

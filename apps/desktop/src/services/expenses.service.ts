@@ -49,7 +49,12 @@ export async function confirmExpense(
   return invoke<ExpenseReceipt>("confirm_expense", { input });
 }
 
+export function cancelExpense(input: ConfirmExpenseIpcInput): Promise<void> {
+  return invoke<void>("cancel_expense", { input });
+}
+
 export const expensesService = {
+  cancelExpense,
   getExpensesSummary,
   prepareExpense,
   confirmExpense,

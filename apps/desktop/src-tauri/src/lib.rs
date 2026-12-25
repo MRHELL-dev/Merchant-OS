@@ -302,6 +302,7 @@ pub fn run() {
             commands::get_expenses_summary,
             commands::prepare_expense,
             commands::confirm_expense,
+            commands::cancel_expense,
             // PACKAGE B / FEATURE 3 Unified Sales & Purchase History Commands
             commands::get_unified_transactions,
             commands::get_sale_detail,

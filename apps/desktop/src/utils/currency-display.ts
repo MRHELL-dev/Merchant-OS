@@ -9,6 +9,11 @@ const inrCurrencyFormatter = new Intl.NumberFormat("en-IN", {
  */
 export function formatCurrencyInr(cents: number | null | undefined): string {
   const safeCents = typeof cents === "number" && Number.isFinite(cents) ? cents : 0;
+  if (Number.isSafeInteger(safeCents) && Math.abs(safeCents) >= 2 ** 52) {
+    const digits = Math.abs(safeCents).toString();
+    const whole = Number(digits.slice(0, -2)).toLocaleString("en-IN");
+    return (safeCents < 0 ? "-" : "") + "₹" + whole + "." + digits.slice(-2);
+  }
   const sign = safeCents < 0 ? "-" : "";
   return `${sign}₹${inrCurrencyFormatter.format(Math.abs(safeCents) / 100)}`;
 }
@@ -43,4 +48,13 @@ export function formatLineTotalInr(
   const safeQty = typeof quantityMillie === "number" && Number.isFinite(quantityMillie) ? quantityMillie : 0;
   const safePrice = typeof unitPriceCents === "number" && Number.isFinite(unitPriceCents) ? unitPriceCents : 0;
   return formatCurrencyInr(Math.round((safeQty * safePrice) / 1000));
+}
+
+// Parse decimal digits directly. Grouped paste must use valid Indian grouping.
+export function parseExpensePaise(value: string): number | null {
+  const match = /^(\d+|\d{1,2}(?:,\d{2})*,\d{3})?(?:\.(\d{1,2}))?$/.exec(value.trim());
+  if (!match) return null;
+  const whole = (match[1] || "0").replaceAll(",", "");
+  const paise = Number(whole + (match[2] || "").padEnd(2, "0"));
+  return Number.isSafeInteger(paise) && paise > 0 ? paise : null;
 }

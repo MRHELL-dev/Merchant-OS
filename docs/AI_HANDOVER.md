@@ -35,8 +35,8 @@ Merchant OS is an **offline-first retail operating system** built with **Tauri 2
 
 ## 3. Completed Phases & Current Roadmap
 
-- **Completed:** 7.1–7.2E (Android setup/scaffold), **7.5A** (Product Management), **7.5B** (Inventory Management), **7.5C** (Sales & Checkout), **7.5D** (Purchase Management & Supplier Payments), **7.5E** (Customer Credits), **7.6 + Follow-up** (Returns Management with original sale/purchase linking and cumulative returnable quantity validation).
-- **Pending:** **7.7** (Expenses Management), **7.8** (Reports & Analytics), **7.9** (Backup & Restore), plus physical-device Android testing, camera barcode scanning, receipt printing, release signing, and iOS.
+- **Completed:** 7.1–7.2E (Android setup/scaffold), **7.5A** (Product Management), **7.5B** (Inventory Management), **7.5C** (Sales & Checkout), **7.5D** (Purchase Management & Supplier Payments), **7.5E** (Customer Credits), **7.6 + Follow-up** (Returns Management with original sale/purchase linking and cumulative returnable quantity validation), **7.7** ([Expenses Management](reviews/PHASE-7.7-EXPENSES-VERIFICATION.md)).
+- **Pending:** **7.8** (Reports & Analytics), **7.9** (Backup & Restore), plus physical-device Android testing, camera barcode scanning, receipt printing, release signing, and iOS.
 
 ---
 
@@ -58,7 +58,7 @@ Merchant OS is an **offline-first retail operating system** built with **Tauri 2
 
 ## 5. Known Limitations
 
-- **Emulator vs. Physical Device:** Phases 7.5A–7.6 Follow-up were verified offline on the `Medium_Phone_API_37.0` Android emulator because no physical Android device was connected via ADB.
+- **Emulator vs. Physical Device:** Phases 7.5A–7.6 Follow-up were verified offline on the `Medium_Phone_API_37.0` Android emulator because no physical Android device was connected via ADB. Phase 7.7 used a separate offline `MerchantOS77_QA` emulator with the API 37 image. Physical verification is still pending.
 - **Standalone Historical Returns:** Returns created before Phase 7.6 Follow-up have `reference_id = NULL` and remain preserved as standalone returns.
 - **Narrow Portrait Tables:** On `360dp` portrait screens, multi-column draft/ledger tables scroll horizontally inside `.items-table-container`.
 - **Release Signing:** Only debug APKs are configured; release keystores are not stored in the repo.

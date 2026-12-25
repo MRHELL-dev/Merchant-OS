@@ -1047,7 +1047,7 @@ fn test_21_conversion_logout_invalidation() {
     let quote = prepare_order_conversion_inner(&db, &session, &cache, prep_input).unwrap();
 
     // Explicit logout
-    session.logout_order_conversions(&cache);
+    desktop_lib::commands::logout_inner(&session).unwrap();
 
     // Confirmation must fail
     let confirm_input = ConfirmOrderConversionIpcInput {

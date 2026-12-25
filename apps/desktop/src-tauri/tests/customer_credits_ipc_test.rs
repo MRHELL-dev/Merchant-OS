@@ -791,7 +791,7 @@ fn test_22_logout_invalidation() {
     ).unwrap();
 
     // Log out user
-    session.logout_customer_payments(&cache);
+    desktop_lib::commands::logout_inner(&session).unwrap();
 
     // Attempting to confirm after logout fails
     session.set_identity(Some(admin));

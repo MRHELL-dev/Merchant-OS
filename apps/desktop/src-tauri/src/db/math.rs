@@ -157,3 +157,6 @@ mod tests {
         assert_eq!(format_quantity_milli(10000), "10.000");
     }
 }
+
+/// Maximum paise amount exactly representable in the JavaScript IPC contract.
+pub(crate) const MAX_SAFE_PAISE: i64 = (1_i64 << 53) - 1;

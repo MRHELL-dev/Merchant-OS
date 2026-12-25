@@ -1213,7 +1213,7 @@ fn test_19_return_preparation_logout_invalidation() {
     .unwrap();
 
     // User logs out
-    session.logout_returns(&cache);
+    desktop_lib::commands::logout_inner(&session).unwrap();
 
     // Attempting to confirm after logout fails
     let err = confirm_customer_return_inner(

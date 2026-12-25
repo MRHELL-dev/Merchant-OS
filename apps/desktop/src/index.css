@@ -6790,3 +6790,90 @@ body {
     gap: 1rem;
   }
 }
+/* Expenses: keep the ledger scroll local and the voucher readable at phone widths. */
+.expenses-workspace .panel-card,
+.expenses-workspace .panel-header > *,
+.expenses-summary-banner > *,
+.expense-modal-dialog .modal-header > *,
+.expense-modal-dialog .expense-review-val {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.expenses-workspace .table-container {
+  max-width: 100%;
+  overflow-x: auto;
+  overscroll-behavior-x: contain;
+}
+
+.expenses-workspace .data-table td {
+  overflow-wrap: anywhere;
+}
+
+.expense-modal-dialog .modal-body > * {
+  flex-shrink: 0;
+}
+
+@media (max-width: 768px) {
+  .expenses-workspace .panel-header,
+  .expenses-workspace .panel-header > div,
+  .expenses-summary-banner > div,
+  .expense-modal-dialog .modal-footer {
+    flex-wrap: wrap;
+  }
+
+  .expenses-workspace .panel-header > div,
+  .expenses-workspace .panel-header .btn,
+  .expense-modal-dialog .modal-footer .btn {
+    flex: 1 1 auto;
+  }
+
+  .expenses-workspace .panel-header > div:first-child {
+    flex-basis: 100%;
+  }
+
+  .expenses-workspace .panel-card {
+    max-width: 100%;
+  }
+
+  .expense-modal-dialog .modal-header,
+  .expense-modal-dialog .modal-body,
+  .expense-modal-dialog .modal-footer {
+    padding: 0.8rem;
+  }
+
+  .expense-modal-dialog :is(input, select, textarea, button) {
+    min-height: 44px;
+  }
+
+  .expense-modal-dialog :is(input, select, textarea) {
+    min-width: 0;
+    max-width: 100%;
+    box-sizing: border-box;
+  }
+
+  .expense-modal-dialog :is(.expense-review-row, .expense-review-total-row, .expense-voucher-amount-row) {
+    flex-wrap: wrap;
+    gap: 0.45rem;
+    overflow-wrap: anywhere;
+  }
+}
+
+/* Scroll the full dialog when the keyboard or landscape reduces the viewport. */
+@media (max-height: 560px), (max-width: 480px) {
+  .modal-backdrop.expense-overlay {
+    padding: 0.65rem;
+  }
+
+  .expense-overlay .expense-modal-dialog {
+    max-height: 100%;
+    overflow-y: auto;
+    overscroll-behavior: contain;
+  }
+
+  .expense-overlay .expense-modal-dialog > *,
+  .expense-overlay .expense-modal-dialog .modal-body {
+    flex: none;
+    overflow: visible;
+  }
+}
