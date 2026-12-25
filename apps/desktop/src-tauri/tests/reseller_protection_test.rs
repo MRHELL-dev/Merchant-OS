@@ -533,15 +533,23 @@ fn test_10_minor_backward_clock_adjustment_cannot_extend_expiration() {
     let (acct_id, dev_id, session_tok, _) = seed_admin_and_merchant(&mut conn, &id_srv, &auth_srv, "+919876543210");
     let sub = sub_srv.activate_subscription(&mut conn, &acct_id, "PRO", Some(365), None).unwrap();
 
-    // License expires in the future at 00:00:00Z (valid on import)
+    // Keep the fixture valid at import regardless of the date the suite runs.
+    use desktop_lib::db::time::epoch_millis_to_iso;
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)
+        .unwrap().as_secs() * 1000;
+    let hour = 3_600_000;
+    let issued = epoch_millis_to_iso(now - hour);
+    let expires = epoch_millis_to_iso(now + 2 * hour);
+    let high_water = epoch_millis_to_iso(now + 3 * hour);
+    let rewound = epoch_millis_to_iso(now);
     let json = make_signed_license(
         &signing_key,
         "lic_cheat_10",
         &acct_id,
         &sub.id,
         "PRO",
-        "2026-11-01T00:00:00Z",
-        Some("2026-12-04T00:00:00Z"),
+        &issued,
+        Some(&expires),
         1,
         "ACCOUNT_LEVEL",
         1,
@@ -558,13 +566,10 @@ fn test_10_minor_backward_clock_adjustment_cannot_extend_expiration() {
     )
     .unwrap();
 
-    // Clock reaches 2026-12-04T01:00:00Z (license is now expired at high-water mark)
-    verify_and_update_monotonic_clock(&conn, "2026-12-04T01:00:00Z").unwrap();
-
-    // User rewinds clock by 3 hours to 2026-12-03T22:00:00Z attempting to revive expired license
-    // verify_and_update_monotonic_clock tolerates minor adjustment (<24h) but clamps effective_time = 2026-12-04T01:00:00Z
-    let effective = verify_and_update_monotonic_clock(&conn, "2026-12-03T22:00:00Z").unwrap();
-    assert_eq!(effective, "2026-12-04T01:00:00Z");
+    // Advance one hour past expiry, then rewind three hours within drift tolerance.
+    verify_and_update_monotonic_clock(&conn, &high_water).unwrap();
+    let effective = verify_and_update_monotonic_clock(&conn, &rewound).unwrap();
+    assert_eq!(effective, high_water);
 
     let access = license_evaluate_access_inner(
         &conn,

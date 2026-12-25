@@ -87,13 +87,13 @@ fn seed_base_data(db: &DatabaseManager) {
 }
 
 // ------------------------------------------------------------------------------------------------
-// TEST 1: ALL 26 TABLES EXIST AND SYSTEM METADATA PRESERVED
+// TEST 1: ALL 27 TABLES EXIST AND SYSTEM METADATA PRESERVED
 // ------------------------------------------------------------------------------------------------
 #[test]
-fn test_all_26_tables_exist() {
+fn test_all_27_tables_exist() {
     let db = DatabaseManager::open_in_memory().expect("Failed to open DB");
     let tables = db.get_table_names().expect("Failed to get tables");
-    assert_eq!(tables.len(), 26, "Expected exactly 26 tables");
+    assert_eq!(tables.len(), 27, "Expected exactly 27 tables");
 
     let required = [
         "businesses", "users", "permissions", "categories", "products",
@@ -101,7 +101,7 @@ fn test_all_26_tables_exist() {
         "customers", "customer_ledger", "suppliers", "supplier_ledger",
         "customer_orders", "customer_order_items", "sales", "sale_items",
         "purchases", "purchase_items", "returns", "return_items",
-        "payments", "expenses", "audit_logs", "system_metadata", "schema_migrations",
+        "payments", "expenses", "audit_logs", "system_metadata", "schema_migrations", "notifications",
     ];
 
     for name in required {

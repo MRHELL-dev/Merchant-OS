@@ -324,8 +324,8 @@ mod tests {
             println!(" - Table: {}", table);
         }
 
-        // Must have all 26 tables
-        assert_eq!(tables.len(), 26, "Expected 26 user tables from V1 migration");
+        // Include order notifications and the migration ledger
+        assert_eq!(tables.len(), 27, "Expected 27 tables after local migrations");
 
         assert!(tables.contains(&"businesses".to_string()));
         assert!(tables.contains(&"users".to_string()));
@@ -350,6 +350,7 @@ mod tests {
         assert!(tables.contains(&"return_items".to_string()));
         assert!(tables.contains(&"payments".to_string()));
         assert!(tables.contains(&"expenses".to_string()));
+        assert!(tables.contains(&"notifications".to_string()));
         assert!(tables.contains(&"audit_logs".to_string()));
         assert!(tables.contains(&"system_metadata".to_string()));
         assert!(tables.contains(&"schema_migrations".to_string()));
@@ -369,6 +370,7 @@ mod tests {
         let tables_second = migration::get_all_tables(&conn).unwrap();
 
         assert_eq!(tables_first, tables_second);
-        assert_eq!(tables_first.len(), 26);
+        assert_eq!(tables_first.len(), 27);
+        assert!(tables_first.contains(&"notifications".to_string()));
     }
 }

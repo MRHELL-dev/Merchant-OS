@@ -17,14 +17,15 @@ fn test_migration_fresh_empty_database() {
     // 2. Run migrations
     run_migrations(&mut conn).expect("Fresh migration must succeed");
 
-    // 3. Verify all 25 baseline tables + schema_migrations exist (26 tables total)
+    // 3. Verify all 25 baseline tables plus notifications and schema_migrations exist
     let tables_after = migration::get_all_tables(&conn).expect("Failed to list tables");
-    assert_eq!(tables_after.len(), 26, "Expected exactly 26 tables in migrated schema");
+    assert_eq!(tables_after.len(), 27, "Expected exactly 27 tables in migrated schema");
 
     for &tbl in BASELINE_TABLES {
         assert!(tables_after.contains(&tbl.to_string()), "Missing baseline table: {}", tbl);
     }
     assert!(tables_after.contains(&"schema_migrations".to_string()));
+    assert!(tables_after.contains(&"notifications".to_string()));
 
     // 4. Verify migration ledger records
     let mut stmt = conn.prepare("SELECT version FROM schema_migrations ORDER BY id ASC").unwrap();
@@ -34,7 +35,12 @@ fn test_migration_fresh_empty_database() {
         .map(|r| r.unwrap())
         .collect();
 
-    assert_eq!(recorded_versions, vec!["0000_ordinary_skaar", "0001_build05_products_inventory"]);
+    assert_eq!(recorded_versions, vec![
+        "0000_ordinary_skaar",
+        "0001_build05_products_inventory",
+        "0014_step24_whatsapp_ordering",
+        "0015_step25_order_notifications",
+    ]);
 }
 
 // ================================================================================================
@@ -54,9 +60,9 @@ fn test_migration_run_twice_idempotency() {
 
     assert_eq!(tables_run1, tables_run2, "Schema must remain identical after repeated migration runs");
 
-    // Verify ledger count is exactly 2 (no duplicate version rows)
+    // Verify ledger count is exactly 4 (no duplicate version rows)
     let count: i64 = conn.query_row("SELECT COUNT(*) FROM schema_migrations", [], |r| r.get(0)).unwrap();
-    assert_eq!(count, 2, "Must not duplicate migration ledger records");
+    assert_eq!(count, 4, "Must not duplicate migration ledger records");
 }
 
 // ================================================================================================
@@ -110,9 +116,10 @@ fn test_migration_existing_compatible_prototype_reconciliation() {
     ).expect("Existing data in system_metadata must be preserved");
     assert_eq!(status_val, "ONLINE");
 
-    // Verify all 26 tables exist
+    // Verify all 27 tables exist
     let tables = migration::get_all_tables(&conn).unwrap();
-    assert_eq!(tables.len(), 26);
+    assert_eq!(tables.len(), 27);
+    assert!(tables.contains(&"notifications".to_string()));
 
     // Verify 0000_ordinary_skaar is recorded
     let v1_recorded: i64 = conn.query_row(
@@ -269,16 +276,17 @@ fn test_reopening_migrated_database_live() {
     {
         let db1 = DatabaseManager::open(&db_path).expect("First open must succeed");
         assert!(db1.verify_connection().unwrap());
-        assert_eq!(db1.count_tables().unwrap(), 26);
+        assert_eq!(db1.count_tables().unwrap(), 27);
     }
 
     // 2. Reopen the database from disk
     {
         let db2 = DatabaseManager::open(&db_path).expect("Reopening must succeed cleanly without crash");
         assert!(db2.verify_connection().unwrap());
-        assert_eq!(db2.count_tables().unwrap(), 26);
+        assert_eq!(db2.count_tables().unwrap(), 27);
 
         let table_names = db2.get_table_names().unwrap();
+        assert!(table_names.contains(&"notifications".to_string()));
         for &tbl in BASELINE_TABLES {
             assert!(table_names.contains(&tbl.to_string()));
         }

@@ -197,12 +197,13 @@ fn test_02_manual_backup_creation_and_integrity() {
         "SHA-256 must be 64 hex characters"
     );
 
-    // Verify all 26 tables are present in table_counts
+    // Verify all 27 tables are present in table_counts
     assert_eq!(
         backup_meta.table_counts.len(),
-        26,
-        "Manifest must cover all 26 schema tables"
+        27,
+        "Manifest must cover all 27 schema tables"
     );
+    assert!(backup_meta.table_counts.contains_key("notifications"));
     assert!(backup_meta.table_counts.contains_key("products"));
     assert!(backup_meta.table_counts.contains_key("inventory"));
     assert!(backup_meta.table_counts.contains_key("users"));
