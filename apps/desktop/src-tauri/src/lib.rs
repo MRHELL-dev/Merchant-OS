@@ -75,6 +75,19 @@ pub fn open_app_database_with_mode(
         }
     }
 
+    // Check for any interrupted restore recovery journal/snapshot BEFORE opening or migrating the database.
+    // Never fall back to an in-memory empty database when unresolved recovery evidence exists!
+    match DatabaseManager::check_pending_recovery(db_path) {
+        Ok(db::RecoveryStartupStatus::Clean) => {}
+        Ok(status) => {
+            println!("[Merchant OS] Startup recovery status resolved: {:?}", status);
+        }
+        Err(recovery_err) => {
+            eprintln!("[Merchant OS] FATAL: {}", recovery_err);
+            return Err(recovery_err);
+        }
+    }
+
     match DatabaseManager::open_desktop(db_path) {
         Ok(manager) => {
             println!("[Merchant OS] Database initialized at: {:?}", db_path);
@@ -338,6 +351,10 @@ pub fn run() {
             commands::trigger_auto_backup,
             commands::validate_backup,
             commands::restore_backup,
+            commands::export_backup,
+            commands::import_backup,
+            commands::validate_recovery_backup,
+            commands::recover_store_from_backup,
             // BUILD 13 AI & Voice Intelligence Commands
             commands::query_ai,
             commands::get_ai_status,

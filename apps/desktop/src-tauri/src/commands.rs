@@ -7562,6 +7562,27 @@ pub struct RestoreBackupPayload {
     pub file_name: String,
 }
 
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ExportBackupPayload {
+    #[serde(alias = "file_name")]
+    pub file_name: String,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ImportBackupPayload {
+    #[serde(alias = "content_json")]
+    pub content_json: String,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RecoveryBackupContentPayload {
+    #[serde(alias = "content_json")]
+    pub content_json: String,
+}
+
 
 fn require_backup_permission(
     db: &DatabaseManager,
@@ -7677,11 +7698,53 @@ pub fn restore_backup_inner_with_paths(
     }
     let target_file = crate::backup::BackupService::resolve_backup_path(backup_dir, &input.file_name)
         .map_err(|e| e.to_string())?;
-    crate::backup::BackupService::restore_backup_file_in_scratch(
+    let restore_res = crate::backup::BackupService::restore_backup_file_in_scratch(
         db,
         &identity,
         &target_file,
         Some(scratch_dir),
+    );
+    if restore_res.is_ok() || db.last_restore_db_changed() || db.is_recovery_locked() {
+        // Invalidate active in-memory session and purge all prepared transaction caches
+        // whenever the active DB may have changed or entered a recovery-locked state.
+        session.set_identity(None);
+    }
+    let mut report = restore_res.map_err(|e| e.to_string())?;
+    report.session_invalidated = true;
+    Ok(report)
+}
+
+pub fn export_backup_inner_with_paths(
+    db: &DatabaseManager,
+    session: &AuthSession,
+    backup_dir: &std::path::Path,
+    input: ExportBackupPayload,
+) -> Result<crate::backup::BackupExportPayload, String> {
+    let identity = session.get_identity()?;
+    if !identity.is_admin() {
+        return Err("Exporting backups requires Admin privileges".to_string());
+    }
+    crate::backup::BackupService::export_backup(db, &identity, backup_dir, &input.file_name)
+        .map_err(|e| e.to_string())
+}
+
+pub fn import_backup_inner_with_paths(
+    db: &DatabaseManager,
+    session: &AuthSession,
+    backup_dir: &std::path::Path,
+    scratch_dir: &std::path::Path,
+    input: ImportBackupPayload,
+) -> Result<crate::backup::BackupMetadata, String> {
+    let identity = session.get_identity()?;
+    if !identity.is_admin() {
+        return Err("Importing backups requires Admin privileges".to_string());
+    }
+    crate::backup::BackupService::import_backup(
+        db,
+        &identity,
+        backup_dir,
+        scratch_dir,
+        &input.content_json,
     )
     .map_err(|e| e.to_string())
 }
@@ -7798,6 +7861,95 @@ pub fn restore_backup(
         &backup_paths.scratch_dir,
         input,
     )
+}
+
+#[tauri::command]
+pub fn export_backup(
+    db: tauri::State<DatabaseManager>,
+    session: tauri::State<AuthSession>,
+    backup_paths: tauri::State<crate::backup::AppBackupPaths>,
+    input: ExportBackupPayload,
+) -> Result<crate::backup::BackupExportPayload, String> {
+    export_backup_inner_with_paths(&db, &session, &backup_paths.backup_dir, input)
+}
+
+#[tauri::command]
+pub fn import_backup(
+    db: tauri::State<DatabaseManager>,
+    session: tauri::State<AuthSession>,
+    backup_paths: tauri::State<crate::backup::AppBackupPaths>,
+    input: ImportBackupPayload,
+) -> Result<crate::backup::BackupMetadata, String> {
+    import_backup_inner_with_paths(
+        &db,
+        &session,
+        &backup_paths.backup_dir,
+        &backup_paths.scratch_dir,
+        input,
+    )
+}
+
+pub fn validate_recovery_backup_inner(
+    db: &DatabaseManager,
+    scratch_dir: &std::path::Path,
+    input: RecoveryBackupContentPayload,
+) -> Result<crate::backup::BackupValidationReport, String> {
+    // Only allow pre-auth validation strictly during first-run setup (zero admins exist)
+    let admin_count: i64 = db
+        .with_connection(|conn| {
+            Ok(conn.query_row(
+                "SELECT COUNT(*) FROM users WHERE role = 'ADMIN'",
+                [],
+                |r| r.get(0),
+            )?)
+        })
+        .map_err(|e| e.to_string())?;
+    if admin_count > 0 {
+        return Err(
+            "Pre-login backup validation is only available on an uninitialized device. Sign in as Admin to inspect backups."
+                .to_string(),
+        );
+    }
+    Ok(crate::backup::BackupService::validate_backup_content_in_scratch(
+        scratch_dir,
+        &input.content_json,
+    ))
+}
+
+pub fn recover_store_from_backup_inner(
+    db: &DatabaseManager,
+    session: &AuthSession,
+    scratch_dir: &std::path::Path,
+    input: RecoveryBackupContentPayload,
+) -> Result<crate::backup::RestoreReport, String> {
+    let restore_res = crate::backup::BackupService::recover_first_run_from_backup_content(
+        db,
+        scratch_dir,
+        &input.content_json,
+    );
+    if restore_res.is_ok() || db.last_restore_db_changed() || db.is_recovery_locked() {
+        session.set_identity(None);
+    }
+    restore_res.map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub fn validate_recovery_backup(
+    db: tauri::State<DatabaseManager>,
+    backup_paths: tauri::State<crate::backup::AppBackupPaths>,
+    input: RecoveryBackupContentPayload,
+) -> Result<crate::backup::BackupValidationReport, String> {
+    validate_recovery_backup_inner(&db, &backup_paths.scratch_dir, input)
+}
+
+#[tauri::command]
+pub fn recover_store_from_backup(
+    db: tauri::State<DatabaseManager>,
+    session: tauri::State<AuthSession>,
+    backup_paths: tauri::State<crate::backup::AppBackupPaths>,
+    input: RecoveryBackupContentPayload,
+) -> Result<crate::backup::RestoreReport, String> {
+    recover_store_from_backup_inner(&db, &session, &backup_paths.scratch_dir, input)
 }
 
 // ==============================================================================================

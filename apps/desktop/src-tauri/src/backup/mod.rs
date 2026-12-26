@@ -15,15 +15,41 @@ use crate::db::DatabaseManager;
 pub const CURRENT_BACKUP_FORMAT_VERSION: u32 = 1;
 pub const CURRENT_APP_VERSION: &str = "0.1.0";
 pub const AUTO_BACKUP_RETENTION_LIMIT: usize = 7;
+pub const MAX_BACKUP_FILE_BYTES: u64 = 100 * 1024 * 1024; // 100 MB safety cap
+const SQLITE_MAGIC_HEADER: &[u8; 16] = b"SQLite format 3\0";
+
+/// Core tables required in any valid Merchant OS backup snapshot.
+const REQUIRED_CORE_TABLES: &[&str] = &[
+    "businesses",
+    "users",
+    "permissions",
+    "categories",
+    "products",
+    "inventory",
+    "stock_movements",
+    "customers",
+    "suppliers",
+    "sales",
+    "sale_items",
+    "purchases",
+    "purchase_items",
+    "returns",
+    "return_items",
+    "payments",
+    "expenses",
+    "audit_logs",
+    "system_metadata",
+    "schema_migrations",
+];
 
 static AUDIT_COUNTER: AtomicU64 = AtomicU64::new(1);
 fn next_audit_token() -> u64 {
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
-        .unwrap()
+        .unwrap_or_default()
         .as_millis() as u64;
     let seq = AUDIT_COUNTER.fetch_add(1, Ordering::SeqCst);
-    now + seq
+    now.saturating_mul(10_000).saturating_add(seq % 10_000)
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -110,6 +136,21 @@ pub struct BackupSettings {
     pub auto_backups_count: usize,
     #[serde(alias = "manual_backups_count")]
     pub manual_backups_count: usize,
+    #[serde(default, alias = "corrupted_files_count")]
+    pub corrupted_files_count: usize,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BackupExportPayload {
+    pub file_name: String,
+    pub content_json: String,
+    pub file_size_bytes: u64,
+    /// Embedded SQLite snapshot SHA-256 (from `manifest.checksumSha256`).
+    pub checksum_sha256: String,
+    /// Complete `.mosbackup` JSON archive SHA-256 over raw UTF-8 file bytes.
+    #[serde(default)]
+    pub archive_sha256: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -149,6 +190,8 @@ pub struct RestoreReport {
     pub verification_passed: bool,
     #[serde(alias = "rolled_back")]
     pub rolled_back: bool,
+    #[serde(default, alias = "session_invalidated")]
+    pub session_invalidated: bool,
     pub message: String,
 }
 
@@ -240,7 +283,9 @@ impl BackupService {
                     [],
                     |r| r.get(0),
                 )
-                .ok();
+                .ok()
+                .map(|s: String| crate::db::time::format_timestamp_to_iso(&s))
+                .filter(|s| !s.is_empty());
 
             let last_auto_backup: Option<String> = conn
                 .query_row(
@@ -248,12 +293,14 @@ impl BackupService {
                     [],
                     |r| r.get(0),
                 )
-                .ok();
+                .ok()
+                .map(|s: String| crate::db::time::format_timestamp_to_iso(&s))
+                .filter(|s| !s.is_empty());
 
             Ok((auto_enabled == "true", last_backup, last_auto_backup))
         })?;
 
-        let backups = Self::list_backups(backup_dir)?;
+        let (backups, corrupted_count) = Self::list_backups_with_corrupted_count(backup_dir)?;
         let auto_count = backups.iter().filter(|b| b.backup_type == "AUTO").count();
         let manual_count = backups.iter().filter(|b| b.backup_type == "MANUAL").count();
 
@@ -266,6 +313,7 @@ impl BackupService {
             total_backups_count: backups.len(),
             auto_backups_count: auto_count,
             manual_backups_count: manual_count,
+            corrupted_files_count: corrupted_count,
         })
     }
 
@@ -275,7 +323,7 @@ impl BackupService {
         enabled: bool,
         backup_dir: &Path,
     ) -> Result<BackupSettings, BusinessError> {
-        let now = format!("{:?}", std::time::SystemTime::now());
+        let now = crate::db::time::now_utc_iso();
         db.with_connection(|conn| {
             conn.execute(
                 "INSERT INTO system_metadata (key, value, updated_at) VALUES ('backup_auto_enabled', ?1, ?2)
@@ -365,7 +413,7 @@ impl BackupService {
             Ok((b_id, b_name, counts, total))
         })?;
 
-        let now_iso = format!("{:?}", std::time::SystemTime::now());
+        let now_iso = crate::db::time::now_utc_iso();
         let manifest = BackupManifest {
             backup_format_version: CURRENT_BACKUP_FORMAT_VERSION,
             app_version: CURRENT_APP_VERSION.to_string(),
@@ -388,10 +436,21 @@ impl BackupService {
         };
 
         let file_token = next_audit_token();
+        let safe_biz_id: String = manifest
+            .business_id
+            .chars()
+            .filter(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '-')
+            .take(48)
+            .collect();
+        let safe_biz_id = if safe_biz_id.is_empty() {
+            "biz_default".to_string()
+        } else {
+            safe_biz_id
+        };
         let file_name = format!(
             "backup_{}_{}_{}.mosbackup",
             backup_type.to_lowercase(),
-            manifest.business_id,
+            safe_biz_id,
             file_token
         );
         let final_path = out_dir.join(&file_name);
@@ -399,17 +458,27 @@ impl BackupService {
         let json_content = serde_json::to_string_pretty(&package)
             .map_err(|e| BusinessError::DatabaseError(format!("Serialization error: {}", e)))?;
 
-        // Write atomically via temporary file
+        // Write atomically via temporary file, always cleaning up temp artifact on error
         let temp_write_path = out_dir.join(format!("{}.tmp", file_name));
-        fs::write(&temp_write_path, json_content.as_bytes())
-            .map_err(|e| BusinessError::DatabaseError(format!("Failed to write backup package: {}", e)))?;
-        fs::rename(&temp_write_path, &final_path)
-            .map_err(|e| BusinessError::DatabaseError(format!("Failed to finalize backup file: {}", e)))?;
+        if let Err(e) = fs::write(&temp_write_path, json_content.as_bytes()) {
+            let _ = fs::remove_file(&temp_write_path);
+            return Err(BusinessError::DatabaseError(format!(
+                "Failed to write backup package: {}",
+                e
+            )));
+        }
+        if let Err(e) = fs::rename(&temp_write_path, &final_path) {
+            let _ = fs::remove_file(&temp_write_path);
+            return Err(BusinessError::DatabaseError(format!(
+                "Failed to finalize backup file: {}",
+                e
+            )));
+        }
 
         let file_size = fs::metadata(&final_path).map(|m| m.len()).unwrap_or(0);
 
         // 5. Update system metadata and audit log
-        let now = format!("{:?}", std::time::SystemTime::now());
+        let now = crate::db::time::now_utc_iso();
         let _ = db.with_connection(|conn| {
             if backup_type == "MANUAL" {
                 conn.execute(
@@ -586,7 +655,28 @@ impl BackupService {
             .open(path)
     }
 
-    #[cfg(not(windows))]
+    #[cfg(unix)]
+    fn open_backup_file_no_follow(path: &Path) -> std::io::Result<fs::File> {
+        use std::os::unix::fs::OpenOptionsExt;
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        let o_nofollow: i32 = {
+            #[cfg(any(target_arch = "aarch64", target_arch = "arm"))]
+            { 0o100000 }
+            #[cfg(not(any(target_arch = "aarch64", target_arch = "arm")))]
+            { 0o400000 }
+        };
+        #[cfg(target_os = "macos")]
+        let o_nofollow: i32 = 0x0100;
+        #[cfg(not(any(target_os = "linux", target_os = "android", target_os = "macos")))]
+        let o_nofollow: i32 = 0;
+
+        fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(o_nofollow)
+            .open(path)
+    }
+
+    #[cfg(not(any(windows, unix)))]
     fn open_backup_file_no_follow(path: &Path) -> std::io::Result<fs::File> {
         fs::OpenOptions::new().read(true).open(path)
     }
@@ -618,6 +708,11 @@ impl BackupService {
             BusinessError::DatabaseError("Unable to inspect backup file.".to_string())
         })?;
         Self::metadata_is_disallowed_backup_target(&handle_meta)?;
+        if handle_meta.len() > MAX_BACKUP_FILE_BYTES {
+            return Err(BusinessError::DatabaseError(
+                "Backup file exceeds maximum supported size (100 MB).".to_string(),
+            ));
+        }
 
         let mut content = String::new();
         file.read_to_string(&mut content).map_err(|_| {
@@ -634,7 +729,41 @@ impl BackupService {
     ) -> (BackupValidationReport, Option<Vec<u8>>) {
         let mut errors = Vec::new();
 
-        let package: BackupPackage = match serde_json::from_str(content) {
+        if content.trim().is_empty() {
+            return (
+                BackupValidationReport {
+                    is_valid: false,
+                    manifest: None,
+                    integrity_check_passed: false,
+                    foreign_key_check_passed: false,
+                    schema_tables_passed: false,
+                    business_invariants_passed: false,
+                    tables_found: vec![],
+                    compatibility_status: "CORRUPTED".to_string(),
+                    errors: vec!["Backup file is empty.".to_string()],
+                },
+                None,
+            );
+        }
+
+        if content.len() as u64 > MAX_BACKUP_FILE_BYTES {
+            return (
+                BackupValidationReport {
+                    is_valid: false,
+                    manifest: None,
+                    integrity_check_passed: false,
+                    foreign_key_check_passed: false,
+                    schema_tables_passed: false,
+                    business_invariants_passed: false,
+                    tables_found: vec![],
+                    compatibility_status: "INCOMPATIBLE".to_string(),
+                    errors: vec!["Backup file exceeds maximum supported size (100 MB).".to_string()],
+                },
+                None,
+            );
+        }
+
+        let mut package: BackupPackage = match serde_json::from_str(content) {
             Ok(pkg) => pkg,
             Err(e) => {
                 return (
@@ -654,8 +783,13 @@ impl BackupService {
             }
         };
 
+        package.manifest.created_at =
+            crate::db::time::format_timestamp_to_iso(&package.manifest.created_at);
+
         // Version compatibility
-        if package.manifest.backup_format_version > CURRENT_BACKUP_FORMAT_VERSION {
+        if package.manifest.backup_format_version == 0
+            || package.manifest.backup_format_version > CURRENT_BACKUP_FORMAT_VERSION
+        {
             errors.push(format!(
                 "Incompatible backup format version {}. Current supported version is {}.",
                 package.manifest.backup_format_version, CURRENT_BACKUP_FORMAT_VERSION
@@ -697,6 +831,50 @@ impl BackupService {
                 );
             }
         };
+
+        if raw_bytes.len() < SQLITE_MAGIC_HEADER.len()
+            || &raw_bytes[..SQLITE_MAGIC_HEADER.len()] != SQLITE_MAGIC_HEADER
+        {
+            errors.push("Payload is not a valid SQLite 3 database file.".to_string());
+            return (
+                BackupValidationReport {
+                    is_valid: false,
+                    manifest: Some(package.manifest),
+                    integrity_check_passed: false,
+                    foreign_key_check_passed: false,
+                    schema_tables_passed: false,
+                    business_invariants_passed: false,
+                    tables_found: vec![],
+                    compatibility_status: "CORRUPTED".to_string(),
+                    errors,
+                },
+                None,
+            );
+        }
+
+        if package.manifest.payload_size_bytes > 0
+            && raw_bytes.len() != package.manifest.payload_size_bytes
+        {
+            errors.push(format!(
+                "Payload size mismatch: manifest declares {} bytes, decoded {} bytes.",
+                package.manifest.payload_size_bytes,
+                raw_bytes.len()
+            ));
+            return (
+                BackupValidationReport {
+                    is_valid: false,
+                    manifest: Some(package.manifest),
+                    integrity_check_passed: false,
+                    foreign_key_check_passed: false,
+                    schema_tables_passed: false,
+                    business_invariants_passed: false,
+                    tables_found: vec![],
+                    compatibility_status: "CORRUPTED".to_string(),
+                    errors,
+                },
+                None,
+            );
+        }
 
         // Verify SHA-256 Checksum
         let mut hasher = Sha256::new();
@@ -778,32 +956,89 @@ impl BackupService {
         }
 
         // SQLite PRAGMA foreign_key_check
-        let fk_violations = isolated_conn
-            .prepare("PRAGMA foreign_key_check")
-            .and_then(|mut s| s.query_map([], |_| Ok(())).map(|rows| rows.count()))
-            .unwrap_or(1);
-        let fk_passed = fk_violations == 0;
-        if !fk_passed {
-            errors.push(format!("Foreign key check failed: {} violations detected", fk_violations));
+        let fk_check_res = isolated_conn.prepare("PRAGMA foreign_key_check").and_then(|mut s| {
+            let rows = s.query_map([], |_| Ok(()))?;
+            Ok(rows.count())
+        });
+        let fk_passed = match fk_check_res {
+            Ok(0) => true,
+            Ok(count) => {
+                errors.push(format!(
+                    "Foreign key check failed: {} violations detected",
+                    count
+                ));
+                false
+            }
+            Err(e) => {
+                errors.push(format!("Foreign key check query failed: {}", e));
+                false
+            }
+        };
+
+        // Check required core business tables
+        let tables_found = crate::db::migration::get_all_tables(&isolated_conn).unwrap_or_default();
+        let missing_tables: Vec<&str> = REQUIRED_CORE_TABLES
+            .iter()
+            .copied()
+            .filter(|req| !tables_found.iter().any(|t| t == req))
+            .collect();
+        let schema_passed = missing_tables.is_empty();
+        if !schema_passed {
+            errors.push(format!(
+                "Missing required business tables: {}",
+                missing_tables.join(", ")
+            ));
         }
 
-        // Check required tables
-        let tables_found = crate::db::migration::get_all_tables(&isolated_conn).unwrap_or_default();
-        let schema_passed = tables_found.contains(&"users".to_string())
-            && tables_found.contains(&"businesses".to_string())
-            && tables_found.contains(&"products".to_string());
-        if !schema_passed {
-            errors.push("Missing foundational business tables (users, businesses, products)".to_string());
+        // Check schema_migrations for unknown / future versions
+        let mut has_incompatible_schema = false;
+        if tables_found.iter().any(|t| t == "schema_migrations") {
+            match isolated_conn.prepare("SELECT version FROM schema_migrations") {
+                Ok(mut stmt) => {
+                    let versions_res = stmt
+                        .query_map([], |r| r.get::<_, String>(0))
+                        .and_then(|rows| rows.collect::<Result<Vec<_>, _>>());
+                    match versions_res {
+                        Ok(versions) => {
+                            let unknown: Vec<String> = versions
+                                .into_iter()
+                                .filter(|v| !crate::db::migration::is_known_migration_version(v))
+                                .collect();
+                            if !unknown.is_empty() {
+                                has_incompatible_schema = true;
+                                errors.push(format!(
+                                    "Backup contains unsupported/future schema migrations: {}",
+                                    unknown.join(", ")
+                                ));
+                            }
+                        }
+                        Err(e) => {
+                            errors.push(format!("Failed to read schema_migrations: {}", e));
+                        }
+                    }
+                }
+                Err(e) => {
+                    errors.push(format!("Failed to inspect schema_migrations: {}", e));
+                }
+            }
         }
 
         // Invariant checks
-        let admin_count: i64 = isolated_conn
-            .query_row("SELECT COUNT(*) FROM users WHERE role = 'ADMIN' AND is_active = 1", [], |r| r.get(0))
-            .unwrap_or(0);
-        let invariants_passed = admin_count > 0;
-        if !invariants_passed {
-            errors.push("Restored database does not contain any active ADMIN user".to_string());
-        }
+        let invariants_passed = match isolated_conn.query_row(
+            "SELECT COUNT(*) FROM users WHERE role = 'ADMIN' AND is_active = 1",
+            [],
+            |r| r.get::<_, i64>(0),
+        ) {
+            Ok(admin_count) if admin_count > 0 => true,
+            Ok(_) => {
+                errors.push("Restored database does not contain any active ADMIN user".to_string());
+                false
+            }
+            Err(e) => {
+                errors.push(format!("Failed to verify active ADMIN user invariant: {}", e));
+                false
+            }
+        };
 
         drop(isolated_conn);
         Self::cleanup_sqlite_scratch_file(&temp_check_path);
@@ -811,6 +1046,8 @@ impl BackupService {
         let is_valid = errors.is_empty();
         let status = if is_valid {
             "COMPATIBLE".to_string()
+        } else if has_incompatible_schema {
+            "INCOMPATIBLE".to_string()
         } else {
             "CORRUPTED".to_string()
         };
@@ -934,9 +1171,9 @@ impl BackupService {
             .to_string();
 
         let token = next_audit_token();
-        let now = format!("{:?}", std::time::SystemTime::now());
+        let now = crate::db::time::now_utc_iso();
 
-        // 1. Audit log: RESTORE_ATTEMPT
+        // 1. Audit log: RESTORE_ATTEMPT (avoid storing full filesystem paths in logs/errors)
         let _ = db.with_connection(|conn| {
             let audit_id = format!("aud_rst_att_{}", token);
             conn.execute(
@@ -946,7 +1183,7 @@ impl BackupService {
                     audit_id,
                     identity.user_id(),
                     file_name,
-                    serde_json::json!({ "filePath": file_path.to_string_lossy() }).to_string(),
+                    serde_json::json!({ "fileName": file_name }).to_string(),
                     now
                 ],
             )?;
@@ -969,7 +1206,7 @@ impl BackupService {
                         identity.user_id(),
                         file_name,
                         serde_json::json!({ "reason": err_msg, "rolledBack": false }).to_string(),
-                        format!("{:?}", std::time::SystemTime::now())
+                        crate::db::time::now_utc_iso()
                     ],
                 )?;
                 Ok(())
@@ -996,6 +1233,7 @@ impl BackupService {
         let _ = fs::create_dir_all(&scratch);
         let candidate_path = scratch.join(format!("candidate_restore_{}.db", token));
         fs::write(&candidate_path, &raw_bytes).map_err(|e| {
+            let _ = fs::remove_file(&candidate_path);
             BusinessError::DatabaseError(format!("Failed to write candidate database: {}", e))
         })?;
 
@@ -1004,25 +1242,28 @@ impl BackupService {
         Self::cleanup_sqlite_scratch_file(&candidate_path);
 
         if let Err(e) = restore_res {
-            let _ = db.with_connection(|conn| {
-                let audit_id = format!("aud_rst_fail_{}", token);
-                conn.execute(
-                    "INSERT INTO audit_logs (id, user_id, action, entity_type, entity_id, details, created_at)
-                     VALUES (?1, ?2, 'RESTORE_FAILURE', 'BACKUP', ?3, ?4, ?5)",
-                    rusqlite::params![
-                        audit_id,
-                        identity.user_id(),
-                        file_name,
-                        serde_json::json!({ "reason": e.to_string(), "rolledBack": true }).to_string(),
-                        format!("{:?}", std::time::SystemTime::now())
-                    ],
-                )?;
-                Ok(())
-            });
+            if !db.is_recovery_locked() && !db.last_restore_db_changed() {
+                let _ = db.with_connection(|conn| {
+                    let audit_id = format!("aud_rst_fail_{}", token);
+                    conn.execute(
+                        "INSERT INTO audit_logs (id, user_id, action, entity_type, entity_id, details, created_at)
+                         VALUES (?1, ?2, 'RESTORE_FAILURE', 'BACKUP', ?3, ?4, ?5)",
+                        rusqlite::params![
+                            audit_id,
+                            identity.user_id(),
+                            file_name,
+                            serde_json::json!({ "reason": e.to_string(), "rolledBack": true }).to_string(),
+                            crate::db::time::now_utc_iso()
+                        ],
+                    )?;
+                    Ok(())
+                });
+            }
             return Err(e);
         }
 
         // 5. Gather post-restore stats and record RESTORE_SUCCESS
+        // Choose an audit actor that exists in the restored users table (older backup may differ).
         let (table_counts, total_records) = db.with_connection(|conn| {
             let tables = crate::db::migration::get_all_tables(conn)?;
             let mut counts = HashMap::new();
@@ -1035,39 +1276,56 @@ impl BackupService {
                 total += count;
             }
 
-            // Ensure RESTORE_ATTEMPT and RESTORE_SUCCESS are recorded in the active restored database
-            let attempt_id = format!("aud_rst_att_{}", token);
-            conn.execute(
-                "INSERT OR REPLACE INTO audit_logs (id, user_id, action, entity_type, entity_id, details, created_at)
-                 VALUES (?1, ?2, 'RESTORE_ATTEMPT', 'BACKUP', ?3, ?4, ?5)",
-                rusqlite::params![
-                    attempt_id,
-                    identity.user_id(),
-                    file_name,
-                    serde_json::json!({ "filePath": file_path.to_string_lossy() }).to_string(),
-                    now
-                ],
-            )?;
+            let audit_actor: Option<String> = conn
+                .query_row(
+                    "SELECT id FROM users WHERE id = ?1 LIMIT 1",
+                    rusqlite::params![identity.user_id()],
+                    |r| r.get(0),
+                )
+                .ok()
+                .or_else(|| {
+                    conn.query_row(
+                        "SELECT id FROM users WHERE role = 'ADMIN' AND is_active = 1 ORDER BY created_at ASC LIMIT 1",
+                        [],
+                        |r| r.get(0),
+                    )
+                    .ok()
+                });
 
-            let audit_id = format!("aud_rst_ok_{}", token);
-            let success_details = serde_json::json!({
-                "fileName": file_name,
-                "totalRecords": total,
-                "manifestChecksum": manifest_checksum,
-            })
-            .to_string();
+            if let Some(actor_id) = audit_actor {
+                let attempt_id = format!("aud_rst_att_{}", token);
+                let _ = conn.execute(
+                    "INSERT OR REPLACE INTO audit_logs (id, user_id, action, entity_type, entity_id, details, created_at)
+                     VALUES (?1, ?2, 'RESTORE_ATTEMPT', 'BACKUP', ?3, ?4, ?5)",
+                    rusqlite::params![
+                        attempt_id,
+                        actor_id,
+                        file_name,
+                        serde_json::json!({ "fileName": file_name }).to_string(),
+                        now
+                    ],
+                );
 
-            conn.execute(
-                "INSERT INTO audit_logs (id, user_id, action, entity_type, entity_id, details, created_at)
-                 VALUES (?1, ?2, 'RESTORE_SUCCESS', 'BACKUP', ?3, ?4, ?5)",
-                rusqlite::params![
-                    audit_id,
-                    identity.user_id(),
-                    file_name,
-                    success_details,
-                    format!("{:?}", std::time::SystemTime::now())
-                ],
-            )?;
+                let audit_id = format!("aud_rst_ok_{}", token);
+                let success_details = serde_json::json!({
+                    "fileName": file_name,
+                    "totalRecords": total,
+                    "manifestChecksum": manifest_checksum,
+                })
+                .to_string();
+
+                let _ = conn.execute(
+                    "INSERT INTO audit_logs (id, user_id, action, entity_type, entity_id, details, created_at)
+                     VALUES (?1, ?2, 'RESTORE_SUCCESS', 'BACKUP', ?3, ?4, ?5)",
+                    rusqlite::params![
+                        audit_id,
+                        actor_id,
+                        file_name,
+                        success_details,
+                        crate::db::time::now_utc_iso()
+                    ],
+                );
+            }
 
             Ok((counts, total))
         })?;
@@ -1075,43 +1333,326 @@ impl BackupService {
         Ok(RestoreReport {
             success: true,
             backup_id: token.to_string(),
-            restored_at: format!("{:?}", std::time::SystemTime::now()),
+            restored_at: crate::db::time::now_utc_iso(),
             table_counts,
             total_records,
             verification_passed: true,
             rolled_back: false,
+            session_invalidated: false, // Set to true by IPC command layer upon clearing AuthSession
             message: "Database restored and verified successfully.".to_string(),
         })
     }
 
-    /// Enforces auto-backup retention policy (strictly keeping the newest 7 auto backups).
-    /// Manual backups are never deleted during this cleanup.
+    /// Exports a validated backup package from app-private storage (Admin-only).
+    /// Returns raw package JSON and metadata for platform-safe save/share without broad storage permissions.
+    pub fn export_backup(
+        db: &DatabaseManager,
+        identity: &AuthenticatedIdentity,
+        backup_dir: &Path,
+        file_name: &str,
+    ) -> Result<BackupExportPayload, BusinessError> {
+        if !identity.is_admin() {
+            return Err(BusinessError::AdminAuthorizationRequired(
+                "Exporting backups requires Admin privileges".to_string(),
+            ));
+        }
+
+        let target_path = Self::resolve_backup_path(backup_dir, file_name)?;
+        let content_json = Self::open_and_read_backup_once(&target_path)?.ok_or_else(|| {
+            BusinessError::DatabaseError("Selected backup file does not exist.".to_string())
+        })?;
+
+        let pkg: BackupPackage = serde_json::from_str(&content_json).map_err(|_| {
+            BusinessError::DatabaseError("Selected backup file is corrupted or unreadable.".to_string())
+        })?;
+        let file_size_bytes = content_json.len() as u64;
+        let checksum_sha256 = pkg.manifest.checksum_sha256.clone();
+        let mut archive_hasher = Sha256::new();
+        archive_hasher.update(content_json.as_bytes());
+        let archive_sha256 = hex::encode(archive_hasher.finalize());
+
+        let token = next_audit_token();
+        let _ = db.with_connection(|conn| {
+            let audit_id = format!("aud_bk_exp_{}", token);
+            conn.execute(
+                "INSERT INTO audit_logs (id, user_id, action, entity_type, entity_id, details, created_at)
+                 VALUES (?1, ?2, 'BACKUP_EXPORT', 'BACKUP', ?3, ?4, ?5)",
+                rusqlite::params![
+                    audit_id,
+                    identity.user_id(),
+                    file_name,
+                    serde_json::json!({
+                        "fileName": file_name,
+                        "snapshotChecksumSha256": checksum_sha256,
+                        "archiveChecksumSha256": archive_sha256,
+                        "fileSizeBytes": file_size_bytes
+                    }).to_string(),
+                    crate::db::time::now_utc_iso()
+                ],
+            )?;
+            Ok(())
+        });
+
+        Ok(BackupExportPayload {
+            file_name: file_name.to_string(),
+            content_json,
+            file_size_bytes,
+            checksum_sha256,
+            archive_sha256,
+        })
+    }
+
+    /// Validates an externally supplied `.mosbackup` JSON string in isolated scratch storage
+    /// without mutating the live database or requiring prior admin setup (safe read-only preview).
+    pub fn validate_backup_content_in_scratch(
+        scratch_dir: &Path,
+        content_json: &str,
+    ) -> BackupValidationReport {
+        let scratch = Self::resolve_backup_scratch_dir(Some(scratch_dir), None);
+        let (report, _) = Self::validate_and_extract_backup_content(content_json, &scratch);
+        report
+    }
+
+    /// Recovers a complete Merchant OS store from an external `.mosbackup` archive strictly during
+    /// first-run onboarding (`admin_count == 0`). Refuses immediately if any ADMIN account exists.
+    pub fn recover_first_run_from_backup_content(
+        db: &DatabaseManager,
+        scratch_dir: &Path,
+        content_json: &str,
+    ) -> Result<RestoreReport, BusinessError> {
+        let admin_count: i64 = db.with_connection(|conn| {
+            let count = conn.query_row(
+                "SELECT COUNT(*) FROM users WHERE role = 'ADMIN'",
+                [],
+                |r| r.get(0),
+            )?;
+            Ok(count)
+        })?;
+        if admin_count > 0 {
+            return Err(BusinessError::AdminAuthorizationRequired(
+                "First-run store recovery is only allowed before an administrator account exists. Sign in as Admin to restore.".to_string(),
+            ));
+        }
+
+        if content_json.trim().is_empty() {
+            return Err(BusinessError::DatabaseError(
+                "Selected backup file is empty.".to_string(),
+            ));
+        }
+        if content_json.len() as u64 > MAX_BACKUP_FILE_BYTES {
+            return Err(BusinessError::DatabaseError(
+                "Selected backup file exceeds maximum supported size (100 MB).".to_string(),
+            ));
+        }
+
+        let scratch = Self::resolve_backup_scratch_dir(Some(scratch_dir), Some(db));
+        let (validation, validated_raw_bytes) =
+            Self::validate_and_extract_backup_content(content_json, &scratch);
+        if !validation.is_valid {
+            return Err(BusinessError::DatabaseError(format!(
+                "Backup validation failed: {}",
+                validation.errors.join("; ")
+            )));
+        }
+
+        let raw_bytes = validated_raw_bytes.ok_or_else(|| {
+            BusinessError::DatabaseError("Validated backup bytes were unavailable.".to_string())
+        })?;
+
+        let token = next_audit_token();
+        let _ = fs::create_dir_all(&scratch);
+        let candidate_path = scratch.join(format!("candidate_first_run_recover_{}.db", token));
+        fs::write(&candidate_path, &raw_bytes).map_err(|e| {
+            let _ = fs::remove_file(&candidate_path);
+            BusinessError::DatabaseError(format!("Failed to write recovery candidate database: {}", e))
+        })?;
+
+        let restore_res = db.restore_from_snapshot_file(&candidate_path);
+        Self::cleanup_sqlite_scratch_file(&candidate_path);
+        restore_res?;
+
+        let (table_counts, total_records) = db.with_connection(|conn| {
+            let tables = crate::db::migration::get_all_tables(conn)?;
+            let mut counts = HashMap::new();
+            let mut total = 0i64;
+            for table in tables {
+                let count: i64 = conn
+                    .query_row(&format!("SELECT COUNT(*) FROM \"{}\"", table), [], |r| r.get(0))
+                    .unwrap_or(0);
+                counts.insert(table, count);
+                total += count;
+            }
+            Ok((counts, total))
+        })?;
+
+        Ok(RestoreReport {
+            success: true,
+            backup_id: token.to_string(),
+            restored_at: crate::db::time::now_utc_iso(),
+            table_counts,
+            total_records,
+            verification_passed: true,
+            rolled_back: false,
+            session_invalidated: true,
+            message: "Store recovered and verified successfully. Sign in with the recovered administrator account.".to_string(),
+        })
+    }
+
+    /// Imports an external `.mosbackup` package into app-private backup storage after full sandbox validation (Admin-only).
+    /// Always assigns a server-generated safe filename so user-controlled filenames/paths can never escape `backup_dir`.
+    pub fn import_backup(
+        db: &DatabaseManager,
+        identity: &AuthenticatedIdentity,
+        backup_dir: &Path,
+        scratch_dir: &Path,
+        content_json: &str,
+    ) -> Result<BackupMetadata, BusinessError> {
+        if !identity.is_admin() {
+            return Err(BusinessError::AdminAuthorizationRequired(
+                "Importing backups requires Admin privileges".to_string(),
+            ));
+        }
+
+        if content_json.trim().is_empty() {
+            return Err(BusinessError::DatabaseError(
+                "Imported backup file is empty.".to_string(),
+            ));
+        }
+        if content_json.len() as u64 > MAX_BACKUP_FILE_BYTES {
+            return Err(BusinessError::DatabaseError(
+                "Imported backup file exceeds maximum supported size (100 MB).".to_string(),
+            ));
+        }
+
+        let (validation, _) = Self::validate_and_extract_backup_content(content_json, scratch_dir);
+        if !validation.is_valid {
+            return Err(BusinessError::DatabaseError(format!(
+                "Imported backup rejected: {}",
+                validation.errors.join("; ")
+            )));
+        }
+
+        let manifest = validation.manifest.ok_or_else(|| {
+            BusinessError::DatabaseError("Imported backup is missing a valid manifest.".to_string())
+        })?;
+
+        let _ = fs::create_dir_all(backup_dir);
+        let file_token = next_audit_token();
+        let safe_biz_id: String = manifest
+            .business_id
+            .chars()
+            .filter(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '-')
+            .take(48)
+            .collect();
+        let safe_biz_id = if safe_biz_id.is_empty() {
+            "biz_default".to_string()
+        } else {
+            safe_biz_id
+        };
+        let file_name = format!("backup_manual_imported_{}_{}.mosbackup", safe_biz_id, file_token);
+        let temp_path = backup_dir.join(format!("{}.tmp", file_name));
+        let final_path = backup_dir.join(&file_name);
+
+        if let Err(e) = fs::write(&temp_path, content_json.as_bytes()) {
+            let _ = fs::remove_file(&temp_path);
+            return Err(BusinessError::DatabaseError(format!(
+                "Failed to write imported backup: {}",
+                e
+            )));
+        }
+        if let Err(e) = fs::rename(&temp_path, &final_path) {
+            let _ = fs::remove_file(&temp_path);
+            return Err(BusinessError::DatabaseError(format!(
+                "Failed to finalize imported backup: {}",
+                e
+            )));
+        }
+
+        let file_size = fs::metadata(&final_path).map(|m| m.len()).unwrap_or(0);
+        let _ = db.with_connection(|conn| {
+            let audit_id = format!("aud_bk_imp_{}", file_token);
+            conn.execute(
+                "INSERT INTO audit_logs (id, user_id, action, entity_type, entity_id, details, created_at)
+                 VALUES (?1, ?2, 'BACKUP_IMPORT', 'BACKUP', ?3, ?4, ?5)",
+                rusqlite::params![
+                    audit_id,
+                    identity.user_id(),
+                    file_name,
+                    serde_json::json!({
+                        "fileName": file_name,
+                        "checksum": manifest.checksum_sha256,
+                        "totalRecords": manifest.total_records,
+                        "fileSizeBytes": file_size,
+                    }).to_string(),
+                    crate::db::time::now_utc_iso()
+                ],
+            )?;
+            Ok(())
+        });
+
+        Ok(BackupMetadata {
+            id: file_name.trim_end_matches(".mosbackup").to_string(),
+            backup_type: "MANUAL".to_string(),
+            backup_format_version: manifest.backup_format_version,
+            app_version: manifest.app_version,
+            created_at: crate::db::time::format_timestamp_to_iso(&manifest.created_at),
+            business_id: manifest.business_id,
+            business_name: manifest.business_name,
+            checksum_sha256: manifest.checksum_sha256,
+            file_size_bytes: file_size,
+            payload_size_bytes: manifest.payload_size_bytes,
+            table_counts: manifest.table_counts,
+            total_records: manifest.total_records,
+            file_name,
+        })
+    }
+
+    /// Enforces auto-backup retention policy (strictly keeping the newest `max_keep` auto backups).
+    /// Manual backups (including imported backups) are never deleted during this cleanup.
+    /// Uses manifest ISO `created_at` (with filename/mtime fallback) so ordering is deterministic on Android.
     pub fn apply_auto_retention(backup_dir: &Path, max_keep: usize) -> Result<Option<String>, BusinessError> {
-        let mut auto_files = Vec::new();
+        let mut auto_files: Vec<(PathBuf, String, u128, String)> = Vec::new();
 
         if let Ok(entries) = fs::read_dir(backup_dir) {
             for entry in entries.flatten() {
                 let path = entry.path();
-                if path.extension().and_then(|e| e.to_str()) == Some("mosbackup") {
-                    let file_name = path.file_name().and_then(|s| s.to_str()).unwrap_or("").to_string();
-                    if file_name.starts_with("backup_auto_") {
-                        if let Ok(meta) = entry.metadata() {
-                            let created = meta.created().unwrap_or(meta.modified().unwrap_or(std::time::SystemTime::UNIX_EPOCH));
-                            auto_files.push((path, created, file_name));
-                        }
-                    }
+                if path.extension().and_then(|e| e.to_str()) != Some("mosbackup") {
+                    continue;
                 }
+                let file_name = path.file_name().and_then(|s| s.to_str()).unwrap_or("").to_string();
+                if !file_name.starts_with("backup_auto_") {
+                    continue;
+                }
+                let meta = match fs::symlink_metadata(&path) {
+                    Ok(m) if !m.file_type().is_symlink() && m.is_file() => m,
+                    _ => continue,
+                };
+                let mtime_ms = meta
+                    .modified()
+                    .or_else(|_| meta.created())
+                    .ok()
+                    .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                    .map(|d| d.as_millis())
+                    .unwrap_or(0);
+                let manifest_ts = Self::open_and_read_backup_once(&path)
+                    .ok()
+                    .flatten()
+                    .and_then(|c| serde_json::from_str::<BackupPackage>(&c).ok())
+                    .map(|pkg| crate::db::time::format_timestamp_to_iso(&pkg.manifest.created_at))
+                    .unwrap_or_default();
+
+                auto_files.push((path, manifest_ts, mtime_ms, file_name));
             }
         }
 
-        // Sort ascending by creation time (oldest first)
-        auto_files.sort_by_key(|item| item.1);
+        // Sort ascending (oldest first) using ISO created_at, then mtime, then file name
+        auto_files.sort_by(|a, b| a.1.cmp(&b.1).then(a.2.cmp(&b.2)).then(a.3.cmp(&b.3)));
 
         let mut removed_name = None;
         if auto_files.len() > max_keep {
             let excess = auto_files.len() - max_keep;
             for i in 0..excess {
-                let (path, _, name) = &auto_files[i];
+                let (path, _, _, name) = &auto_files[i];
                 let _ = fs::remove_file(path);
                 if removed_name.is_none() {
                     removed_name = Some(name.clone());
@@ -1122,28 +1663,39 @@ impl BackupService {
         Ok(removed_name)
     }
 
-    /// Lists all backups in the specified directory, sorted descending by creation time.
-    pub fn list_backups(backup_dir: &Path) -> Result<Vec<BackupMetadata>, BusinessError> {
+    /// Lists all valid-JSON backups in the specified directory, sorted descending by normalized creation time.
+    /// Also returns the count of corrupted/unreadable `.mosbackup` files encountered (skips symlinks safely).
+    pub fn list_backups_with_corrupted_count(
+        backup_dir: &Path,
+    ) -> Result<(Vec<BackupMetadata>, usize), BusinessError> {
         let mut list = Vec::new();
+        let mut corrupted_count = 0usize;
 
         if let Ok(entries) = fs::read_dir(backup_dir) {
             for entry in entries.flatten() {
                 let path = entry.path();
-                if path.extension().and_then(|e| e.to_str()) == Some("mosbackup") {
-                    let file_size = entry.metadata().map(|m| m.len()).unwrap_or(0);
-                    let file_name = path.file_name().and_then(|s| s.to_str()).unwrap_or("").to_string();
+                if path.extension().and_then(|e| e.to_str()) != Some("mosbackup") {
+                    continue;
+                }
+                let meta = match fs::symlink_metadata(&path) {
+                    Ok(m) if !m.file_type().is_symlink() && m.is_file() => m,
+                    _ => continue,
+                };
+                let file_size = meta.len();
+                let file_name = path.file_name().and_then(|s| s.to_str()).unwrap_or("").to_string();
 
-                    // Read JSON manifest
-                    if let Ok(content) = fs::read_to_string(&path) {
-                        if let Ok(pkg) = serde_json::from_str::<BackupPackage>(&content) {
+                match Self::open_and_read_backup_once(&path) {
+                    Ok(Some(content)) => match serde_json::from_str::<BackupPackage>(&content) {
+                        Ok(pkg) => {
                             let m = pkg.manifest;
                             let id = file_name.trim_end_matches(".mosbackup").to_string();
+                            let created_at = crate::db::time::format_timestamp_to_iso(&m.created_at);
                             list.push(BackupMetadata {
                                 id,
                                 backup_type: m.backup_type,
                                 backup_format_version: m.backup_format_version,
                                 app_version: m.app_version,
-                                created_at: m.created_at,
+                                created_at,
                                 business_id: m.business_id,
                                 business_name: m.business_name,
                                 checksum_sha256: m.checksum_sha256,
@@ -1154,13 +1706,21 @@ impl BackupService {
                                 file_name,
                             });
                         }
-                    }
+                        Err(_) => corrupted_count += 1,
+                    },
+                    _ => corrupted_count += 1,
                 }
             }
         }
 
         // Sort descending (newest first)
-        list.sort_by(|a, b| b.created_at.cmp(&a.created_at));
+        list.sort_by(|a, b| b.created_at.cmp(&a.created_at).then(b.file_name.cmp(&a.file_name)));
+        Ok((list, corrupted_count))
+    }
+
+    /// Lists all backups in the specified directory, sorted descending by creation time.
+    pub fn list_backups(backup_dir: &Path) -> Result<Vec<BackupMetadata>, BusinessError> {
+        let (list, _) = Self::list_backups_with_corrupted_count(backup_dir)?;
         Ok(list)
     }
 
@@ -1214,6 +1774,14 @@ impl BackupService {
         // Network is a scheduler/policy condition (Guardrail 4)
         if !internet_available {
             return Ok(None);
+        }
+
+        // Duplicate prevention: at most one automatic backup per UTC calendar date
+        let today_prefix = crate::db::time::now_utc_iso().chars().take(10).collect::<String>();
+        if let Some(last_auto) = settings.last_auto_backup_at.as_deref() {
+            if last_auto.starts_with(&today_prefix) && settings.auto_backups_count > 0 {
+                return Ok(None);
+            }
         }
 
         // Create automatic backup

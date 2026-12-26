@@ -1,5 +1,6 @@
 import { useEffect, useState, useCallback, useMemo, useRef } from "react";
 import { invoke } from "@tauri-apps/api/core";
+import { exportBackupExternally, pickBackupExternally } from "./utils/backup-portability";
 import AiAssistantWorkspace from "./workspaces/AiAssistantWorkspace";
 import ControlCenterWorkspace from "./workspaces/ControlCenterWorkspace";
 import SyncDashboard from "./workspaces/SyncDashboard";
@@ -783,6 +784,17 @@ export default function App() {
   const [creatingBackup, setCreatingBackup] = useState(false);
   const [validatingBackup, setValidatingBackup] = useState(false);
   const [restoringBackup, setRestoringBackup] = useState(false);
+  const [exportingBackupFile, setExportingBackupFile] = useState<string | null>(null);
+  const [importingBackup, setImportingBackup] = useState(false);
+  const [authInitSlow, setAuthInitSlow] = useState(false);
+  const backupImportInputRef = useRef<HTMLInputElement | null>(null);
+  const [recoveryContentJson, setRecoveryContentJson] = useState<string | null>(null);
+  const [recoveryFileName, setRecoveryFileName] = useState<string | null>(null);
+  const [recoveryArchiveSha256, setRecoveryArchiveSha256] = useState<string | null>(null);
+  const [recoveryValidation, setRecoveryValidation] = useState<BackupValidationResult | null>(null);
+  const [recoveryConfirmed, setRecoveryConfirmed] = useState(false);
+  const [recoveringStore, setRecoveringStore] = useState(false);
+  const [loadingRecoveryPreview, setLoadingRecoveryPreview] = useState(false);
 
   // Modals & Controls
   const [showCreateBackupModal, setShowCreateBackupModal] = useState(false);
@@ -1520,7 +1532,36 @@ export default function App() {
   const checkAuthAndInit = useCallback(async () => {
     try {
       setAuthInitError(null);
-      const state = await authService.getAuthState();
+      let state;
+      const maxStartupRetries = 12;
+      for (let attempt = 0; ; attempt++) {
+        try {
+          // On Android Tauri 2, the initial WebView IPC call made before setup() completes app.manage(db)
+          // can either reject with "state not managed for field" or remain unsettled indefinitely.
+          // Bound each startup probe with a short timeout and retry ONLY transient startup-readiness races.
+          state = await Promise.race([
+            authService.getAuthState(),
+            new Promise<never>((_, reject) =>
+              setTimeout(() => reject(new Error("STARTUP_IPC_TIMEOUT")), 1500)
+            ),
+          ]);
+          break;
+        } catch (startupErr: any) {
+          const msg = typeof startupErr === "string" ? startupErr : startupErr?.message || "";
+          const isTransientStartupRace =
+            msg === "STARTUP_IPC_TIMEOUT" ||
+            msg.includes("state not managed for field") ||
+            msg.includes("Command get_auth_state not found");
+          if (isTransientStartupRace && attempt < maxStartupRetries) {
+            await new Promise((r) => setTimeout(r, 250));
+            continue;
+          }
+          if (msg === "STARTUP_IPC_TIMEOUT") {
+            throw new Error("Timed out waiting for local database initialization.");
+          }
+          throw startupErr;
+        }
+      }
       if (state.status === "FIRST_RUN_ADMIN_SETUP") {
         setAuthState("FIRST_RUN_ADMIN_SETUP");
         setCurrentUser(null);
@@ -1611,6 +1652,15 @@ export default function App() {
   useEffect(() => {
     void checkAuthAndInit();
   }, [checkAuthAndInit]);
+
+  useEffect(() => {
+    if (authState !== "INITIALIZING") {
+      setAuthInitSlow(false);
+      return;
+    }
+    const timer = setTimeout(() => setAuthInitSlow(true), 15000);
+    return () => clearTimeout(timer);
+  }, [authState]);
 
   useEffect(() => {
     if (currentUser) {
@@ -1771,9 +1821,34 @@ export default function App() {
 
   useEffect(clearReportsSession, [currentUser, currentUserPermissions, clearReportsSession]);
 
+  const clearBackupSession = useCallback(() => {
+    setBackupSettings(null);
+    setBackupsList([]);
+    setLoadingBackups(false);
+    setTogglingAutoBackup(false);
+    setCreatingBackup(false);
+    setValidatingBackup(false);
+    setRestoringBackup(false);
+    setExportingBackupFile(null);
+    setImportingBackup(false);
+    setShowCreateBackupModal(false);
+    setManualBackupNote("");
+    setBackupSearchQuery("");
+    setBackupFilter("ALL");
+    setShowValidationModal(false);
+    setSelectedBackupForAction(null);
+    setValidationReport(null);
+    setShowRestoreModal(false);
+    setRestoreCandidate(null);
+    setRestoreValidationReport(null);
+    setLoadingRestoreValidation(false);
+    setRestoreConfirmedCheck(false);
+  }, []);
+
   const handleLogout = async () => {
     clearExpenseSession();
     clearReportsSession();
+    clearBackupSession();
     setActiveTab("dashboard");
     try {
       const savedToken = localStorage.getItem("merchant_session_token");
@@ -4575,6 +4650,201 @@ export default function App() {
     }
   };
 
+  const formatBackupTimestamp = (raw?: string | null): string => {
+    if (!raw) return "—";
+    const d = new Date(raw);
+    return Number.isNaN(d.getTime()) ? raw : d.toLocaleString();
+  };
+
+  const handleExportBackup = async (backup: BackupMetadata) => {
+    if (currentUser?.role !== "ADMIN") {
+      showNotification("Only an Admin can export backups", "error");
+      return;
+    }
+    setExportingBackupFile(backup.fileName);
+    try {
+      if (!isTauri) {
+        showNotification("Backup export simulated in preview mode", "info");
+        return;
+      }
+      const exported = await backupService.exportBackup({ fileName: backup.fileName });
+      const outcome = await exportBackupExternally(exported.fileName, exported.contentJson);
+      if (outcome.status === "SAVED") {
+        showNotification(
+          `Backup saved & verified: ${outcome.fileName} (Archive SHA-256: ${outcome.archiveSha256.slice(0, 12)}...)`,
+          "success"
+        );
+      } else if (outcome.status === "CANCELLED") {
+        showNotification("Backup export cancelled. No external file was saved.", "info");
+      } else if (outcome.status === "DOWNLOAD_INITIATED") {
+        showNotification(
+          `Download initiated for ${outcome.fileName}. Verify the file was saved in your Downloads folder.`,
+          "info"
+        );
+      } else if (outcome.status === "PERMISSION_DENIED") {
+        showNotification(`Export permission denied: ${outcome.error}`, "error");
+      } else if (outcome.status === "INSUFFICIENT_STORAGE") {
+        showNotification(`Export failed (insufficient storage): ${outcome.error}`, "error");
+      } else if (outcome.status === "UNSUPPORTED") {
+        showNotification(`External export unavailable: ${outcome.error}`, "error");
+      } else {
+        showNotification(`Export failed: ${outcome.error}`, "error");
+      }
+    } catch (err: any) {
+      showNotification(err?.toString() || "Failed to export backup", "error");
+    } finally {
+      setExportingBackupFile(null);
+    }
+  };
+
+  const handleImportBackupFile = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    e.target.value = "";
+    if (!file) return;
+    if (currentUser?.role !== "ADMIN") {
+      showNotification("Only an Admin can import backups", "error");
+      return;
+    }
+    if (file.size === 0) {
+      showNotification("Selected backup file is empty.", "error");
+      return;
+    }
+    if (file.size > 100 * 1024 * 1024) {
+      showNotification("Selected backup file exceeds the 100 MB limit.", "error");
+      return;
+    }
+    setImportingBackup(true);
+    try {
+      const contentJson = await file.text();
+      if (isTauri) {
+        const imported = await backupService.importBackup({ contentJson });
+        showNotification(`Backup imported & validated: ${imported.fileName}`, "success");
+        await loadBackupStatus();
+      } else {
+        showNotification("Backup import simulated in preview mode", "info");
+      }
+    } catch (err: any) {
+      showNotification(err?.toString() || "Failed to import backup archive", "error");
+    } finally {
+      setImportingBackup(false);
+    }
+  };
+
+  const handleImportBackupClick = async () => {
+    if (currentUser?.role !== "ADMIN") {
+      showNotification("Only an Admin can import backups", "error");
+      return;
+    }
+    setImportingBackup(true);
+    try {
+      const picked = await pickBackupExternally();
+      if (picked.status === "CANCELLED") {
+        showNotification("Backup import cancelled.", "info");
+        return;
+      }
+      if (picked.status === "UNSUPPORTED") {
+        setImportingBackup(false);
+        backupImportInputRef.current?.click();
+        return;
+      }
+      if (picked.status === "PERMISSION_DENIED" || picked.status === "FAILED") {
+        showNotification(`Import failed: ${picked.error}`, "error");
+        return;
+      }
+      if (isTauri) {
+        const imported = await backupService.importBackup({ contentJson: picked.contentJson });
+        showNotification(`Backup imported & validated: ${imported.fileName}`, "success");
+        await loadBackupStatus();
+      } else {
+        showNotification("Backup import simulated in preview mode", "info");
+      }
+    } catch (err: any) {
+      showNotification(err?.toString() || "Failed to import backup archive", "error");
+    } finally {
+      setImportingBackup(false);
+    }
+  };
+
+  const handlePickRecoveryBackup = async () => {
+    setLoadingRecoveryPreview(true);
+    setRecoveryConfirmed(false);
+    setRecoveryValidation(null);
+    setRecoveryContentJson(null);
+    setRecoveryFileName(null);
+    setRecoveryArchiveSha256(null);
+    try {
+      const picked = await pickBackupExternally();
+      if (picked.status === "CANCELLED") {
+        showNotification("Store recovery cancelled.", "info");
+        return;
+      }
+      if (picked.status === "UNSUPPORTED") {
+        document.getElementById("onboarding-recovery-file-input")?.click();
+        return;
+      }
+      if (picked.status === "PERMISSION_DENIED" || picked.status === "FAILED") {
+        showNotification(`Unable to read backup: ${picked.error}`, "error");
+        return;
+      }
+      const val = await backupService.validateRecoveryBackup({ contentJson: picked.contentJson });
+      setRecoveryContentJson(picked.contentJson);
+      setRecoveryFileName(picked.fileName);
+      setRecoveryArchiveSha256(picked.archiveSha256);
+      setRecoveryValidation(val);
+    } catch (err: any) {
+      showNotification(err?.toString() || "Failed to validate selected backup archive", "error");
+    } finally {
+      setLoadingRecoveryPreview(false);
+    }
+  };
+
+  const handleRecoveryFileInputFallback = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    e.target.value = "";
+    if (!file) return;
+    if (file.size === 0) {
+      showNotification("Selected backup file is empty.", "error");
+      return;
+    }
+    setLoadingRecoveryPreview(true);
+    setRecoveryConfirmed(false);
+    try {
+      const contentJson = await file.text();
+      const val = await backupService.validateRecoveryBackup({ contentJson });
+      setRecoveryContentJson(contentJson);
+      setRecoveryFileName(file.name);
+      setRecoveryArchiveSha256(null);
+      setRecoveryValidation(val);
+    } catch (err: any) {
+      showNotification(err?.toString() || "Failed to validate selected backup archive", "error");
+    } finally {
+      setLoadingRecoveryPreview(false);
+    }
+  };
+
+  const handleConfirmFirstRunRecovery = async () => {
+    if (!recoveryContentJson || !recoveryValidation?.isValid || !recoveryConfirmed) return;
+    setRecoveringStore(true);
+    try {
+      const res = await backupService.recoverStoreFromBackup({ contentJson: recoveryContentJson });
+      setRecoveryContentJson(null);
+      setRecoveryFileName(null);
+      setRecoveryArchiveSha256(null);
+      setRecoveryValidation(null);
+      setRecoveryConfirmed(false);
+      setCurrentUser(null);
+      setAuthState("UNAUTHENTICATED");
+      showNotification(
+        `Store recovered (${res.totalRecords} records). Sign in with your recovered administrator account.`,
+        "success"
+      );
+    } catch (err: any) {
+      showNotification(err?.toString() || "Store recovery failed.", "error");
+    } finally {
+      setRecoveringStore(false);
+    }
+  };
+
   const handleExecuteRestore = async () => {
     if (!restoreCandidate) return;
     if (!restoreConfirmedCheck) {
@@ -4587,16 +4857,27 @@ export default function App() {
         const res = await backupService.restoreBackup({
           fileName: restoreCandidate.fileName,
         });
+        try {
+          localStorage.removeItem("merchant_session_token");
+        } catch {
+          // ignore storage errors
+        }
+        clearExpenseSession();
+        clearReportsSession();
+        clearBackupSession();
+        setCurrentUser(null);
+        setCurrentUserPermissions([]);
+        setEmployeesList([]);
+        setSelectedEmployeeId(null);
+        setActiveTab("dashboard");
+        setAuthState("UNAUTHENTICATED");
+        setLoginPassword("");
+        setSubscriptionGateStatus("CHECKING");
+        setSubscriptionOverview(null);
         showNotification(
-          `Database restored successfully! Verified ${res.totalRecords} records across all tables.`,
+          `Database restored and verified (${res.totalRecords} records). Please sign in again to continue.`,
           "success"
         );
-        setShowRestoreModal(false);
-        setRestoreCandidate(null);
-        setRestoreConfirmedCheck(false);
-        // Requirement 9: Invalidate and reload frontend state so the UI reflects the restored database
-        await loadInitialData();
-        await loadBackupStatus();
       } else {
         showNotification("Restore simulated in preview mode", "success");
         setShowRestoreModal(false);
@@ -4729,7 +5010,25 @@ export default function App() {
             </svg>
           </div>
           <div className="onboarding-title">Merchant OS</div>
-          <div className="onboarding-subtitle">Initializing sovereign database...</div>
+          <div className="onboarding-subtitle">
+            {authInitSlow
+              ? "Local database initialization is taking longer than expected."
+              : "Initializing sovereign database..."}
+          </div>
+          {authInitSlow && (
+            <button
+              id="init-retry-btn"
+              type="button"
+              className="onboarding-submit-btn"
+              style={{ marginTop: "16px" }}
+              onClick={() => {
+                setAuthInitSlow(false);
+                void checkAuthAndInit();
+              }}
+            >
+              Retry Initialization
+            </button>
+          )}
         </div>
       </div>
     );
@@ -4834,6 +5133,109 @@ export default function App() {
               {creatingAdmin ? "Creating Admin..." : "Create Admin"}
             </button>
           </form>
+          <div style={{ marginTop: "16px", paddingTop: "14px", borderTop: "1px solid var(--border-subtle)", textAlign: "center" }}>
+            <input
+              id="onboarding-recovery-file-input"
+              type="file"
+              accept=".mosbackup,.json,application/json"
+              style={{ display: "none" }}
+              onChange={(e) => void handleRecoveryFileInputFallback(e)}
+            />
+            <div style={{ fontSize: "0.78rem", color: "var(--text-muted)", marginBottom: "8px" }}>
+              Replacing a device or restoring a saved backup?
+            </div>
+            <button
+              id="onboarding-recover-backup-btn"
+              type="button"
+              className="btn btn-secondary"
+              style={{ width: "100%", padding: "0.6rem 0.9rem", fontSize: "0.85rem" }}
+              disabled={loadingRecoveryPreview || recoveringStore}
+              onClick={() => void handlePickRecoveryBackup()}
+            >
+              {loadingRecoveryPreview ? "Inspecting Backup..." : "Recover Existing Store from Backup"}
+            </button>
+          </div>
+          {recoveryValidation && (
+            <div className="modal-backdrop">
+              <div className="modal-card" style={{ maxWidth: "520px" }}>
+                <div className="modal-header">
+                  <h3 className="modal-title">Recover Store from Backup</h3>
+                  <button
+                    type="button"
+                    className="modal-close"
+                    onClick={() => {
+                      setRecoveryValidation(null);
+                      setRecoveryContentJson(null);
+                      setRecoveryFileName(null);
+                      setRecoveryArchiveSha256(null);
+                      setRecoveryConfirmed(false);
+                    }}
+                  >
+                    &times;
+                  </button>
+                </div>
+                <div className="modal-body" style={{ display: "flex", flexDirection: "column", gap: "0.75rem" }}>
+                  <div style={{ fontSize: "0.82rem", wordBreak: "break-all" }}>
+                    <strong>File:</strong> <span className="font-mono">{recoveryFileName}</span>
+                  </div>
+                  {recoveryValidation.manifest && (
+                    <div style={{ fontSize: "0.78rem", color: "var(--text-secondary)", lineHeight: 1.5 }}>
+                      <div><strong>Business:</strong> {recoveryValidation.manifest.businessName}</div>
+                      <div><strong>Captured:</strong> {formatBackupTimestamp(recoveryValidation.manifest.createdAt)} • {recoveryValidation.manifest.totalRecords} records</div>
+                      <div style={{ wordBreak: "break-all" }}><strong>Embedded Snapshot SHA-256:</strong> <span className="font-mono">{recoveryValidation.manifest.checksumSha256}</span></div>
+                      {recoveryArchiveSha256 && (
+                        <div style={{ wordBreak: "break-all" }}><strong>Complete Archive SHA-256:</strong> <span className="font-mono">{recoveryArchiveSha256}</span></div>
+                      )}
+                    </div>
+                  )}
+                  <div style={{ fontSize: "0.78rem", fontWeight: 600, color: recoveryValidation.isValid ? "var(--accent-emerald)" : "var(--accent-rose)" }}>
+                    {recoveryValidation.isValid
+                      ? "✓ Backup archive validated (SQLite integrity, foreign keys, schema, admin invariant)."
+                      : `✗ Invalid backup: ${recoveryValidation.errors.join("; ")}`}
+                  </div>
+                  <div style={{ fontSize: "0.72rem", color: "var(--text-muted)", padding: "0.55rem 0.7rem", borderRadius: "0.4rem", background: "rgba(245, 158, 11, 0.1)", border: "1px solid rgba(245, 158, 11, 0.25)" }}>
+                    Security note: Backup archives contain sensitive store data (including hashed passwords). Base64 and SHA-256 verify integrity only — they are not encryption.
+                  </div>
+                  {recoveryValidation.isValid && (
+                    <label style={{ display: "flex", alignItems: "flex-start", gap: "0.5rem", fontSize: "0.78rem", cursor: "pointer" }}>
+                      <input
+                        id="onboarding-recovery-confirm-check"
+                        type="checkbox"
+                        checked={recoveryConfirmed}
+                        onChange={(e) => setRecoveryConfirmed(e.target.checked)}
+                      />
+                      <span>I confirm recovering this store onto this device and signing in with the recovered administrator account.</span>
+                    </label>
+                  )}
+                </div>
+                <div className="modal-footer" style={{ flexWrap: "wrap", gap: "0.5rem" }}>
+                  <button
+                    type="button"
+                    className="btn btn-secondary"
+                    disabled={recoveringStore}
+                    onClick={() => {
+                      setRecoveryValidation(null);
+                      setRecoveryContentJson(null);
+                      setRecoveryFileName(null);
+                      setRecoveryArchiveSha256(null);
+                      setRecoveryConfirmed(false);
+                    }}
+                  >
+                    Cancel
+                  </button>
+                  <button
+                    id="onboarding-recovery-execute-btn"
+                    type="button"
+                    className="btn btn-primary"
+                    disabled={!recoveryValidation.isValid || !recoveryConfirmed || recoveringStore}
+                    onClick={() => void handleConfirmFirstRunRecovery()}
+                  >
+                    {recoveringStore ? "Recovering Store..." : "Recover Store & Continue"}
+                  </button>
+                </div>
+              </div>
+            </div>
+          )}
         </div>
       </div>
     );
@@ -5616,6 +6018,7 @@ export default function App() {
 
           {isPermitted("BACKUP_RESTORE") && (
             <button
+              id="nav-tab-backups"
               className={`nav-tab-btn ${activeTab === "backups" ? "active" : ""}`}
               onClick={() => {
                 setActiveTab("backups");
@@ -9292,13 +9695,42 @@ export default function App() {
       {/* ======================================================================================== */}
       {activeTab === "backups" && (
         <main className="purchase-workspace">
+          <input
+            ref={backupImportInputRef}
+            id="backup-import-file-input"
+            type="file"
+            accept=".mosbackup,.json,application/json"
+            style={{ display: "none" }}
+            onChange={(e) => void handleImportBackupFile(e)}
+          />
+          {/* App-Private Storage Disclosure */}
+          <div
+            id="backup-storage-notice"
+            style={{
+              padding: "0.75rem 1rem",
+              marginBottom: "1rem",
+              borderRadius: "0.5rem",
+              background: "rgba(245, 158, 11, 0.1)",
+              border: "1px solid rgba(245, 158, 11, 0.3)",
+              fontSize: "0.78rem",
+              color: "var(--text-primary)",
+              lineHeight: 1.45,
+            }}
+          >
+            <strong>App-Private Local Storage:</strong> Backups are stored privately inside this device&apos;s app data directory (100% offline). Uninstalling Merchant OS or replacing the device permanently removes app-private backups unless you <strong>Export</strong> a copy to external storage. Exported <code>.mosbackup</code> archives contain sensitive business data (including hashed passwords and ledgers); Base64 and SHA-256 verify integrity only and are <strong>not encryption</strong>. Store exported backups securely.
+            {(backupSettings?.corruptedFilesCount ?? 0) > 0 && (
+              <div style={{ marginTop: "0.35rem", color: "var(--accent-rose)", fontWeight: 600 }}>
+                ⚠ {backupSettings?.corruptedFilesCount} unreadable or corrupted .mosbackup file(s) detected in backup storage and excluded from restoration.
+              </div>
+            )}
+          </div>
           {/* Top Metrics Cards */}
-          <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(240px, 1fr))", gap: "1rem", marginBottom: "1.25rem" }}>
+          <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(220px, 1fr))", gap: "1rem", marginBottom: "1.25rem" }}>
             {/* Auto Backup Card */}
             <div className="panel-card" style={{ padding: "1.2rem", display: "flex", flexDirection: "column", justifyContent: "space-between" }}>
               <div>
                 <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: "0.5rem" }}>
-                  <span className="panel-tag">Automated Protection</span>
+                  <span className="panel-tag">On-Demand Policy</span>
                   <span
                     className="font-mono"
                     style={{
@@ -9317,17 +9749,24 @@ export default function App() {
                   Auto-Backup
                 </div>
                 <div style={{ fontSize: "0.78rem", color: "var(--text-muted)", marginBottom: "0.85rem" }}>
-                  Maintains a rolling 7-backup retention limit. Oldest auto-backups are automatically cycled.
+                  Runs when triggered while enabled &amp; online (no background OS service). Keeps up to 7 newest auto-backups (max 1 per day).
                 </div>
               </div>
               <button
+                id="backup-toggle-auto-btn"
                 type="button"
                 className={`btn ${backupSettings?.autoBackupEnabled ? "btn-secondary" : "btn-primary"}`}
                 style={{ width: "100%", padding: "0.5rem", fontSize: "0.82rem" }}
-                disabled={togglingAutoBackup}
+                disabled={togglingAutoBackup || currentUser?.role !== "ADMIN"}
                 onClick={() => void handleToggleAutoBackup(!backupSettings?.autoBackupEnabled)}
               >
-                {togglingAutoBackup ? "Updating..." : backupSettings?.autoBackupEnabled ? "Disable Auto-Backup" : "Enable Auto-Backup"}
+                {currentUser?.role !== "ADMIN"
+                  ? "Admin Only Setting"
+                  : togglingAutoBackup
+                  ? "Updating..."
+                  : backupSettings?.autoBackupEnabled
+                  ? "Disable Auto-Backup"
+                  : "Enable Auto-Backup"}
               </button>
             </div>
 
@@ -9344,7 +9783,7 @@ export default function App() {
                   {backupSettings?.manualBackupsCount ?? 0} Manual <span style={{ color: "var(--text-muted)", fontWeight: 400, fontSize: "0.9rem" }}>/</span> {backupSettings?.autoBackupsCount ?? 0} Auto
                 </div>
                 <div style={{ fontSize: "0.78rem", color: "var(--text-muted)" }}>
-                  Manual checkpoints are never purged by retention policies.
+                  Manual &amp; imported checkpoints are never purged by retention policies.
                 </div>
               </div>
               <div style={{ fontSize: "0.75rem", color: "var(--text-secondary)", marginTop: "0.85rem" }}>
@@ -9360,14 +9799,14 @@ export default function App() {
                   <span className="font-mono" style={{ fontSize: "0.72rem", color: "var(--accent-emerald)" }}>LIVE</span>
                 </div>
                 <div style={{ fontSize: "1.1rem", fontWeight: 700, color: "var(--text-primary)", marginBottom: "0.25rem" }}>
-                  {backupSettings?.lastBackupAt ? new Date(backupSettings.lastBackupAt).toLocaleDateString() : "No Backups Yet"}
+                  {backupSettings?.lastBackupAt ? formatBackupTimestamp(backupSettings.lastBackupAt) : "No Backups Yet"}
                 </div>
                 <div style={{ fontSize: "0.78rem", color: "var(--text-muted)" }}>
-                  {backupSettings?.lastBackupAt ? new Date(backupSettings.lastBackupAt).toLocaleTimeString() : "Create a baseline snapshot"}
+                  {backupSettings?.lastBackupAt ? "Latest manual checkpoint" : "Create a baseline snapshot"}
                 </div>
               </div>
               <div style={{ fontSize: "0.75rem", color: "var(--text-secondary)", marginTop: "0.85rem" }}>
-                Auto Cycle: <strong style={{ color: "var(--text-primary)" }}>{backupSettings?.lastAutoBackupAt ? new Date(backupSettings.lastAutoBackupAt).toLocaleTimeString() : "None Recorded"}</strong>
+                Auto Cycle: <strong style={{ color: "var(--text-primary)" }}>{backupSettings?.lastAutoBackupAt ? formatBackupTimestamp(backupSettings.lastAutoBackupAt) : "None Recorded"}</strong>
               </div>
             </div>
 
@@ -9393,15 +9832,16 @@ export default function App() {
 
           {/* Backup Catalog Section */}
           <section className="panel-card" style={{ flex: 1, minHeight: 0, display: "flex", flexDirection: "column" }}>
-            <div className="panel-header" style={{ marginBottom: "0.75rem" }}>
+            <div className="panel-header" style={{ marginBottom: "0.75rem", flexWrap: "wrap", gap: "0.75rem" }}>
               <div>
-                <h2 className="panel-title">Backup Catalog & Disaster Recovery</h2>
+                <h2 className="panel-title">Backup Catalog &amp; Disaster Recovery</h2>
                 <p className="panel-desc" style={{ fontSize: "0.78rem", color: "var(--text-muted)" }}>
-                  Auditable SQLite database checkpoints. Each archive is protected with raw SHA-256 checksums and validated in sandbox prior to restore.
+                  Auditable SQLite database checkpoints. Each archive is verified with SHA-256, schema checks, and foreign keys before restore.
                 </p>
               </div>
-              <div style={{ display: "flex", gap: "0.75rem", alignItems: "center" }}>
+              <div style={{ display: "flex", gap: "0.5rem", alignItems: "center", flexWrap: "wrap" }}>
                 <button
+                  id="backup-refresh-btn"
                   type="button"
                   className="filter-pill-btn"
                   style={{ padding: "0.45rem 0.85rem", fontSize: "0.8rem" }}
@@ -9409,7 +9849,20 @@ export default function App() {
                 >
                   {loadingBackups ? "Loading..." : "↻ Refresh"}
                 </button>
+                {currentUser?.role === "ADMIN" && (
+                  <button
+                    id="backup-import-btn"
+                    type="button"
+                    className="btn btn-secondary"
+                    style={{ padding: "0.5rem 0.85rem", fontSize: "0.82rem" }}
+                    disabled={importingBackup}
+                    onClick={() => void handleImportBackupClick()}
+                  >
+                    {importingBackup ? "Importing..." : "Import Backup"}
+                  </button>
+                )}
                 <button
+                  id="backup-create-btn"
                   type="button"
                   className="btn btn-primary"
                   style={{ padding: "0.5rem 1rem", fontSize: "0.85rem", display: "inline-flex", alignItems: "center", gap: "0.4rem" }}
@@ -9458,7 +9911,7 @@ export default function App() {
             </div>
 
             {/* Backups Table */}
-            <div style={{ flex: 1, overflowY: "auto", minHeight: 0, border: "1px solid var(--border-subtle)", borderRadius: "0.5rem" }}>
+            <div style={{ flex: 1, overflowY: "auto", overflowX: "auto", minHeight: 0, border: "1px solid var(--border-subtle)", borderRadius: "0.5rem" }}>
               {filteredBackups.length === 0 ? (
                 <div style={{ padding: "3rem 1.5rem", textAlign: "center", color: "var(--text-muted)" }}>
                   <div style={{ fontSize: "1.1rem", fontWeight: 600, color: "var(--text-secondary)", marginBottom: "0.4rem" }}>
@@ -9471,7 +9924,7 @@ export default function App() {
                   </div>
                 </div>
               ) : (
-                <table className="items-table" style={{ width: "100%", borderCollapse: "collapse" }}>
+                <table id="backup-catalog-table" className="items-table" style={{ width: "100%", minWidth: "640px", borderCollapse: "collapse" }}>
                   <thead>
                     <tr style={{ background: "rgba(255,255,255,0.02)", textAlign: "left", fontSize: "0.75rem", color: "var(--text-muted)", textTransform: "uppercase" }}>
                       <th style={{ padding: "0.75rem 1rem" }}>Snapshot / File</th>
@@ -9485,12 +9938,12 @@ export default function App() {
                     {filteredBackups.map((b) => {
                       const isManual = b.backupType === "MANUAL";
                       const sizeKb = (b.fileSizeBytes / 1024).toFixed(1);
-                      const dateStr = new Date(b.createdAt).toLocaleString();
+                      const dateStr = formatBackupTimestamp(b.createdAt);
 
                       return (
                         <tr key={b.id} style={{ borderTop: "1px solid var(--border-subtle)", fontSize: "0.82rem" }}>
-                          <td style={{ padding: "0.75rem 1rem" }}>
-                            <div className="font-mono" style={{ fontWeight: 600, color: "var(--text-primary)", fontSize: "0.82rem" }}>
+                          <td style={{ padding: "0.75rem 1rem", maxWidth: "260px" }}>
+                            <div className="font-mono" style={{ fontWeight: 600, color: "var(--text-primary)", fontSize: "0.8rem", wordBreak: "break-all" }}>
                               {b.fileName}
                             </div>
                             <div style={{ fontSize: "0.72rem", color: "var(--text-muted)" }}>{dateStr}</div>
@@ -9528,20 +9981,33 @@ export default function App() {
                               >
                                 Inspect
                               </button>
-                              <button
-                                type="button"
-                                className="btn"
-                                style={{
-                                  padding: "0.35rem 0.65rem",
-                                  fontSize: "0.75rem",
-                                  background: "rgba(239, 68, 68, 0.12)",
-                                  color: "#f87171",
-                                  border: "1px solid rgba(239, 68, 68, 0.25)",
-                                }}
-                                onClick={() => void handleOpenRestoreModal(b)}
-                              >
-                                Restore
-                              </button>
+                              {currentUser?.role === "ADMIN" && (
+                                <>
+                                  <button
+                                    type="button"
+                                    className="btn btn-secondary"
+                                    style={{ padding: "0.35rem 0.65rem", fontSize: "0.75rem" }}
+                                    disabled={exportingBackupFile === b.fileName}
+                                    onClick={() => void handleExportBackup(b)}
+                                  >
+                                    {exportingBackupFile === b.fileName ? "Exporting..." : "Export"}
+                                  </button>
+                                  <button
+                                    type="button"
+                                    className="btn"
+                                    style={{
+                                      padding: "0.35rem 0.65rem",
+                                      fontSize: "0.75rem",
+                                      background: "rgba(239, 68, 68, 0.12)",
+                                      color: "#f87171",
+                                      border: "1px solid rgba(239, 68, 68, 0.25)",
+                                    }}
+                                    onClick={() => void handleOpenRestoreModal(b)}
+                                  >
+                                    Restore
+                                  </button>
+                                </>
+                              )}
                             </div>
                           </td>
                         </tr>
@@ -14286,7 +14752,7 @@ export default function App() {
                 <>
                   <div style={{ marginBottom: "1rem" }}>
                     <div style={{ fontSize: "0.72rem", color: "var(--text-muted)", textTransform: "uppercase" }}>Inspected Target</div>
-                    <div className="font-mono" style={{ fontWeight: 700, fontSize: "0.95rem", color: "var(--text-primary)" }}>
+                    <div className="font-mono" style={{ fontWeight: 700, fontSize: "0.95rem", color: "var(--text-primary)", wordBreak: "break-all" }}>
                       {selectedBackupForAction?.fileName}
                     </div>
                   </div>
@@ -14294,7 +14760,7 @@ export default function App() {
                   {/* Verification Grid */}
                   <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: "0.6rem", marginBottom: "1.25rem" }}>
                     <div style={{ padding: "0.75rem", borderRadius: "0.45rem", background: "rgba(255,255,255,0.02)", border: "1px solid var(--border-subtle)" }}>
-                      <div style={{ fontSize: "0.7rem", color: "var(--text-muted)" }}>SHA-256 Checksum & File</div>
+                      <div style={{ fontSize: "0.7rem", color: "var(--text-muted)" }}>SQLite Integrity Check</div>
                       <div style={{ fontWeight: 700, fontSize: "0.85rem", color: validationReport.integrityCheckPassed ? "var(--accent-emerald)" : "var(--accent-rose)" }}>
                         {validationReport.integrityCheckPassed ? "✓ MATCHED & INTACT" : "✗ CORRUPTED"}
                       </div>
@@ -14395,11 +14861,11 @@ export default function App() {
                     {restoreCandidate.backupType}
                   </span>
                 </div>
-                <div className="font-mono" style={{ fontWeight: 700, fontSize: "0.95rem", color: "var(--text-primary)", marginBottom: "0.25rem" }}>
+                <div className="font-mono" style={{ fontWeight: 700, fontSize: "0.95rem", color: "var(--text-primary)", marginBottom: "0.25rem", wordBreak: "break-all" }}>
                   {restoreCandidate.fileName}
                 </div>
                 <div style={{ fontSize: "0.75rem", color: "var(--text-muted)" }}>
-                  Captured: {new Date(restoreCandidate.createdAt).toLocaleString()} • {restoreCandidate.totalRecords} total records
+                  Captured: {formatBackupTimestamp(restoreCandidate.createdAt)} • {restoreCandidate.totalRecords} total records
                 </div>
               </div>
 
@@ -14484,14 +14950,14 @@ export default function App() {
                   onChange={(e) => setRestoreConfirmedCheck(e.target.checked)}
                   style={{ marginTop: "0.15rem" }}
                 />
-                <span>
-                  I explicitly authorize the replacement of the current store database with the <strong>{restoreCandidate.fileName}</strong> snapshot.
+                <span style={{ minWidth: 0, overflowWrap: "anywhere" }}>
+                  I explicitly authorize the replacement of the current store database with the <strong style={{ wordBreak: "break-all" }}>{restoreCandidate.fileName}</strong> snapshot.
                 </span>
               </label>
             </div>
 
             {/* Requirement 8: Cancellation with zero side effects */}
-            <div className="modal-footer">
+            <div className="modal-footer" style={{ flexWrap: "wrap", gap: "0.6rem" }}>
               <button
                 type="button"
                 className="btn btn-secondary"
@@ -14511,6 +14977,8 @@ export default function App() {
                   background: restoreConfirmedCheck && restoreValidationReport?.isValid ? "#ef4444" : "rgba(239, 68, 68, 0.4)",
                   color: "#fff",
                   fontWeight: 700,
+                  padding: "0.55rem 1rem",
+                  borderRadius: "0.45rem",
                   cursor: restoreConfirmedCheck && restoreValidationReport?.isValid ? "pointer" : "not-allowed",
                 }}
                 onClick={() => void handleExecuteRestore()}

@@ -1012,3 +1012,652 @@ fn test_10_restore_cancellation_preserves_zero_database_changes() {
     );
 }
 
+// ==============================================================================================
+// PHASE 7.9: WAL, VALIDATION, PORTABILITY, SESSION INVALIDATION, AUTO-BACKUP & RECONCILIATION
+// ==============================================================================================
+
+#[test]
+fn test_11_wal_committed_transactions_preserved_and_iso_timestamps() {
+    let (db, _temp_dir, backup_dir) = setup_test_db("wal_iso");
+    let admin = get_admin(&db);
+
+    // Commit multiple WAL transactions without manually checkpointing
+    let today = desktop_lib::db::time::now_utc_iso()[..10].to_string();
+    db.with_connection(|conn| {
+        conn.execute(
+            "INSERT INTO sales (id, sale_number, customer_id, total_amount_cents, paid_amount_cents, credit_amount_cents, payment_status, user_id, sale_date, created_at)
+             VALUES ('sale_wal_1', 'INV-WAL-01', 'cust_1', 30000, 30000, 0, 'PAID', 'user_admin_1', ?1, ?2)",
+            rusqlite::params![today, desktop_lib::db::time::now_utc_iso()],
+        )?;
+        conn.execute(
+            "INSERT INTO sale_items (id, sale_id, product_id, quantity, unit_price_cents, cost_price_cents, total_cents)
+             VALUES ('si_wal_1', 'sale_wal_1', 'prod_rice_1', 2000, 15000, 10000, 30000)",
+            [],
+        )?;
+        conn.execute(
+            "UPDATE inventory SET current_quantity = 23000 WHERE product_id = 'prod_rice_1'",
+            [],
+        )?;
+        Ok(())
+    })
+    .expect("WAL write failed");
+
+    let meta = BackupService::create_backup(&db, &admin, "MANUAL", Some("WAL check"), Some(&backup_dir))
+        .expect("Backup with active WAL failed");
+
+    // Verify canonical ISO-8601 UTC timestamp (fixes 'Invalid Date' in frontend)
+    assert!(
+        meta.created_at.ends_with('Z') && meta.created_at.contains('T'),
+        "created_at must be ISO-8601 UTC, got: {}",
+        meta.created_at
+    );
+
+    // Also drop a synthetic backup carrying legacy Windows SystemTime debug string and confirm list_backups normalizes it
+    let backup_path = backup_dir.join(&meta.file_name);
+    let mut pkg: BackupPackage =
+        serde_json::from_str(&fs::read_to_string(&backup_path).unwrap()).unwrap();
+    pkg.manifest.created_at = "SystemTime { intervals: 134344353312922832 }".to_string();
+    let legacy_ts_path = backup_dir.join("backup_manual_legacy_ts_1.mosbackup");
+    fs::write(&legacy_ts_path, serde_json::to_string_pretty(&pkg).unwrap()).unwrap();
+
+    let listed = BackupService::list_backups(&backup_dir).unwrap();
+    let legacy_entry = listed
+        .iter()
+        .find(|b| b.file_name == "backup_manual_legacy_ts_1.mosbackup")
+        .expect("Legacy timestamp backup must still list");
+    assert!(
+        legacy_entry.created_at.ends_with('Z') && legacy_entry.created_at.contains('T'),
+        "Legacy SystemTime debug string must normalize to ISO-8601, got: {}",
+        legacy_entry.created_at
+    );
+
+    // Restore WAL backup into fresh DB and confirm committed WAL rows survived
+    let (db2, _temp_dir2, _) = setup_test_db("wal_iso_target");
+    let admin2 = get_admin(&db2);
+    BackupService::restore_backup_file(&db2, &admin2, &backup_path)
+        .expect("Restore of WAL backup failed");
+
+    let (sale_cnt, stock_qty): (i64, i64) = db2
+        .with_connection(|conn| {
+            let s: i64 = conn.query_row(
+                "SELECT COUNT(*) FROM sales WHERE id = 'sale_wal_1'",
+                [],
+                |r| r.get(0),
+            )?;
+            let q: i64 = conn.query_row(
+                "SELECT current_quantity FROM inventory WHERE product_id = 'prod_rice_1'",
+                [],
+                |r| r.get(0),
+            )?;
+            Ok((s, q))
+        })
+        .unwrap();
+    assert_eq!(sale_cnt, 1, "Committed WAL sale must be preserved in backup");
+    assert_eq!(stock_qty, 23000, "Committed WAL inventory deduction must be preserved");
+}
+
+#[test]
+fn test_12_reject_empty_truncated_unrelated_and_future_schema_backups() {
+    let (db, temp_dir, backup_dir) = setup_test_db("reject_invalid");
+    let admin = get_admin(&db);
+    let scratch_dir = temp_dir.join("scratch");
+    let _ = fs::create_dir_all(&scratch_dir);
+
+    let make_pkg_with_bytes = |bytes: &[u8], fmt_ver: u32| -> String {
+        use sha2::{Digest, Sha256};
+        let mut h = Sha256::new();
+        h.update(bytes);
+        let pkg = BackupPackage {
+            manifest: desktop_lib::backup::BackupManifest {
+                backup_format_version: fmt_ver,
+                app_version: CURRENT_APP_VERSION.to_string(),
+                created_at: desktop_lib::db::time::now_utc_iso(),
+                backup_type: "MANUAL".to_string(),
+                business_id: "biz_default".to_string(),
+                business_name: "Test Store".to_string(),
+                checksum_sha256: hex::encode(h.finalize()),
+                table_counts: std::collections::HashMap::new(),
+                total_records: 0,
+                payload_size_bytes: bytes.len(),
+                note: None,
+            },
+            sqlite_snapshot_base64: base64::engine::general_purpose::STANDARD.encode(bytes),
+        };
+        serde_json::to_string_pretty(&pkg).unwrap()
+    };
+
+    // 1. Empty file
+    let empty_path = backup_dir.join("empty.mosbackup");
+    fs::write(&empty_path, "").unwrap();
+    let r = BackupService::validate_backup_file_in_scratch(&empty_path, Some(&scratch_dir)).unwrap();
+    assert!(!r.is_valid && r.compatibility_status == "CORRUPTED");
+
+    // 2. Truncated JSON
+    let trunc_path = backup_dir.join("truncated.mosbackup");
+    fs::write(&trunc_path, "{\"manifest\":{\"backupFormatVersion\":1").unwrap();
+    let r = BackupService::validate_backup_file_in_scratch(&trunc_path, Some(&scratch_dir)).unwrap();
+    assert!(!r.is_valid && r.compatibility_status == "CORRUPTED");
+
+    // 3. Non-SQLite payload with matching checksum
+    let fake_path = backup_dir.join("non_sqlite.mosbackup");
+    fs::write(&fake_path, make_pkg_with_bytes(b"not a real sqlite db!", 1)).unwrap();
+    let r = BackupService::validate_backup_file_in_scratch(&fake_path, Some(&scratch_dir)).unwrap();
+    assert!(!r.is_valid && r.compatibility_status == "CORRUPTED");
+
+    // 4. Unrelated valid SQLite database (missing core tables)
+    let unrelated_db = temp_dir.join("unrelated.db");
+    {
+        let c = rusqlite::Connection::open(&unrelated_db).unwrap();
+        c.execute("CREATE TABLE notes (id INTEGER PRIMARY KEY, body TEXT)", []).unwrap();
+    }
+    let unrelated_path = backup_dir.join("unrelated.mosbackup");
+    fs::write(&unrelated_path, make_pkg_with_bytes(&fs::read(&unrelated_db).unwrap(), 1)).unwrap();
+    let r = BackupService::validate_backup_file_in_scratch(&unrelated_path, Some(&scratch_dir)).unwrap();
+    assert!(!r.is_valid && !r.schema_tables_passed);
+
+    // 5. Unsupported format version 0 and future version 99
+    let base_meta = BackupService::create_backup(&db, &admin, "MANUAL", None, Some(&backup_dir)).unwrap();
+    let base_json = fs::read_to_string(backup_dir.join(&base_meta.file_name)).unwrap();
+    let base_pkg: BackupPackage = serde_json::from_str(&base_json).unwrap();
+    let base_bytes = base64::engine::general_purpose::STANDARD
+        .decode(&base_pkg.sqlite_snapshot_base64)
+        .unwrap();
+
+    let v0_path = backup_dir.join("v0.mosbackup");
+    fs::write(&v0_path, make_pkg_with_bytes(&base_bytes, 0)).unwrap();
+    let r0 = BackupService::validate_backup_file_in_scratch(&v0_path, Some(&scratch_dir)).unwrap();
+    assert!(!r0.is_valid && r0.compatibility_status == "INCOMPATIBLE");
+
+    let v99_path = backup_dir.join("v99.mosbackup");
+    fs::write(&v99_path, make_pkg_with_bytes(&base_bytes, 99)).unwrap();
+    let r99 = BackupService::validate_backup_file_in_scratch(&v99_path, Some(&scratch_dir)).unwrap();
+    assert!(!r99.is_valid && r99.compatibility_status == "INCOMPATIBLE");
+
+    // 6. Future unknown schema migration version inside SQLite snapshot
+    let future_db = temp_dir.join("future_schema.db");
+    fs::write(&future_db, &base_bytes).unwrap();
+    {
+        let c = rusqlite::Connection::open(&future_db).unwrap();
+        c.execute(
+            "INSERT INTO schema_migrations (version, applied_at, checksum) VALUES ('9999_future_v99', '2030-01-01T00:00:00Z', 'abc')",
+            [],
+        )
+        .unwrap();
+    }
+    let future_path = backup_dir.join("future_schema.mosbackup");
+    fs::write(&future_path, make_pkg_with_bytes(&fs::read(&future_db).unwrap(), 1)).unwrap();
+    let rf = BackupService::validate_backup_file_in_scratch(&future_path, Some(&scratch_dir)).unwrap();
+    assert!(!rf.is_valid && rf.compatibility_status == "INCOMPATIBLE");
+    assert!(BackupService::restore_backup_file_in_scratch(&db, &admin, &future_path, Some(&scratch_dir)).is_err());
+
+    // Live DB must remain untouched
+    let live_price: i64 = db
+        .with_connection(|conn| {
+            Ok(conn.query_row("SELECT selling_price_cents FROM products WHERE id = 'prod_rice_1'", [], |r| r.get(0))?)
+        })
+        .unwrap();
+    assert_eq!(live_price, 15000);
+}
+
+#[test]
+fn test_13_missing_file_and_unsafe_paths_rejected() {
+    let (_db, _temp_dir, backup_dir) = setup_test_db("unsafe_paths");
+
+    for bad in &[
+        "",
+        "missing.mosbackup",
+        "../outside.mosbackup",
+        "sub/nested.mosbackup",
+        "..\\escape.mosbackup",
+        "C:\\Windows\\System32\\config",
+        "bad\0name.mosbackup",
+        ".",
+        "..",
+        " padded.mosbackup ",
+    ] {
+        assert!(
+            BackupService::resolve_backup_path(&backup_dir, bad).is_err(),
+            "Unsafe path must be rejected: {:?}",
+            bad
+        );
+    }
+}
+
+#[test]
+fn test_14_export_and_import_portability_and_rbac() {
+    let (db_src, temp_src, backup_dir_src) = setup_test_db("port_src");
+    let admin_src = get_admin(&db_src);
+    let emp_src = get_employee(&db_src);
+
+    // Grant employee BACKUP_RESTORE permission: still MUST NOT export/import/restore/toggle auto
+    db_src
+        .with_connection(|conn| {
+            let now = desktop_lib::db::time::now_utc_iso();
+            conn.execute(
+                "INSERT INTO permissions (id, user_id, feature_key, is_enabled, updated_at)
+                 VALUES ('perm_emp_bk', 'user_emp_1', 'BACKUP_RESTORE', 1, ?1)",
+                rusqlite::params![now],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+
+    let created = BackupService::create_backup(&db_src, &admin_src, "MANUAL", Some("Portable"), Some(&backup_dir_src))
+        .expect("Source backup failed");
+
+    // Employee WITH BACKUP_RESTORE permission can create/validate, but CANNOT export/import/restore
+    assert!(BackupService::create_backup(&db_src, &emp_src, "MANUAL", None, Some(&backup_dir_src)).is_ok());
+    assert!(BackupService::export_backup(&db_src, &emp_src, &backup_dir_src, &created.file_name).is_err());
+
+    let scratch_src = temp_src.join("scratch");
+    let _ = fs::create_dir_all(&scratch_src);
+    let exported = BackupService::export_backup(&db_src, &admin_src, &backup_dir_src, &created.file_name)
+        .expect("Admin export failed");
+    assert_eq!(exported.checksum_sha256, created.checksum_sha256);
+    assert!(BackupService::import_backup(&db_src, &emp_src, &backup_dir_src, &scratch_src, &exported.content_json).is_err());
+
+    // Mutate target DB so it differs from source, then import exported backup into target DB
+    let (db_dst, temp_dst, backup_dir_dst) = setup_test_db("port_dst");
+    let admin_dst = get_admin(&db_dst);
+    let scratch_dst = temp_dst.join("scratch");
+    let _ = fs::create_dir_all(&scratch_dst);
+    db_dst
+        .with_connection(|conn| {
+            conn.execute("UPDATE products SET name = 'Different Store Product' WHERE id = 'prod_rice_1'", [])?;
+            Ok(())
+        })
+        .unwrap();
+
+    // Corrupted import MUST be rejected without leaving files behind
+    assert!(BackupService::import_backup(&db_dst, &admin_dst, &backup_dir_dst, &scratch_dst, "{broken").is_err());
+    assert!(BackupService::list_backups(&backup_dir_dst).unwrap().is_empty());
+
+    // Valid import writes safe server-generated filename and restores cleanly
+    let imported = BackupService::import_backup(&db_dst, &admin_dst, &backup_dir_dst, &scratch_dst, &exported.content_json)
+        .expect("Valid import failed");
+    assert!(imported.file_name.starts_with("backup_manual_imported_"));
+    assert_eq!(imported.checksum_sha256, created.checksum_sha256);
+
+    let imported_path = BackupService::resolve_backup_path(&backup_dir_dst, &imported.file_name).unwrap();
+    BackupService::restore_backup_file_in_scratch(&db_dst, &admin_dst, &imported_path, Some(&scratch_dst))
+        .expect("Restore of imported backup failed");
+
+    let restored_name: String = db_dst
+        .with_connection(|conn| {
+            Ok(conn.query_row("SELECT name FROM products WHERE id = 'prod_rice_1'", [], |r| r.get(0))?)
+        })
+        .unwrap();
+    assert_eq!(restored_name, "Basmati Rice 1kg");
+}
+
+#[test]
+fn test_15_session_invalidation_and_prepared_cache_purge_after_restore() {
+    let (db, temp_dir, backup_dir) = setup_test_db("session_invalidation");
+    let admin = get_admin(&db);
+    let scratch_dir = temp_dir.join("scratch");
+    let _ = fs::create_dir_all(&scratch_dir);
+
+    let backup = BackupService::create_backup(&db, &admin, "MANUAL", None, Some(&backup_dir)).unwrap();
+
+    // Establish active AuthSession
+    let session = desktop_lib::commands::AuthSession::default();
+    session.set_identity(Some(admin));
+
+    // Logged-out session must be rejected
+    let logged_out_session = desktop_lib::commands::AuthSession::default();
+    assert!(desktop_lib::commands::restore_backup_inner_with_paths(
+        &db,
+        &logged_out_session,
+        &backup_dir,
+        &scratch_dir,
+        desktop_lib::commands::RestoreBackupPayload { file_name: backup.file_name.clone() },
+    )
+    .is_err());
+
+    // Admin restore via IPC inner must succeed AND invalidate active session
+    let report = desktop_lib::commands::restore_backup_inner_with_paths(
+        &db,
+        &session,
+        &backup_dir,
+        &scratch_dir,
+        desktop_lib::commands::RestoreBackupPayload { file_name: backup.file_name.clone() },
+    )
+    .expect("Admin restore failed");
+    assert!(report.success);
+    assert!(report.session_invalidated);
+    assert!(
+        session.get_identity().is_err(),
+        "Active in-memory session MUST be invalidated after database restore"
+    );
+
+    // Subsequent authenticated operations must be rejected until user logs in again
+    assert!(desktop_lib::commands::restore_backup_inner_with_paths(
+        &db,
+        &session,
+        &backup_dir,
+        &scratch_dir,
+        desktop_lib::commands::RestoreBackupPayload { file_name: backup.file_name },
+    )
+    .is_err());
+}
+
+#[test]
+fn test_16_auto_backup_duplicate_prevention_and_corrupted_file_detection() {
+    let (db, _temp_dir, backup_dir) = setup_test_db("auto_dup_corrupt");
+    let admin = get_admin(&db);
+
+    BackupService::update_auto_backup_setting(&db, true, &backup_dir).unwrap();
+
+    // First auto trigger online creates a snapshot
+    let first = BackupService::trigger_auto_backup(&db, &admin, true, Some(&backup_dir))
+        .expect("First auto backup failed");
+    assert!(first.is_some());
+
+    // Second immediate trigger on same UTC day must be skipped (duplicate prevention)
+    let second = BackupService::trigger_auto_backup(&db, &admin, true, Some(&backup_dir))
+        .expect("Second auto backup check failed");
+    assert!(second.is_none(), "Duplicate auto backup on same UTC day must be skipped");
+
+    // Corrupted .mosbackup file must be detected and counted without breaking listing
+    fs::write(backup_dir.join("corrupted_garbage.mosbackup"), "{not valid json").unwrap();
+    let settings = BackupService::get_settings(&db, &backup_dir).unwrap();
+    assert_eq!(settings.auto_backups_count, 1);
+    assert_eq!(settings.corrupted_files_count, 1);
+}
+
+#[test]
+fn test_17_older_supported_schema_upgrades_on_restore() {
+    let (db, temp_dir, backup_dir) = setup_test_db("older_schema");
+    let admin = get_admin(&db);
+    let scratch_dir = temp_dir.join("scratch");
+    let _ = fs::create_dir_all(&scratch_dir);
+
+    // Build snapshot missing optional V16 `notifications` table (simulating pre-notification backup)
+    let base_snap = temp_dir.join("older_base.db");
+    db.create_consistent_snapshot(&base_snap).unwrap();
+    {
+        let c = rusqlite::Connection::open(&base_snap).unwrap();
+        c.execute("DROP TABLE IF EXISTS notifications", []).unwrap();
+        c.execute(
+            "DELETE FROM schema_migrations WHERE version = ?1",
+            rusqlite::params![desktop_lib::db::migration::MIGRATION_VERSION_V16],
+        )
+        .unwrap();
+    }
+    let bytes = fs::read(&base_snap).unwrap();
+    use sha2::{Digest, Sha256};
+    let mut h = Sha256::new();
+    h.update(&bytes);
+    let pkg = BackupPackage {
+        manifest: desktop_lib::backup::BackupManifest {
+            backup_format_version: CURRENT_BACKUP_FORMAT_VERSION,
+            app_version: "0.0.9".to_string(),
+            created_at: desktop_lib::db::time::now_utc_iso(),
+            backup_type: "MANUAL".to_string(),
+            business_id: "biz_default".to_string(),
+            business_name: "Test Store".to_string(),
+            checksum_sha256: hex::encode(h.finalize()),
+            table_counts: std::collections::HashMap::new(),
+            total_records: 0,
+            payload_size_bytes: bytes.len(),
+            note: Some("Pre-V16 older schema".to_string()),
+        },
+        sqlite_snapshot_base64: base64::engine::general_purpose::STANDARD.encode(&bytes),
+    };
+    let older_path = backup_dir.join("backup_manual_older.mosbackup");
+    fs::write(&older_path, serde_json::to_string_pretty(&pkg).unwrap()).unwrap();
+
+    // Validation must accept older supported schema
+    let report = BackupService::validate_backup_file_in_scratch(&older_path, Some(&scratch_dir)).unwrap();
+    assert!(report.is_valid, "Older supported schema must be valid: {:?}", report.errors);
+
+    // Restore must cleanly re-apply missing V16 migration idempotently
+    BackupService::restore_backup_file_in_scratch(&db, &admin, &older_path, Some(&scratch_dir))
+        .expect("Restore of older supported schema must upgrade cleanly");
+    let has_notifications = db
+        .with_connection(|conn| {
+            Ok(desktop_lib::db::migration::table_exists(conn, "notifications")?)
+        })
+        .unwrap();
+    assert!(has_notifications, "Restoring older backup must apply missing V16 notifications migration");
+}
+
+#[test]
+fn test_18_full_business_ab_restore_and_exact_reports_analytics_reconciliation() {
+    let (db, temp_dir, backup_dir) = setup_test_db("full_ab_reconcile");
+    let admin = get_admin(&db);
+    let scratch_dir = temp_dir.join("scratch");
+    let _ = fs::create_dir_all(&scratch_dir);
+    let today = desktop_lib::db::time::now_utc_iso()[..10].to_string();
+    let now = desktop_lib::db::time::now_utc_iso();
+
+    // Seed State A: purchase + cash/UPI/credit sales + customer collection + supplier payment + customer return + expense
+    db.with_connection(|conn| {
+        // Add fractional loose product
+        conn.execute(
+            "INSERT INTO products (id, business_id, name, category_id, unit, product_type, min_stock_level, cost_price_cents, selling_price_cents, is_active, created_at, updated_at)
+             VALUES ('prod_dal_1', 'biz_default', 'Loose Toor Dal', 'cat_1', 'kg', 'LOOSE', 1000, 8000, 12000, 1, ?1, ?1)",
+            rusqlite::params![now],
+        )?;
+        conn.execute(
+            "INSERT INTO inventory (id, product_id, current_quantity, last_updated_at) VALUES ('inv_dal_1', 'prod_dal_1', 10000, ?1)",
+            rusqlite::params![now],
+        )?;
+        // Purchase: 5 kg rice @ ₹100 = ₹500 (paid ₹300 cash, credit ₹200)
+        conn.execute(
+            "INSERT INTO purchases (id, purchase_number, supplier_id, total_amount_cents, paid_amount_cents, credit_amount_cents, payment_method, user_id, purchase_date, created_at)
+             VALUES ('pur_a1', 'PUR-A1', 'supp_1', 50000, 30000, 20000, 'CASH', 'user_admin_1', ?1, ?2)",
+            rusqlite::params![today, now],
+        )?;
+        conn.execute(
+            "INSERT INTO purchase_items (id, purchase_id, product_id, quantity, unit_cost_cents, total_cents)
+             VALUES ('pi_a1', 'pur_a1', 'prod_rice_1', 5000, 10000, 50000)",
+            [],
+        )?;
+        conn.execute(
+            "INSERT INTO payments (id, payment_type, related_entity_type, related_entity_id, amount_cents, payment_method, user_id, created_at)
+             VALUES ('pay_pur_a1', 'PURCHASE_PAYMENT', 'PURCHASE', 'pur_a1', 30000, 'CASH', 'user_admin_1', ?1)",
+            rusqlite::params![now],
+        )?;
+        conn.execute("UPDATE inventory SET current_quantity = 30000 WHERE product_id = 'prod_rice_1'", [])?;
+        conn.execute("UPDATE suppliers SET current_outstanding_cents = 20000 WHERE id = 'supp_1'", [])?;
+        // Cash sale: 1.5 kg loose dal @ ₹120 = ₹180
+        conn.execute(
+            "INSERT INTO sales (id, sale_number, customer_id, total_amount_cents, paid_amount_cents, credit_amount_cents, payment_status, user_id, sale_date, created_at)
+             VALUES ('sale_a1', 'INV-A1', 'cust_1', 18000, 18000, 0, 'PAID', 'user_admin_1', ?1, ?2)",
+            rusqlite::params![today, now],
+        )?;
+        conn.execute(
+            "INSERT INTO sale_items (id, sale_id, product_id, quantity, unit_price_cents, cost_price_cents, total_cents)
+             VALUES ('si_a1', 'sale_a1', 'prod_dal_1', 1500, 12000, 8000, 18000)",
+            [],
+        )?;
+        conn.execute(
+            "INSERT INTO payments (id, payment_type, related_entity_type, related_entity_id, amount_cents, payment_method, user_id, created_at)
+             VALUES ('pay_sa1', 'CUSTOMER_SALE', 'SALE', 'sale_a1', 18000, 'CASH', 'user_admin_1', ?1)",
+            rusqlite::params![now],
+        )?;
+        conn.execute("UPDATE inventory SET current_quantity = 8500 WHERE product_id = 'prod_dal_1'", [])?;
+        // Credit sale: 2 kg rice @ ₹150 = ₹300
+        conn.execute(
+            "INSERT INTO sales (id, sale_number, customer_id, total_amount_cents, paid_amount_cents, credit_amount_cents, payment_status, user_id, sale_date, created_at)
+             VALUES ('sale_a2', 'INV-A2', 'cust_1', 30000, 0, 30000, 'CREDIT', 'user_admin_1', ?1, ?2)",
+            rusqlite::params![today, now],
+        )?;
+        conn.execute(
+            "INSERT INTO sale_items (id, sale_id, product_id, quantity, unit_price_cents, cost_price_cents, total_cents)
+             VALUES ('si_a2', 'sale_a2', 'prod_rice_1', 2000, 15000, 10000, 30000)",
+            [],
+        )?;
+        conn.execute("UPDATE inventory SET current_quantity = 28000 WHERE product_id = 'prod_rice_1'", [])?;
+        conn.execute("UPDATE customers SET current_credit_cents = 30000 WHERE id = 'cust_1'", [])?;
+        // Customer collection ₹100 cash
+        conn.execute(
+            "INSERT INTO payments (id, payment_type, related_entity_type, related_entity_id, amount_cents, payment_method, user_id, created_at)
+             VALUES ('pay_cust_a1', 'CUSTOMER_CREDIT_SETTLEMENT', 'CUSTOMER', 'cust_1', 10000, 'CASH', 'user_admin_1', ?1)",
+            rusqlite::params![now],
+        )?;
+        conn.execute("UPDATE customers SET current_credit_cents = 20000 WHERE id = 'cust_1'", [])?;
+        // Supplier settlement ₹50 UPI
+        conn.execute(
+            "INSERT INTO payments (id, payment_type, related_entity_type, related_entity_id, amount_cents, payment_method, user_id, created_at)
+             VALUES ('pay_supp_a1', 'SUPPLIER_DUES_SETTLEMENT', 'SUPPLIER', 'supp_1', 5000, 'UPI', 'user_admin_1', ?1)",
+            rusqlite::params![now],
+        )?;
+        conn.execute("UPDATE suppliers SET current_outstanding_cents = 15000 WHERE id = 'supp_1'", [])?;
+        // Linked Customer Return: 0.5 kg dal = ₹60 cash refund
+        conn.execute(
+            "INSERT INTO returns (id, return_number, return_type, reference_id, customer_id, total_amount_cents, reason, admin_user_id, created_at)
+             VALUES ('ret_a1', 'RET-A1', 'CUSTOMER_RETURN', 'sale_a1', 'cust_1', 6000, 'Damaged', 'user_admin_1', ?1)",
+            rusqlite::params![now],
+        )?;
+        conn.execute(
+            "INSERT INTO return_items (id, return_id, product_id, quantity, unit_price_cents, total_cents)
+             VALUES ('ri_a1', 'ret_a1', 'prod_dal_1', 500, 12000, 6000)",
+            [],
+        )?;
+        conn.execute(
+            "INSERT INTO payments (id, payment_type, related_entity_type, related_entity_id, amount_cents, payment_method, user_id, created_at)
+             VALUES ('pay_ret_a1', 'CUSTOMER_RETURN_REFUND', 'RETURN', 'ret_a1', 6000, 'CASH', 'user_admin_1', ?1)",
+            rusqlite::params![now],
+        )?;
+        conn.execute("UPDATE inventory SET current_quantity = 9000 WHERE product_id = 'prod_dal_1'", [])?;
+        // Expense ₹40
+        conn.execute(
+            "INSERT INTO expenses (id, expense_name, amount_cents, category, expense_date, notes, user_id, created_at)
+             VALUES ('exp_a1', 'Bag Tape', 4000, 'MISCELLANEOUS', ?1, 'State A expense', 'user_admin_1', ?2)",
+            rusqlite::params![today, now],
+        )?;
+        Ok(())
+    })
+    .unwrap();
+
+    let session = desktop_lib::commands::AuthSession::default();
+    session.set_identity(Some(admin.clone()));
+    let rep_a = desktop_lib::reports::get_reports_analytics_with_tz_inner(
+        &db,
+        &session,
+        today.clone(),
+        today.clone(),
+        Some(false),
+        Some(0),
+    )
+    .expect("State A report failed");
+
+    // Step B: Create Backup A
+    let backup_a = BackupService::create_backup(&db, &admin, "MANUAL", Some("State A"), Some(&backup_dir)).unwrap();
+    let backup_a_path = backup_dir.join(&backup_a.file_name);
+
+    // Step C: Perform additional State B transactions
+    db.with_connection(|conn| {
+        conn.execute(
+            "INSERT INTO sales (id, sale_number, customer_id, total_amount_cents, paid_amount_cents, credit_amount_cents, payment_status, user_id, sale_date, created_at)
+             VALUES ('sale_b1', 'INV-B1', 'cust_1', 45000, 45000, 0, 'PAID', 'user_admin_1', ?1, ?2)",
+            rusqlite::params![today, now],
+        )?;
+        conn.execute(
+            "INSERT INTO sale_items (id, sale_id, product_id, quantity, unit_price_cents, cost_price_cents, total_cents)
+             VALUES ('si_b1', 'sale_b1', 'prod_rice_1', 3000, 15000, 10000, 45000)",
+            [],
+        )?;
+        conn.execute(
+            "INSERT INTO payments (id, payment_type, related_entity_type, related_entity_id, amount_cents, payment_method, user_id, created_at)
+             VALUES ('pay_sb1', 'CUSTOMER_SALE', 'SALE', 'sale_b1', 45000, 'UPI', 'user_admin_1', ?1)",
+            rusqlite::params![now],
+        )?;
+        conn.execute("UPDATE inventory SET current_quantity = 25000 WHERE product_id = 'prod_rice_1'", [])?;
+        conn.execute(
+            "INSERT INTO expenses (id, expense_name, amount_cents, category, expense_date, notes, user_id, created_at)
+             VALUES ('exp_b1', 'Delivery Fuel', 10000, 'TRANSPORT', ?1, 'State B expense', 'user_admin_1', ?2)",
+            rusqlite::params![today, now],
+        )?;
+        Ok(())
+    })
+    .unwrap();
+
+    let rep_b = desktop_lib::reports::get_reports_analytics_with_tz_inner(
+        &db,
+        &session,
+        today.clone(),
+        today.clone(),
+        Some(false),
+        Some(0),
+    )
+    .expect("State B report failed");
+    assert_eq!(rep_b.sales.gross_sales_cents, rep_a.sales.gross_sales_cents + 45000);
+    assert_eq!(rep_b.expenses.total_expenses_cents, rep_a.expenses.total_expenses_cents + 10000);
+
+    // Step D: Create Backup B
+    let backup_b = BackupService::create_backup(&db, &admin, "MANUAL", Some("State B"), Some(&backup_dir)).unwrap();
+    let backup_b_path = backup_dir.join(&backup_b.file_name);
+
+    // Step E & F: Restore Backup A, reopen DB, confirm EXACT integer paise parity with State A
+    BackupService::restore_backup_file_in_scratch(&db, &admin, &backup_a_path, Some(&scratch_dir))
+        .expect("Restore A failed");
+    drop(db);
+
+    let db_reopened_a = DatabaseManager::open(temp_dir.join("test_merchant_os.db")).unwrap();
+    let session_a = desktop_lib::commands::AuthSession::default();
+    session_a.set_identity(Some(get_admin(&db_reopened_a)));
+    let rep_after_a = desktop_lib::reports::get_reports_analytics_with_tz_inner(
+        &db_reopened_a,
+        &session_a,
+        today.clone(),
+        today.clone(),
+        Some(false),
+        Some(0),
+    )
+    .unwrap();
+
+    assert_eq!(rep_after_a.sales.gross_sales_cents, rep_a.sales.gross_sales_cents);
+    assert_eq!(rep_after_a.sales.net_sales_cents, rep_a.sales.net_sales_cents);
+    assert_eq!(rep_after_a.sales.customer_returns_cents, rep_a.sales.customer_returns_cents);
+    assert_eq!(rep_after_a.purchases_and_payables.total_purchases_cents, rep_a.purchases_and_payables.total_purchases_cents);
+    assert_eq!(rep_after_a.expenses.total_expenses_cents, rep_a.expenses.total_expenses_cents);
+    assert_eq!(rep_after_a.profitability.gross_profit_cents, rep_a.profitability.gross_profit_cents);
+    assert_eq!(rep_after_a.profitability.operating_profit_cents, rep_a.profitability.operating_profit_cents);
+    assert_eq!(rep_after_a.cash_movement.cash_only_net_movement_cents, rep_a.cash_movement.cash_only_net_movement_cents);
+    assert_eq!(rep_after_a.cash_movement.net_cash_movement_cents, rep_a.cash_movement.net_cash_movement_cents);
+    assert_eq!(rep_after_a.outstanding_snapshot.customer_receivables_cents, rep_a.outstanding_snapshot.customer_receivables_cents);
+    assert_eq!(rep_after_a.outstanding_snapshot.supplier_payables_cents, rep_a.outstanding_snapshot.supplier_payables_cents);
+
+    let (rice_a, dal_a): (i64, i64) = db_reopened_a
+        .with_connection(|conn| {
+            let r = conn.query_row("SELECT current_quantity FROM inventory WHERE product_id = 'prod_rice_1'", [], |r| r.get(0))?;
+            let d = conn.query_row("SELECT current_quantity FROM inventory WHERE product_id = 'prod_dal_1'", [], |r| r.get(0))?;
+            Ok((r, d))
+        })
+        .unwrap();
+    assert_eq!((rice_a, dal_a), (28000, 9000));
+
+    // Step G & H: Restore Backup B, confirm EXACT integer paise parity with State B
+    let admin_re_a = get_admin(&db_reopened_a);
+    BackupService::restore_backup_file_in_scratch(&db_reopened_a, &admin_re_a, &backup_b_path, Some(&scratch_dir))
+        .expect("Restore B failed");
+    let session_b = desktop_lib::commands::AuthSession::default();
+    session_b.set_identity(Some(get_admin(&db_reopened_a)));
+    let rep_after_b = desktop_lib::reports::get_reports_analytics_with_tz_inner(
+        &db_reopened_a,
+        &session_b,
+        today.clone(),
+        today.clone(),
+        Some(false),
+        Some(0),
+    )
+    .unwrap();
+
+    assert_eq!(rep_after_b.sales.gross_sales_cents, rep_b.sales.gross_sales_cents);
+    assert_eq!(rep_after_b.sales.net_sales_cents, rep_b.sales.net_sales_cents);
+    assert_eq!(rep_after_b.expenses.total_expenses_cents, rep_b.expenses.total_expenses_cents);
+    assert_eq!(rep_after_b.profitability.gross_profit_cents, rep_b.profitability.gross_profit_cents);
+    assert_eq!(rep_after_b.profitability.operating_profit_cents, rep_b.profitability.operating_profit_cents);
+    assert_eq!(rep_after_b.cash_movement.net_cash_movement_cents, rep_b.cash_movement.net_cash_movement_cents);
+
+    let rice_b: i64 = db_reopened_a
+        .with_connection(|conn| {
+            Ok(conn.query_row("SELECT current_quantity FROM inventory WHERE product_id = 'prod_rice_1'", [], |r| r.get(0))?)
+        })
+        .unwrap();
+    assert_eq!(rice_b, 25000);
+}
+

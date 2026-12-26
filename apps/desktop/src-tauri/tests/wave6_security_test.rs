@@ -962,6 +962,17 @@ fn stab_be_01_backup_rbac_and_trusted_scheduler_enforced() {
     )
     .expect("Admin restores backup");
     assert!(admin_rst.success);
+    assert!(
+        admin_rst.session_invalidated,
+        "Restore must invalidate the active in-memory session (Phase 7.9 B-01)"
+    );
+    assert!(
+        admin_session.get_identity().is_err(),
+        "Pre-restore session must require re-authentication after restore"
+    );
+
+    // Re-authenticate as Admin after restore before continuing privileged operations
+    admin_session.set_identity(Some(auth_admin(&db)));
 
     // 6. Trusted internal scheduler works without user identity spoofing when enabled & online
     let sched_disabled =
@@ -987,16 +998,19 @@ fn stab_be_01_backup_rbac_and_trusted_scheduler_enforced() {
     assert_eq!(sched_ok.backup_type, "AUTO");
     assert!(backup_dir.join(&sched_ok.file_name).exists());
 
-    // Admin can also trigger auto backup manually via IPC
-    let admin_trig = trigger_auto_backup_inner(
+    // Duplicate same-day trigger is safely skipped (Phase 7.9 B-06)
+    let admin_trig_dup = trigger_auto_backup_inner(
         &db,
         &admin_session,
         TriggerAutoBackupPayload {
             is_internet_available: Some(true),
         },
     )
-    .expect("Admin auto-backup trigger succeeds");
-    assert!(admin_trig.is_some());
+    .expect("Admin auto-backup trigger must succeed cleanly");
+    assert!(
+        admin_trig_dup.is_none(),
+        "Same-day duplicate auto backup trigger must be skipped"
+    );
 
     let _ = fs::remove_dir_all(&temp_dir);
 }

@@ -46,6 +46,7 @@ export interface BackupSettings {
   totalBackupsCount: number;
   autoBackupsCount: number;
   manualBackupsCount: number;
+  corruptedFilesCount?: number;
 }
 
 export interface BackupValidationResult {
@@ -74,7 +75,30 @@ export interface RestoreBackupResult {
   totalRecords: number;
   verificationPassed: boolean;
   rolledBack: boolean;
+  sessionInvalidated?: boolean;
   message: string;
+}
+
+export interface ExportBackupInput {
+  fileName: string;
+}
+
+export interface ExportBackupResult {
+  fileName: string;
+  contentJson: string;
+  fileSizeBytes: number;
+  /** Embedded SQLite snapshot SHA-256 (manifest.checksumSha256). */
+  checksumSha256: string;
+  /** Complete .mosbackup JSON archive SHA-256 over raw UTF-8 file bytes. */
+  archiveSha256?: string;
+}
+
+export interface RecoveryBackupContentInput {
+  contentJson: string;
+}
+
+export interface ImportBackupInput {
+  contentJson: string;
 }
 
 export interface ToggleAutoBackupInput {

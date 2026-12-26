@@ -17,6 +17,10 @@ import type {
   ValidateBackupInput,
   RestoreBackupInput,
   TriggerAutoBackupInput,
+  ExportBackupInput,
+  ExportBackupResult,
+  ImportBackupInput,
+  RecoveryBackupContentInput,
 } from "@merchant-os/shared";
 
 /**
@@ -63,6 +67,38 @@ export async function restoreBackup(input: RestoreBackupInput): Promise<RestoreB
   return invoke<RestoreBackupResult>("restore_backup", { input });
 }
 
+/**
+ * Exports a validated backup archive from app-private storage (Admin-only).
+ */
+export async function exportBackup(input: ExportBackupInput): Promise<ExportBackupResult> {
+  return invoke<ExportBackupResult>("export_backup", { input });
+}
+
+/**
+ * Imports and strictly validates an external `.mosbackup` archive into app-private storage (Admin-only).
+ */
+export async function importBackup(input: ImportBackupInput): Promise<BackupMetadata> {
+  return invoke<BackupMetadata>("import_backup", { input });
+}
+
+/**
+ * Validates an external `.mosbackup` archive strictly during first-run onboarding (zero admins exist).
+ */
+export async function validateRecoveryBackup(
+  input: RecoveryBackupContentInput
+): Promise<BackupValidationResult> {
+  return invoke<BackupValidationResult>("validate_recovery_backup", { input });
+}
+
+/**
+ * Recovers an entire store from a validated `.mosbackup` archive strictly during first-run onboarding.
+ */
+export async function recoverStoreFromBackup(
+  input: RecoveryBackupContentInput
+): Promise<RestoreBackupResult> {
+  return invoke<RestoreBackupResult>("recover_store_from_backup", { input });
+}
+
 export const backupService = {
   getBackupStatus,
   toggleAutoBackup,
@@ -70,5 +106,9 @@ export const backupService = {
   triggerAutoBackup,
   validateBackup,
   restoreBackup,
+  exportBackup,
+  importBackup,
+  validateRecoveryBackup,
+  recoverStoreFromBackup,
 };
 

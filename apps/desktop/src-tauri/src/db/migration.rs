@@ -717,6 +717,37 @@ pub fn bridge_legacy_business_account_if_needed(conn: &mut Connection) -> Result
     Ok(())
 }
 
+/// All migration version identifiers supported by this build of Merchant OS.
+/// Used by backup validation to reject unknown or future-version databases safely.
+pub const KNOWN_MIGRATION_VERSIONS: &[&str] = &[
+    MIGRATION_VERSION_V1,
+    MIGRATION_VERSION_V2,
+    MIGRATION_VERSION_V3,
+    MIGRATION_VERSION_V4,
+    MIGRATION_VERSION_V5,
+    MIGRATION_VERSION_V6,
+    MIGRATION_VERSION_V7,
+    MIGRATION_VERSION_V8,
+    MIGRATION_VERSION_V9,
+    MIGRATION_VERSION_V10,
+    MIGRATION_VERSION_V11,
+    MIGRATION_VERSION_V12,
+    MIGRATION_VERSION_V13,
+    MIGRATION_VERSION_V14,
+    MIGRATION_VERSION_V15,
+    MIGRATION_VERSION_V16,
+    MIGRATION_VERSION_V17,
+    MIGRATION_VERSION_V18,
+    MIGRATION_VERSION_V19,
+    MIGRATION_VERSION_V20,
+    MIGRATION_VERSION_V21,
+];
+
+/// Returns true if `version` is recognized by this build of Merchant OS.
+pub fn is_known_migration_version(version: &str) -> bool {
+    KNOWN_MIGRATION_VERSIONS.contains(&version)
+}
+
 /// Helper to check if a specific table exists in the database.
 pub fn table_exists(conn: &Connection, table_name: &str) -> Result<bool> {
     let mut stmt = conn.prepare(
