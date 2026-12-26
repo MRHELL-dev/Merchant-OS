@@ -4,6 +4,19 @@ All notable changes to Merchant OS are documented in this file based on verified
 
 ---
 
+## [Unreleased] — Phase 7.8 Reports & Analytics (7.8.1 / 7.8.2 / 7.8.3 Hardening)
+
+- Fixed fractional multi-sale-line COGS rounding discrepancy (F23) by preserving `total_recognized_cost_cents` in `SaleProductCostPool::Uniform` and allocating returned COGS via pure `i128` `allocate_cumulative_cost`.
+- Fixed cross-date payment recognition (F20), return header/line-item total reconciliation (F21), and split return line COGS overcounting (F22) in `apps/desktop/src-tauri/src/reports.rs`.
+- Completed interactive acceptance QA on offline Android emulator (F16) and isolated Windows native Tauri (F17) with exact cross-platform financial parity, RBAC denial, session invalidation, and restart persistence; see [Phase 7.8.4 report](docs/reviews/PHASE-7.8.4-INTERACTIVE-ACCEPTANCE-QA.md).
+- See [Phase 7.8.3 report](docs/reviews/PHASE-7.8.3-ROUNDING-AND-ACCEPTANCE-QA.md).
+
+- Added date-range `ReportsAnalyticsDto` (`get_reports_analytics` Tauri IPC command in `apps/desktop/src-tauri/src/reports.rs`) with presets, custom date ranges, period comparison, and daily trend breakdown.
+- Reconciled Gross/Net Sales, Collections by payment method, Khata recoveries, Purchases, Supplier returns & settlements, Phase 7.7 Operating Expenses, Historical COGS (with missing-cost detection), Operating Profit, Recorded Cash Movement, and Product Performance in integer paise / milli-units.
+- Fixed leap-day underflow in `days_to_ymd` (`src/db/time.rs`) and enforced strict Gregorian calendar validation (`parse_and_validate_ymd`) across daily and range reports.
+- Added `ReportsAnalyticsWorkspace` (`Reports` tab in `App.tsx`) with stale-request cancellation and logout/session-switch cache clearing.
+- See [Phase 7.8 verification](docs/reviews/PHASE-7.8-REPORTS-ANALYTICS-VERIFICATION.md).
+
 ## [Unreleased] — Phase 7.7 Expenses
 
 - Expense entry now parses decimal rupees and Indian grouping directly into paise. The ledger distinguishes loading from a confirmed zero balance.

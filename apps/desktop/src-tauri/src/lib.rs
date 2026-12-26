@@ -3,6 +3,8 @@ pub mod auth;
 pub mod backup;
 #[cfg(feature = "desktop")]
 pub mod commands;
+#[cfg(feature = "desktop")]
+pub mod reports;
 pub mod db;
 pub mod engine;
 pub mod identity;
@@ -342,6 +344,8 @@ pub fn run() {
             commands::get_demand_recommendations,
             // PACKAGE C / FEATURE 3 Daily Report Commands
             commands::get_daily_report,
+            commands::get_reports_analytics,
+            commands::get_report_expense_details,
             // MERCHANT OS 2.0 — BUILD 01 Identity Foundation Commands
             identity::commands::identity_create_merchant_account,
             identity::commands::identity_get_merchant_account,

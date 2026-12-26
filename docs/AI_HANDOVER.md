@@ -35,8 +35,8 @@ Merchant OS is an **offline-first retail operating system** built with **Tauri 2
 
 ## 3. Completed Phases & Current Roadmap
 
-- **Completed:** 7.1–7.2E (Android setup/scaffold), **7.5A** (Product Management), **7.5B** (Inventory Management), **7.5C** (Sales & Checkout), **7.5D** (Purchase Management & Supplier Payments), **7.5E** (Customer Credits), **7.6 + Follow-up** (Returns Management with original sale/purchase linking and cumulative returnable quantity validation), **7.7** ([Expenses Management](reviews/PHASE-7.7-EXPENSES-VERIFICATION.md)).
-- **Pending:** **7.8** (Reports & Analytics), **7.9** (Backup & Restore), plus physical-device Android testing, camera barcode scanning, receipt printing, release signing, and iOS.
+- **Completed:** 7.1–7.2E (Android setup/scaffold), **7.5A** (Product Management), **7.5B** (Inventory Management), **7.5C** (Sales & Checkout), **7.5D** (Purchase Management & Supplier Payments), **7.5E** (Customer Credits), **7.6 + Follow-up** (Returns Management with original sale/purchase linking and cumulative returnable quantity validation), **7.7** ([Expenses Management](reviews/PHASE-7.7-EXPENSES-VERIFICATION.md)), **7.8** ([Reports & Analytics](reviews/PHASE-7.8.4-INTERACTIVE-ACCEPTANCE-QA.md) — emulator & Windows native Tauri verified; physical device pending).
+- **Pending:** **7.9** (Backup & Restore), plus physical-device Android testing, camera barcode scanning, receipt printing, release signing, and iOS.
 
 ---
 

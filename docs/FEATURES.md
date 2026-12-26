@@ -8,7 +8,7 @@ Status legend:
 
 ---
 
-## 1. Core Merchant Workflows (Completed Phases 7.5A–7.7)
+## 1. Core Merchant Workflows (Completed Phases 7.5A–7.8)
 
 | Feature | Status | Details & Verification Evidence |
 |---|---|---|
@@ -20,6 +20,7 @@ Status legend:
 | **Customer Credits (Khata)** | **Implemented & Tested** | Credit sales to registered customers, customer-wise and store-wide outstanding dues, partial & full debt settlements, overpayment rejection, duplicate-submission guard, and append-only `customer_ledger` audit trail. Tested via `customer_credits_ipc_test` (24 tests), `pos_customer_sync_test` (10 tests), and offline Android emulator (Phase 7.5E). |
 | **Returns & Stock Reversals** | **Implemented & Tested** | Standalone and **original-sale / original-purchase linked** Customer Returns & Supplier Returns; historical price/cost preservation; cumulative returnable quantity validation (`TransactionBehavior::Immediate`); atomic restock/deduction; and counterparty balance adjustments. Tested via `returns_ipc_test` (29 tests) and offline Android emulator (Phase 7.6 & Follow-up). |
 | **[Expenses Management](reviews/PHASE-7.7-EXPENSES-VERIFICATION.md)** | **Implemented & Tested** | Decimal entry, category filters, cancellable review, audited vouchers and logout invalidation. Covered by 17 expense tests and Android emulator and Windows smoke tests. |
+| **[Reports & Analytics](reviews/PHASE-7.8.4-INTERACTIVE-ACCEPTANCE-QA.md)** | **Implemented & Verified** | Date-range reporting with event-date payment recognition (F20), return header/item reconciliation (F21), per-line cumulative COGS allocation (F22), exact recognized-cost-pool allocation (F23), unit-safe quantities, Top by Profit ranking, and authorized expense drill-down (`REPORTS` + `EXPENSES`). Verified via `reports_analytics_test` (22 tests), `daily_report_test` (14 tests), full 1,062-test Rust suite, live offline Android emulator QA (F16), and live isolated Windows native Tauri QA (F17). Physical Android device test pending. |
 | **Unified Transaction History** | **Implemented & Tested** | Chronological history across sales, purchases, and returns with sale/purchase/return detail views. Tested via `unified_history_test` (16 tests) and offline Android emulator. |
 | **Dashboard & Stock Alerts** | **Implemented & Tested** | Today's sales, stock alerts (`Out of Stock` vs `Low Stock`), pending orders, Khata/supplier dues summary, and Morning Stock Alert ranking. Tested via `dashboard_test` (13 tests) and offline Android emulator. |
 
@@ -29,7 +30,6 @@ Status legend:
 
 | Feature | Status | Notes |
 |---|---|---|
-| **Reports & Analytics** | **Implemented (Backend Tested / UI Audit Pending)** | `daily_report_test.rs` and Reports UI exist; full Phase 7.8 Android audit & verification is pending. |
 | **Backup & Restore** | **Implemented (Backend Tested / UI Audit Pending)** | Secure Rust backup/restore (`backup_restore_test.rs`, `wave6_security_test.rs`, Android-compatible app-managed temp storage) is implemented; full Phase 7.9 Android UI verification is pending. |
 | **Camera Barcode Scanning** | **Planned** | Hardware camera barcode scanning for Android is out of scope of Phases 7.5–7.6 and planned separately. |
 | **Receipt Printing** | **Planned** | Native Android thermal/Bluetooth/system printing is planned separately. |

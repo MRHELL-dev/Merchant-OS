@@ -146,7 +146,7 @@ cargo test --manifest-path apps/desktop/src-tauri/Cargo.toml --test returns_ipc_
 | 7.5E | Customer Credits | **Complete** |
 | 7.6 (+ Follow-up) | Returns Management & Transaction Linking | **Complete** |
 | 7.7 | [Expenses Management](docs/reviews/PHASE-7.7-EXPENSES-VERIFICATION.md) | **Complete** |
-| 7.8 | Reports & Analytics | Pending |
+| 7.8 | [Reports & Analytics](docs/reviews/PHASE-7.8.4-INTERACTIVE-ACCEPTANCE-QA.md) | **Verified (Emulator + Windows)** |
 | 7.9 | Backup & Restore | Pending |
 
 ---

@@ -18,6 +18,7 @@ import {
   formatStockAdjustmentOptionLabel,
   formatStockBadgeInStock,
   formatStockDeltaWithUnit,
+  formatStockQuantity,
   formatStockWithUnit,
   formatUnitPriceLabel,
   formatUrgentStockValue,
@@ -48,6 +49,7 @@ import {
   toLocalDateKey,
 } from "./utils/timestamps";
 import { backupService, catalogService, salesService, purchasesService, stockCorrectionsService, ordersService, creditsService, supplierPaymentsService, expensesService, returnsService, unifiedHistoryService, authService, staffService, businessProfileService, dashboardService, systemService, reportsService, devicePairingService, subscriptionService, licenseService, notificationService } from "./services";
+import { ReportsAnalyticsWorkspace, type ReportPresetKey } from "./components/ReportsAnalyticsWorkspace";
 import {
   SystemStatus,
   SYSTEM_DEFAULTS,
@@ -122,6 +124,8 @@ import {
   SaleDetail,
   PurchaseDetail,
   DailyReportDto,
+  ReportExpenseDetailsResponseDto,
+  ReportsAnalyticsDto,
   DeviceWithEntitlementDto,
   PairingRequestCreatedDto,
   DeviceType,
@@ -343,6 +347,7 @@ export default function App() {
     | "returns"
     | "corrections"
     | "backups"
+    | "reports"
     | "employees"
     | "permissions"
     | "devices"
@@ -812,23 +817,180 @@ export default function App() {
     }
   }, []);
 
-  // --- PACKAGE C - FEATURE 3: 11 PM DAILY REPORT / DAILY SALES SUMMARY ---
+  // --- PACKAGE C - FEATURE 3: 11 PM DAILY REPORT & PHASE 7.8 REPORTS & ANALYTICS ---
   const [showDailyReportModal, setShowDailyReportModal] = useState(false);
   const [dailyReportDate, setDailyReportDate] = useState(() => toLocalDateKey(new Date()));
   const [dailyReportData, setDailyReportData] = useState<DailyReportDto | null>(null);
   const [loadingDailyReport, setLoadingDailyReport] = useState(false);
   const [dailyReportError, setDailyReportError] = useState<string | null>(null);
   const [showCreditDetailsView, setShowCreditDetailsView] = useState(false);
+  const dailyReportRequestRef = useRef(0);
+
+  const [reportsStartDate, setReportsStartDate] = useState(() => toLocalDateKey(new Date()));
+  const [reportsEndDate, setReportsEndDate] = useState(() => toLocalDateKey(new Date()));
+  const [reportsPreset, setReportsPreset] = useState<ReportPresetKey>("today");
+  const [reportsComparePrevious, setReportsComparePrevious] = useState(false);
+  const [reportsAnalyticsData, setReportsAnalyticsData] = useState<ReportsAnalyticsDto | null>(null);
+  const [loadingReportsAnalytics, setLoadingReportsAnalytics] = useState(false);
+  const [reportsAnalyticsError, setReportsAnalyticsError] = useState<string | null>(null);
+  const [reportsFilterError, setReportsFilterError] = useState<string | null>(null);
+  const [reportExpenseDetails, setReportExpenseDetails] = useState<ReportExpenseDetailsResponseDto | null>(null);
+  const [loadingReportExpenseDetails, setLoadingReportExpenseDetails] = useState(false);
+  const [reportExpenseDetailsError, setReportExpenseDetailsError] = useState<string | null>(null);
+  const reportsRequestRef = useRef(0);
+  const reportExpenseRequestRef = useRef(0);
+
+  const validateReportRange = useCallback((start: string, end: string): string | null => {
+    if (!start || !end) return "Both start date and end date are required.";
+    if (start > end) return "Start date must be on or before end date.";
+    return null;
+  }, []);
+
+  const computeReportPresetDates = useCallback((preset: Exclude<ReportPresetKey, "custom">) => {
+    const now = new Date();
+    const today = toLocalDateKey(now);
+    if (preset === "today") return { start: today, end: today };
+    if (preset === "yesterday") {
+      const y = shiftLocalDateKey(today, -1);
+      return { start: y, end: y };
+    }
+    if (preset === "last7") {
+      return { start: shiftLocalDateKey(today, -6), end: today };
+    }
+    if (preset === "last30") {
+      return { start: shiftLocalDateKey(today, -29), end: today };
+    }
+    if (preset === "thisMonth") {
+      const firstOfMonth = `${today.slice(0, 8)}01`;
+      return { start: firstOfMonth, end: today };
+    }
+    // prevMonth
+    const prevMonthEnd = toLocalDateKey(new Date(now.getFullYear(), now.getMonth(), 0));
+    const prevMonthStart = `${prevMonthEnd.slice(0, 8)}01`;
+    return { start: prevMonthStart, end: prevMonthEnd };
+  }, []);
+
+  const fetchReportsAnalytics = useCallback(
+    async (start: string, end: string, compare: boolean) => {
+      const validationErr = validateReportRange(start, end);
+      reportExpenseRequestRef.current += 1;
+      setReportExpenseDetails(null);
+      setReportExpenseDetailsError(null);
+      setLoadingReportExpenseDetails(false);
+      if (validationErr) {
+        reportsRequestRef.current += 1;
+        setReportsFilterError(validationErr);
+        setReportsAnalyticsData(null);
+        setReportsAnalyticsError(null);
+        setLoadingReportsAnalytics(false);
+        return;
+      }
+      const reqId = ++reportsRequestRef.current;
+      setReportsFilterError(null);
+      setReportsAnalyticsData(null);
+      setReportsAnalyticsError(null);
+      setLoadingReportsAnalytics(true);
+      try {
+        if (isTauri) {
+          const data = await reportsService.getReportsAnalytics(start, end, compare);
+          if (reqId === reportsRequestRef.current) {
+            setReportsAnalyticsData(data);
+          }
+        } else if (reqId === reportsRequestRef.current) {
+          setReportsAnalyticsData(null);
+        }
+      } catch (err: any) {
+        if (reqId === reportsRequestRef.current) {
+          const msg = typeof err === "string" ? err : err?.message || "Failed to load reports analytics";
+          setReportsAnalyticsData(null);
+          setReportsAnalyticsError(msg);
+        }
+      } finally {
+        if (reqId === reportsRequestRef.current) {
+          setLoadingReportsAnalytics(false);
+        }
+      }
+    },
+    [isTauri, validateReportRange]
+  );
+
+  const handleLoadReportExpenseDetails = useCallback(
+    async (category: string | null) => {
+      const validationErr = validateReportRange(reportsStartDate, reportsEndDate);
+      if (validationErr || !isTauri) return;
+      const reqId = ++reportExpenseRequestRef.current;
+      setLoadingReportExpenseDetails(true);
+      setReportExpenseDetailsError(null);
+      try {
+        const res = await reportsService.getReportExpenseDetails(
+          reportsStartDate,
+          reportsEndDate,
+          category
+        );
+        if (reqId === reportExpenseRequestRef.current) {
+          setReportExpenseDetails(res);
+        }
+      } catch (err: any) {
+        if (reqId === reportExpenseRequestRef.current) {
+          const msg = typeof err === "string" ? err : err?.message || "Failed to load expense details";
+          setReportExpenseDetails(null);
+          setReportExpenseDetailsError(msg);
+        }
+      } finally {
+        if (reqId === reportExpenseRequestRef.current) {
+          setLoadingReportExpenseDetails(false);
+        }
+      }
+    },
+    [isTauri, reportsStartDate, reportsEndDate, validateReportRange]
+  );
+
+  const handleSelectReportPreset = (preset: Exclude<ReportPresetKey, "custom">) => {
+    const { start, end } = computeReportPresetDates(preset);
+    setReportsPreset(preset);
+    setReportsStartDate(start);
+    setReportsEndDate(end);
+    void fetchReportsAnalytics(start, end, reportsComparePrevious);
+  };
+
+  const handleChangeReportStartDate = (nextStart: string) => {
+    setReportsPreset("custom");
+    setReportsStartDate(nextStart);
+    void fetchReportsAnalytics(nextStart, reportsEndDate, reportsComparePrevious);
+  };
+
+  const handleChangeReportEndDate = (nextEnd: string) => {
+    setReportsPreset("custom");
+    setReportsEndDate(nextEnd);
+    void fetchReportsAnalytics(reportsStartDate, nextEnd, reportsComparePrevious);
+  };
+
+  const handleToggleReportCompare = (nextCompare: boolean) => {
+    setReportsComparePrevious(nextCompare);
+    void fetchReportsAnalytics(reportsStartDate, reportsEndDate, nextCompare);
+  };
+
+  const handleResetReports = () => {
+    const { start, end } = computeReportPresetDates("today");
+    setReportsPreset("today");
+    setReportsStartDate(start);
+    setReportsEndDate(end);
+    setReportsComparePrevious(false);
+    void fetchReportsAnalytics(start, end, false);
+  };
 
   const fetchDailyReport = useCallback(
     async (targetDate: string) => {
+      const reqId = ++dailyReportRequestRef.current;
       setLoadingDailyReport(true);
       setDailyReportError(null);
       try {
         if (isTauri) {
           const data = await reportsService.getDailyReport(targetDate);
-          setDailyReportData(data);
-        } else {
+          if (reqId === dailyReportRequestRef.current) {
+            setDailyReportData(data);
+          }
+        } else if (reqId === dailyReportRequestRef.current) {
           setDailyReportData({
             reportDate: targetDate,
             totalSellingCents: 54000,
@@ -890,10 +1052,14 @@ export default function App() {
           });
         }
       } catch (err: any) {
-        const msg = typeof err === "string" ? err : err?.message || "Failed to load daily summary";
-        setDailyReportError(msg);
+        if (reqId === dailyReportRequestRef.current) {
+          const msg = typeof err === "string" ? err : err?.message || "Failed to load daily summary";
+          setDailyReportError(msg);
+        }
       } finally {
-        setLoadingDailyReport(false);
+        if (reqId === dailyReportRequestRef.current) {
+          setLoadingDailyReport(false);
+        }
       }
     },
     [isTauri]
@@ -1585,8 +1751,29 @@ export default function App() {
 
   useEffect(clearExpenseSession, [currentUser, clearExpenseSession]);
 
+  const clearReportsSession = useCallback(() => {
+    reportsRequestRef.current += 1;
+    dailyReportRequestRef.current += 1;
+    reportExpenseRequestRef.current += 1;
+    setReportsAnalyticsData(null);
+    setReportsAnalyticsError(null);
+    setReportsFilterError(null);
+    setLoadingReportsAnalytics(false);
+    setReportExpenseDetails(null);
+    setReportExpenseDetailsError(null);
+    setLoadingReportExpenseDetails(false);
+    setDailyReportData(null);
+    setDailyReportError(null);
+    setLoadingDailyReport(false);
+    setShowDailyReportModal(false);
+    setShowCreditDetailsView(false);
+  }, []);
+
+  useEffect(clearReportsSession, [currentUser, currentUserPermissions, clearReportsSession]);
+
   const handleLogout = async () => {
     clearExpenseSession();
+    clearReportsSession();
     setActiveTab("dashboard");
     try {
       const savedToken = localStorage.getItem("merchant_session_token");
@@ -2086,6 +2273,7 @@ export default function App() {
       returns: "RETURNS",
       corrections: "CORRECTION",
       backups: "BACKUP_RESTORE",
+      reports: "REPORTS",
       employees: "EMPLOYEES",
       permissions: "PERMISSIONS",
       ai: "REPORTS",
@@ -2106,6 +2294,7 @@ export default function App() {
         | "returns"
         | "corrections"
         | "backups"
+        | "reports"
         | "ai"
       > = [
           "dashboard",
@@ -2120,6 +2309,7 @@ export default function App() {
           "returns",
           "corrections",
           "backups",
+          "reports",
           "ai",
         ];
       const nextTab = candidateTabs.find((t) => {
@@ -5438,6 +5628,19 @@ export default function App() {
                   {backupsList.length}
                 </span>
               )}
+            </button>
+          )}
+
+          {isPermitted("REPORTS") && (
+            <button
+              id="nav-tab-reports"
+              className={`nav-tab-btn ${activeTab === "reports" ? "active" : ""}`}
+              onClick={() => {
+                setActiveTab("reports");
+                void fetchReportsAnalytics(reportsStartDate, reportsEndDate, reportsComparePrevious);
+              }}
+            >
+              <span>📊 Reports</span>
             </button>
           )}
 
@@ -10315,6 +10518,38 @@ export default function App() {
         </main>
       )}
 
+      {activeTab === "reports" && isPermitted("REPORTS") && (
+        <ReportsAnalyticsWorkspace
+          report={reportsAnalyticsData}
+          loading={loadingReportsAnalytics}
+          error={reportsAnalyticsError}
+          filterValidationError={reportsFilterError}
+          startDate={reportsStartDate}
+          endDate={reportsEndDate}
+          activePreset={reportsPreset}
+          comparePrevious={reportsComparePrevious}
+          canViewExpenseDetails={isPermitted("EXPENSES")}
+          expenseDetails={reportExpenseDetails}
+          loadingExpenseDetails={loadingReportExpenseDetails}
+          expenseDetailsError={reportExpenseDetailsError}
+          onSelectPreset={handleSelectReportPreset}
+          onChangeStartDate={handleChangeReportStartDate}
+          onChangeEndDate={handleChangeReportEndDate}
+          onToggleCompare={handleToggleReportCompare}
+          onRefresh={() =>
+            void fetchReportsAnalytics(reportsStartDate, reportsEndDate, reportsComparePrevious)
+          }
+          onReset={handleResetReports}
+          onOpenDailyReport={handleOpenDailyReport}
+          onLoadExpenseDetails={(cat) => void handleLoadReportExpenseDetails(cat)}
+          onClearExpenseDetails={() => {
+            reportExpenseRequestRef.current += 1;
+            setReportExpenseDetails(null);
+            setReportExpenseDetailsError(null);
+          }}
+        />
+      )}
+
       {activeTab === "ai" && (
         <AiAssistantWorkspace
           currentUser={currentUser}
@@ -15097,7 +15332,11 @@ export default function App() {
                   type="button"
                   className="btn-modal-close"
                   aria-label="Close Daily Sales Summary"
-                  onClick={() => setShowDailyReportModal(false)}
+                  onClick={() => {
+                    dailyReportRequestRef.current += 1;
+                    setLoadingDailyReport(false);
+                    setShowDailyReportModal(false);
+                  }}
                 >
                   &times;
                 </button>
@@ -15252,9 +15491,11 @@ export default function App() {
                           <div className="kpi-icon-pill icon-emerald">📦</div>
                         </div>
                         <div className="daily-summary-kpi-val">
-                          {((dailyReportData.totalItemsSoldMillie ?? 0) / 1000).toLocaleString("en-IN", {
-                            maximumFractionDigits: 3,
-                          })}
+                          {dailyReportData.soldQuantitiesByUnit && dailyReportData.soldQuantitiesByUnit.length > 0
+                            ? dailyReportData.soldQuantitiesByUnit
+                                .map((u) => `${formatStockQuantity(u.quantityMillie)} ${u.unit}`)
+                                .join(" • ")
+                            : "0"}
                         </div>
                         <div className="daily-summary-kpi-meta">
                           Across {completedSalesCount} bill{completedSalesCount === 1 ? "" : "s"}
@@ -15592,7 +15833,11 @@ export default function App() {
                 <button
                   type="button"
                   className="btn btn-secondary daily-summary-btn"
-                  onClick={() => setShowDailyReportModal(false)}
+                  onClick={() => {
+                    dailyReportRequestRef.current += 1;
+                    setLoadingDailyReport(false);
+                    setShowDailyReportModal(false);
+                  }}
                 >
                   Close
                 </button>

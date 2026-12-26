@@ -22,7 +22,7 @@
 | 7.5E | Customer Credits (Khata) | **Complete** |
 | 7.6 (+ Follow-up) | Returns Management & Original Sale/Purchase Linking | **Complete** |
 | 7.7 | [Expenses Management](reviews/PHASE-7.7-EXPENSES-VERIFICATION.md) | **Complete** |
-| 7.8 | Reports & Analytics (Android Audit & Verification) | **Pending** |
+| 7.8 | [Reports & Analytics](reviews/PHASE-7.8.4-INTERACTIVE-ACCEPTANCE-QA.md) | **Verified (Emulator + Windows)** |
 | 7.9 | Backup & Restore (Android Audit & Verification) | **Pending** |
 
 ---

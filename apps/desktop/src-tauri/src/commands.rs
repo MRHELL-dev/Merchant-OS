@@ -9419,6 +9419,7 @@ pub struct DailyReportDto {
     pub customer_returns_cents: i64,
     pub customer_refunds_cents: i64,
     pub net_sales_cents: i64,
+    pub sold_quantities_by_unit: Vec<crate::reports::UnitQuantitySummaryDto>,
 }
 
 fn sale_matches_target_date(
@@ -9460,19 +9461,8 @@ pub fn get_daily_report_with_tz_inner(
     tz_offset_minutes: Option<i32>,
 ) -> Result<DailyReportDto, String> {
     let trimmed = target_date.trim();
-    if trimmed.len() != 10
-        || trimmed.as_bytes()[4] != b'-'
-        || trimmed.as_bytes()[7] != b'-'
-        || !trimmed.chars().all(|c| c.is_ascii_digit() || c == '-')
-    {
-        return Err("Invalid target date format: expected YYYY-MM-DD".to_string());
-    }
-    let year: i32 = trimmed[0..4].parse().map_err(|_| "Invalid year in target date".to_string())?;
-    let month: u32 = trimmed[5..7].parse().map_err(|_| "Invalid month in target date".to_string())?;
-    let day: u32 = trimmed[8..10].parse().map_err(|_| "Invalid day in target date".to_string())?;
-    if month < 1 || month > 12 || day < 1 || day > 31 || year < 2000 || year > 2100 {
-        return Err("Invalid date calendar bounds in target date".to_string());
-    }
+    crate::db::time::parse_and_validate_ymd(trimmed, 2000, 2100)
+        .map_err(|e| format!("Invalid target date: {}", e))?;
 
     let effective_tz = tz_offset_minutes.unwrap_or(0);
     let identity = session.get_identity()?;
@@ -9494,6 +9484,7 @@ pub fn get_daily_report_with_tz_inner(
         )?;
 
         let mut target_sale_ids: Vec<String> = Vec::new();
+        let mut sale_total_by_id: std::collections::HashMap<String, i64> = std::collections::HashMap::new();
         let mut sale_paid_by_id: std::collections::HashMap<String, i64> = std::collections::HashMap::new();
         let mut completed_sales_count: i64 = 0;
         let mut total_selling_cents: i64 = 0;
@@ -9515,6 +9506,7 @@ pub fn get_daily_report_with_tz_inner(
 
             if sale_matches_target_date(&s_date, &c_at, trimmed, effective_tz) {
                 target_sale_ids.push(s_id.clone());
+                sale_total_by_id.insert(s_id.clone(), total);
                 sale_paid_by_id.insert(s_id.clone(), paid);
                 completed_sales_count += 1;
                 total_selling_cents += total;
@@ -9545,9 +9537,12 @@ pub fn get_daily_report_with_tz_inner(
             0
         };
 
-        // 2. Fetch indexed sale items for matched sales only
+        // 2. Fetch indexed sale items for matched sales only (LEFT JOIN preserves historical rows)
         let mut total_cost_cents: i64 = 0;
         let mut total_items_sold_millie: i64 = 0;
+        let mut sold_qty_by_unit: std::collections::BTreeMap<String, i64> = std::collections::BTreeMap::new();
+        let mut sale_item_count_by_sale: std::collections::HashMap<String, i64> = std::collections::HashMap::new();
+        let mut sale_item_total_by_sale: std::collections::HashMap<String, i64> = std::collections::HashMap::new();
         let mut any_item_processed = false;
         let mut all_items_have_reliable_cost = true;
         let mut product_aggregates: std::collections::HashMap<String, ProductSalesAccumulator> =
@@ -9555,9 +9550,9 @@ pub fn get_daily_report_with_tz_inner(
 
         for chunk in target_sale_ids.chunks(400) {
             let sql = format!(
-                "SELECT si.product_id, p.name, p.unit, si.quantity, si.cost_price_cents, si.total_cents
+                "SELECT si.sale_id, si.product_id, COALESCE(p.name, 'Product ' || si.product_id), COALESCE(p.unit, ''), si.quantity, si.cost_price_cents, si.total_cents
                  FROM sale_items si
-                 JOIN products p ON si.product_id = p.id
+                 LEFT JOIN products p ON si.product_id = p.id
                  WHERE si.sale_id IN ({})",
                 in_placeholders(chunk.len())
             );
@@ -9566,27 +9561,34 @@ pub fn get_daily_report_with_tz_inner(
                 chunk.iter().map(|id| id as &dyn rusqlite::ToSql).collect();
             let mut item_rows = items_stmt.query(rusqlite::params_from_iter(params_vec))?;
             while let Some(row) = item_rows.next()? {
-                let prod_id: String = row.get(0)?;
-                let prod_name: String = row.get(1)?;
-                let unit: String = row.get(2)?;
-                let quantity: i64 = row.get(3)?;
-                let cost_price_cents: i64 = row.get(4)?;
-                let total_cents: i64 = row.get(5)?;
+                let sale_id: String = row.get(0)?;
+                let prod_id: String = row.get(1)?;
+                let prod_name: String = row.get(2)?;
+                let unit: String = row.get(3)?;
+                let quantity: i64 = row.get(4)?;
+                let cost_price_cents: i64 = row.get(5)?;
+                let total_cents: i64 = row.get(6)?;
 
                 any_item_processed = true;
+                *sale_item_count_by_sale.entry(sale_id.clone()).or_insert(0) += 1;
+                *sale_item_total_by_sale.entry(sale_id).or_insert(0) += total_cents;
+
                 let item_cost_reliable = cost_price_cents > 0;
                 if !item_cost_reliable {
                     all_items_have_reliable_cost = false;
                 }
 
-                // Historical cost for this line: quantity (millie) * cost_price_cents / 1000
+                // F02: Use shared deterministic round-half-up calculate_line_total matching reports.rs
                 let line_cost = if cost_price_cents > 0 {
-                    (quantity as i128 * cost_price_cents as i128 / 1000) as i64
+                    crate::db::math::calculate_line_total(quantity, cost_price_cents)
+                        .map_err(|e| crate::engine::EngineError::DatabaseError(e.to_string()))?
                 } else {
                     0
                 };
                 total_cost_cents += line_cost;
                 total_items_sold_millie += quantity;
+                let unit_key = crate::reports::normalize_report_unit(&unit);
+                *sold_qty_by_unit.entry(unit_key).or_insert(0) += quantity;
 
                 let entry = product_aggregates
                     .entry(prod_id)
@@ -9603,6 +9605,19 @@ pub fn get_daily_report_with_tz_inner(
                 entry.total_cost_cents += line_cost;
                 if !item_cost_reliable {
                     entry.has_reliable_cost = false;
+                }
+            }
+        }
+
+        // F03: Verify sale-item completeness for every matched sale header
+        for (sale_id, &header_total) in &sale_total_by_id {
+            let item_count = sale_item_count_by_sale.get(sale_id).copied().unwrap_or(0);
+            if header_total > 0 && item_count == 0 {
+                all_items_have_reliable_cost = false;
+            } else if item_count > 0 {
+                let line_sum = sale_item_total_by_sale.get(sale_id).copied().unwrap_or(0);
+                if line_sum != header_total {
+                    all_items_have_reliable_cost = false;
                 }
             }
         }
@@ -9809,6 +9824,13 @@ pub fn get_daily_report_with_tz_inner(
             customer_returns_cents,
             customer_refunds_cents,
             net_sales_cents,
+            sold_quantities_by_unit: sold_qty_by_unit
+                .into_iter()
+                .map(|(unit, quantity_millie)| crate::reports::UnitQuantitySummaryDto {
+                    unit,
+                    quantity_millie,
+                })
+                .collect(),
         })
     })
     .map_err(|e| e.to_string())
@@ -9822,4 +9844,42 @@ pub fn get_daily_report(
     tz_offset_minutes: Option<i32>,
 ) -> Result<DailyReportDto, String> {
     get_daily_report_with_tz_inner(&db, &session, target_date, Some(tz_offset_minutes.unwrap_or(330)))
+}
+
+#[tauri::command]
+pub fn get_reports_analytics(
+    db: tauri::State<DatabaseManager>,
+    session: tauri::State<AuthSession>,
+    start_date: String,
+    end_date: String,
+    compare_previous: Option<bool>,
+    tz_offset_minutes: Option<i32>,
+) -> Result<crate::reports::ReportsAnalyticsDto, String> {
+    crate::reports::get_reports_analytics_with_tz_inner(
+        &db,
+        &session,
+        start_date,
+        end_date,
+        compare_previous,
+        Some(tz_offset_minutes.unwrap_or(330)),
+    )
+}
+
+#[tauri::command]
+pub fn get_report_expense_details(
+    db: tauri::State<DatabaseManager>,
+    session: tauri::State<AuthSession>,
+    start_date: String,
+    end_date: String,
+    category: Option<String>,
+    tz_offset_minutes: Option<i32>,
+) -> Result<crate::reports::ReportExpenseDetailsResponseDto, String> {
+    crate::reports::get_report_expense_details_with_tz_inner(
+        &db,
+        &session,
+        start_date,
+        end_date,
+        category,
+        Some(tz_offset_minutes.unwrap_or(330)),
+    )
 }
